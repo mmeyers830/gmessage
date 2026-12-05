@@ -182,6 +182,40 @@ public final class AppState {
         )
     }
 
+    /// Returns true if the message sender is saved in macOS Contacts or Google Contacts
+    /// (excluding unknown raw phone numbers and marketing short codes).
+    public func isKnownContact(for message: Message, in conversation: Conversation) -> Bool {
+        if message.isFromMe { return true }
+        let phone = message.senderNumber ?? conversation.primaryPhoneNumber
+        if ContactsService.shared.hasContact(forPhone: phone) {
+            return true
+        }
+        if let senderId = message.senderId,
+           let part = conversation.participants.first(where: { $0.id == senderId }) {
+            if let cid = part.contactId, !cid.isEmpty {
+                return true
+            }
+            let name = (part.fullName?.isEmpty == false ? part.fullName! : part.firstName ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            if !name.isEmpty && !AvatarView.looksLikePhoneNumber(name) {
+                return true
+            }
+        }
+        if !conversation.isGroupChat {
+            if let other = conversation.primaryOtherParticipant {
+                if let cid = other.contactId, !cid.isEmpty { return true }
+            }
+            let convName = conversation.name.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !convName.isEmpty && !AvatarView.looksLikePhoneNumber(convName) {
+                return true
+            }
+        }
+        if let sName = message.senderName?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !sName.isEmpty && !AvatarView.looksLikePhoneNumber(sName) {
+            return true
+        }
+        return false
+    }
+
     // MARK: - Lifecycle
 
     public func boot() async {

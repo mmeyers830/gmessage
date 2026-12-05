@@ -12,8 +12,13 @@ public struct MessageBubbleView: View {
     public let state: AppState
 
     @Environment(\.colorScheme) private var colorScheme
+    @Bindable private var linkPreviewService = LinkPreviewService.shared
     @State private var isHovered = false
     @State private var showReactionPopover = false
+
+    private var detectedURL: URL? {
+        LinkPreviewService.extractFirstWebURL(from: message.text)
+    }
 
     private var hasReactions: Bool {
         !(message.reactions?.isEmpty ?? true)
@@ -259,20 +264,42 @@ public struct MessageBubbleView: View {
             }
 
             if !message.text.isEmpty {
-                Text(message.text)
+                Text(LinkPreviewService.attributedText(from: message.text, isFromMe: message.isFromMe))
                     .font(.system(size: 13.5))
                     .foregroundStyle(message.isFromMe ? .white : .primary)
+                    .tint(message.isFromMe ? .white : Color.accentColor)
                     .textSelection(.enabled)
             }
 
-            if let lp = message.linkPreview {
-                linkPreviewCard(lp)
+            if let cached = detectedURL.flatMap({ linkPreviewService.preview(for: $0.absoluteString) }) {
+                richLinkPreviewCard(
+                    urlString: cached.url,
+                    title: cached.title,
+                    description: cached.description,
+                    domain: cached.siteName ?? cached.domain,
+                    imageLocalPath: cached.imageLocalPath,
+                    remoteImageURL: nil
+                )
+            } else if let lp = message.linkPreview {
+                richLinkPreviewCard(
+                    urlString: lp.url,
+                    title: lp.title,
+                    description: lp.description,
+                    domain: lp.domain ?? lp.url,
+                    imageLocalPath: nil,
+                    remoteImageURL: lp.imageUrl.flatMap(URL.init(string:))
+                )
             }
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 7.5)
         .background(bubbleBackground)
         .clipShape(bubbleShape)
+        .task(id: "\(detectedURL?.absoluteString ?? "")-\(linkPreviewService.mode)") {
+            guard let url = detectedURL else { return }
+            let known = state.isKnownContact(for: message, in: conversation)
+            await linkPreviewService.fetchIfAllowed(url: url, isFromMe: message.isFromMe, isKnownContact: known)
+        }
         .help("\(message.isRcs ? "RCS" : "SMS") • \(message.deliveryLabel ?? "Received") • \(message.date.formatted(date: .abbreviated, time: .shortened))")
     }
 
@@ -404,39 +431,74 @@ public struct MessageBubbleView: View {
         .background((message.isFromMe ? Color.black.opacity(0.12) : Color.primary.opacity(0.05)), in: RoundedRectangle(cornerRadius: 10))
     }
 
-    private func linkPreviewCard(_ lp: LinkPreview) -> some View {
+    private func richLinkPreviewCard(
+        urlString: String,
+        title: String?,
+        description: String?,
+        domain: String,
+        imageLocalPath: String?,
+        remoteImageURL: URL?
+    ) -> some View {
         Button {
-            if let url = URL(string: lp.url) {
+            if let url = URL(string: urlString) {
                 NSWorkspace.shared.open(url)
             }
         } label: {
-            VStack(alignment: .leading, spacing: 4) {
-                if let title = lp.title, !title.isEmpty {
-                    Text(title)
-                        .font(.system(size: 12.5, weight: .semibold))
-                        .foregroundStyle(message.isFromMe ? .white : .primary)
-                        .lineLimit(2)
+            VStack(alignment: .leading, spacing: 0) {
+                if let path = imageLocalPath, let img = NSImage(contentsOfFile: path) {
+                    Image(nsImage: img)
+                        .resizable()
+                        .scaledToFill()
+                        .frame(maxWidth: 270, maxHeight: 145)
+                        .clipped()
+                } else if let remoteImageURL {
+                    AsyncImage(url: remoteImageURL) { phase in
+                        if case .success(let image) = phase {
+                            image
+                                .resizable()
+                                .scaledToFill()
+                                .frame(maxWidth: 270, maxHeight: 145)
+                                .clipped()
+                        }
+                    }
                 }
-                if let desc = lp.description, !desc.isEmpty {
-                    Text(desc)
-                        .font(.system(size: 11.5))
-                        .foregroundStyle(message.isFromMe ? .white.opacity(0.82) : .secondary)
-                        .lineLimit(2)
+
+                VStack(alignment: .leading, spacing: 3) {
+                    if let title, !title.isEmpty {
+                        Text(title)
+                            .font(.system(size: 12.5, weight: .semibold))
+                            .foregroundStyle(message.isFromMe ? .white : .primary)
+                            .lineLimit(2)
+                            .multilineTextAlignment(.leading)
+                    }
+                    if let description, !description.isEmpty {
+                        Text(description)
+                            .font(.system(size: 11.5))
+                            .foregroundStyle(message.isFromMe ? .white.opacity(0.84) : .secondary)
+                            .lineLimit(2)
+                            .multilineTextAlignment(.leading)
+                    }
+                    HStack(spacing: 4) {
+                        Image(systemName: "safari")
+                            .font(.system(size: 10))
+                        Text(domain)
+                            .font(.system(size: 10.5, weight: .medium))
+                            .lineLimit(1)
+                    }
+                    .foregroundStyle(message.isFromMe ? .white.opacity(0.78) : Color.accentColor)
+                    .padding(.top, 1)
                 }
-                HStack(spacing: 4) {
-                    Image(systemName: "safari")
-                        .font(.system(size: 10))
-                    Text(lp.domain ?? lp.url)
-                        .font(.system(size: 10.5, weight: .medium))
-                        .lineLimit(1)
-                }
-                .foregroundStyle(message.isFromMe ? .white.opacity(0.78) : Color.accentColor)
+                .padding(9)
             }
-            .padding(9)
             .frame(maxWidth: 270, alignment: .leading)
             .background(
                 (message.isFromMe ? Color.black.opacity(0.16) : Color.primary.opacity(0.06)),
                 in: RoundedRectangle(cornerRadius: 11, style: .continuous)
+            )
+            .clipShape(RoundedRectangle(cornerRadius: 11, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 11, style: .continuous)
+                    .strokeBorder(message.isFromMe ? Color.white.opacity(0.14) : Color.primary.opacity(0.08), lineWidth: 0.75)
             )
         }
         .buttonStyle(.plain)

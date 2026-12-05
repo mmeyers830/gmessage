@@ -99,6 +99,12 @@ public final class ContactsService {
         }
     }
 
+    public func hasContact(forPhone phone: String?) -> Bool {
+        guard let phone, !phone.isEmpty else { return false }
+        let digits = PhoneNormalizer.digitsOnly(phone)
+        return !digits.isEmpty && byDigits[digits] != nil
+    }
+
     public func resolvedName(forPhone phone: String?, fallback: String) -> String {
         guard let phone, !phone.isEmpty else { return fallback }
         let digits = PhoneNormalizer.digitsOnly(phone)

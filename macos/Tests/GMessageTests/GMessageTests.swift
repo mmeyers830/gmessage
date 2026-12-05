@@ -210,4 +210,41 @@ struct GMessageTests {
         svc.handleIncomingOTP(code: "948201", sender: "Google", conversationId: "c2", isMuted: false)
         #expect(NSPasteboard.general.string(forType: .string) == "948201")
     }
+
+    @Test("LinkPreviewService enforces privacy safeguards and parses OpenGraph metadata")
+    func linkPreviewPrivacyAndParsing() {
+        let article = URL(string: "https://example.com/news/story-1")!
+        let unsub = URL(string: "https://example.com/email/unsubscribe?id=99")!
+        let verify = URL(string: "https://example.com/auth/verify?token=abc123")!
+        let local = URL(string: "http://192.168.1.10/admin")!
+
+        // Contacts mode: allow known contact & outgoing; block unknown sender
+        #expect(LinkPreviewService.shouldPrefetch(url: article, isFromMe: false, isKnownContact: true, mode: "contacts") == true)
+        #expect(LinkPreviewService.shouldPrefetch(url: article, isFromMe: true, isKnownContact: false, mode: "contacts") == true)
+        #expect(LinkPreviewService.shouldPrefetch(url: article, isFromMe: false, isKnownContact: false, mode: "contacts") == false)
+        #expect(LinkPreviewService.shouldPrefetch(url: article, isFromMe: true, isKnownContact: true, mode: "off") == false)
+
+        // Sensitive & private network URLs are always blocked
+        #expect(LinkPreviewService.shouldPrefetch(url: unsub, isFromMe: true, isKnownContact: true, mode: "all") == false)
+        #expect(LinkPreviewService.shouldPrefetch(url: verify, isFromMe: true, isKnownContact: true, mode: "all") == false)
+        #expect(LinkPreviewService.shouldPrefetch(url: local, isFromMe: true, isKnownContact: true, mode: "all") == false)
+
+        // OpenGraph HTML extraction & HTML entity decoding
+        let html = """
+        <html><head>
+        <meta property="og:title" content="Mac &amp; Cheese &#39;Recipe&#39;">
+        <meta content="Creamy stovetop classic" property="og:description">
+        <meta property="og:image" content="/images/hero.jpg">
+        <meta property="og:site_name" content="Kitchen Daily">
+        </head></html>
+        """
+        let parsed = LinkPreviewService.parseOpenGraphHTML(html, baseURL: article)
+        #expect(parsed.title == "Mac & Cheese 'Recipe'")
+        #expect(parsed.description == "Creamy stovetop classic")
+        #expect(parsed.siteName == "Kitchen Daily")
+        #expect(parsed.imageURL?.absoluteString == "https://example.com/images/hero.jpg")
+
+        // URL detection
+        #expect(LinkPreviewService.extractFirstWebURL(from: "Check out https://apple.com/mac right now!")?.absoluteString == "https://apple.com/mac")
+    }
 }

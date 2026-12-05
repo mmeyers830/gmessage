@@ -6,6 +6,7 @@ public struct SettingsView: View {
     @Bindable public var state: AppState
     @Bindable private var updater = UpdateService.shared
     @Bindable private var otpService = OTPAutoFillService.shared
+    @Bindable private var linkPreviewService = LinkPreviewService.shared
     @State private var launchAtLogin: Bool = LoginItemService.shared.isEnabled
     @State private var loginItemError: String?
     @State private var contactsGranted: Bool = ContactsService.shared.authorizationStatus == .authorized
@@ -61,6 +62,17 @@ public struct SettingsView: View {
             Picker("Outgoing Bubble Colors", selection: $state.bubbleColorStyle) {
                 Text("Apple Style (Blue RCS, Green SMS)").tag("apple")
                 Text("Google Style (Deep Blue RCS, Soft Blue SMS)").tag("google")
+            }
+
+            VStack(alignment: .leading, spacing: 4) {
+                Picker("Rich Link Previews", selection: $linkPreviewService.mode) {
+                    Text("Contacts Only (Recommended)").tag("contacts")
+                    Text("All Messages").tag("all")
+                    Text("Off").tag("off")
+                }
+                Text("Fetches static page titles & images with no cookies or JavaScript, and skips login/unsubscribe links.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
             }
 
             Section("Software Updates") {
