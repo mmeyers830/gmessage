@@ -1,0 +1,597 @@
+import AppKit
+import SwiftUI
+
+public struct MessageBubbleView: View {
+    public let message: Message
+    public let conversation: Conversation
+    public let showSenderName: Bool
+    public let showAvatar: Bool
+    public let connectTop: Bool
+    public let connectBottom: Bool
+    public let isLastFromMe: Bool
+    public let state: AppState
+
+    @Environment(\.colorScheme) private var colorScheme
+    @State private var isHovered = false
+    @State private var showReactionPopover = false
+
+    private var hasReactions: Bool {
+        !(message.reactions?.isEmpty ?? true)
+    }
+
+    private var renderableAttachments: [MediaAttachment] {
+        (message.attachments ?? []).filter(\.isRenderable)
+    }
+
+    public var body: some View {
+        if message.isSystem {
+            systemPill
+        } else {
+            messageRow
+        }
+    }
+
+    private var systemPill: some View {
+        Text(message.text.isEmpty ? (message.statusText ?? "Chat updated") : message.text)
+            .font(.system(size: 11.5, weight: .medium))
+            .foregroundStyle(.secondary)
+            .padding(.horizontal, 12)
+            .padding(.vertical, 4)
+            .background(Color.secondary.opacity(0.1), in: Capsule())
+            .frame(maxWidth: .infinity)
+            .padding(.vertical, 6)
+    }
+
+    private var bubbleShape: UnevenRoundedRectangle {
+        let big: CGFloat = 18
+        let small: CGFloat = 6
+        if message.isFromMe {
+            return UnevenRoundedRectangle(
+                topLeadingRadius: big,
+                bottomLeadingRadius: big,
+                bottomTrailingRadius: connectBottom ? small : big,
+                topTrailingRadius: connectTop ? small : big,
+                style: .continuous
+            )
+        } else {
+            return UnevenRoundedRectangle(
+                topLeadingRadius: connectTop ? small : big,
+                bottomLeadingRadius: connectBottom ? small : big,
+                bottomTrailingRadius: big,
+                topTrailingRadius: big,
+                style: .continuous
+            )
+        }
+    }
+
+    private var senderParticipantColor: Color {
+        let hex = conversation.participants.first(where: { $0.id == message.senderId })?.avatarHexColor
+        return AvatarView.resolvedColor(hex: hex, seed: message.senderNumber ?? state.resolvedSenderName(for: message))
+    }
+
+    private var messageRow: some View {
+        HStack(alignment: .bottom, spacing: 8) {
+            if message.isFromMe {
+                Spacer(minLength: 48)
+            } else if conversation.isGroupChat {
+                if showAvatar {
+                    let hex = conversation.participants.first(where: { $0.id == message.senderId })?.avatarHexColor
+                    AvatarView(
+                        name: state.resolvedSenderName(for: message),
+                        phoneNumber: message.senderNumber,
+                        participantId: message.senderId,
+                        hexColor: hex,
+                        size: 28,
+                        api: state.api
+                    )
+                    .padding(.bottom, hasReactions ? 12 : 0)
+                } else {
+                    Color.clear.frame(width: 28, height: 28)
+                }
+            }
+
+            VStack(alignment: message.isFromMe ? .trailing : .leading, spacing: 3) {
+                if showSenderName && !message.isFromMe && conversation.isGroupChat {
+                    Text(state.resolvedSenderName(for: message))
+                        .font(.system(size: 11.5, weight: .semibold))
+                        .foregroundStyle(senderParticipantColor)
+                        .padding(.leading, 10)
+                }
+
+                HStack(alignment: .center, spacing: 6) {
+                    if message.isFromMe {
+                        hoverActions
+                    }
+
+                    MaxWidthLayout(maxWidth: 460) {
+                        bubbleContent
+                    }
+                    // Google Messages-style reactions hovering cleanly over the bottom-trailing corner of the bubble
+                    .overlay(alignment: .bottomTrailing) {
+                        if let reactions = message.reactions, !reactions.isEmpty {
+                            reactionsBadgeOverlay(reactions)
+                                .offset(x: -4, y: 13)
+                        }
+                    }
+                    .padding(.bottom, hasReactions ? 14 : 0)
+                    .contextMenu { contextMenuItems }
+
+                    if !message.isFromMe {
+                        hoverActions
+                    }
+                }
+
+                if let otp = message.otpCode, !otp.isEmpty {
+                    otpCopyButton(otp)
+                }
+
+                if let delivery = message.deliveryLabel,
+                   (isLastFromMe || message.status == "failed" || message.status == "queued" || message.status == "sending") {
+                    readReceiptFooter(delivery)
+                }
+            }
+
+            if !message.isFromMe {
+                Spacer(minLength: 48)
+            }
+        }
+        .padding(.horizontal, 16)
+        .onHover { hovering in
+            isHovered = hovering
+        }
+    }
+
+    private func readReceiptFooter(_ delivery: String) -> some View {
+        HStack(spacing: 4) {
+            switch message.status {
+            case "read":
+                HStack(spacing: -4) {
+                    Image(systemName: "checkmark")
+                    Image(systemName: "checkmark")
+                }
+                .font(.system(size: 9, weight: .bold))
+                .foregroundStyle(Color.accentColor)
+                Text("Read")
+                    .font(.system(size: 10.5, weight: .semibold))
+                    .foregroundStyle(Color.accentColor)
+            case "delivered":
+                HStack(spacing: -4) {
+                    Image(systemName: "checkmark")
+                    Image(systemName: "checkmark")
+                }
+                .font(.system(size: 9, weight: .semibold))
+                .foregroundStyle(.secondary)
+                Text("Delivered")
+                    .font(.system(size: 10.5, weight: .medium))
+                    .foregroundStyle(.secondary)
+            case "sent":
+                Image(systemName: "checkmark")
+                    .font(.system(size: 9, weight: .semibold))
+                    .foregroundStyle(.secondary)
+                Text("Sent")
+                    .font(.system(size: 10.5, weight: .medium))
+                    .foregroundStyle(.secondary)
+            case "failed":
+                Image(systemName: "exclamationmark.circle.fill")
+                    .foregroundStyle(.red)
+                    .font(.system(size: 10.5))
+                Text(delivery)
+                    .font(.system(size: 10.5, weight: .medium))
+                    .foregroundStyle(.red)
+                Button("Retry") {
+                    Task { await state.retryFailedMessage(message) }
+                }
+                .buttonStyle(.plain)
+                .font(.system(size: 10.5, weight: .semibold))
+                .foregroundStyle(Color.accentColor)
+                .padding(.leading, 4)
+            case "queued":
+                Image(systemName: "clock.fill")
+                    .foregroundStyle(.orange)
+                    .font(.system(size: 10))
+                Text(delivery)
+                    .font(.system(size: 10.5, weight: .medium))
+                    .foregroundStyle(.orange)
+            default:
+                Text(delivery)
+                    .font(.system(size: 10.5, weight: .medium))
+                    .foregroundStyle(.secondary)
+            }
+        }
+        .padding(.trailing, 4)
+        .padding(.top, 1)
+    }
+
+    private var bubbleContent: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            if let reply = message.replyTo {
+                let referenced = state.messagesByConversation[conversation.id]?.first(where: { $0.id == reply.messageId })
+                let resolvedSender: String? = {
+                    if let s = reply.sender, !s.isEmpty { return s }
+                    if let ref = referenced { return state.resolvedSenderName(for: ref) }
+                    return nil
+                }()
+                let resolvedPreview: String = {
+                    if let p = reply.preview, !p.isEmpty { return p }
+                    if let ref = referenced {
+                        if !ref.text.isEmpty { return ref.text }
+                        if let att = ref.attachments?.first {
+                            return att.isImage ? "📷 Photo" : att.isVideo ? "🎥 Video" : "📎 Attachment"
+                        }
+                    }
+                    return "Replied message"
+                }()
+
+                HStack(spacing: 6) {
+                    RoundedRectangle(cornerRadius: 1.5)
+                        .fill(message.isFromMe ? Color.white.opacity(0.75) : Color.accentColor)
+                        .frame(width: 2.5)
+                    VStack(alignment: .leading, spacing: 1) {
+                        if let sender = resolvedSender, !sender.isEmpty {
+                            Text(sender)
+                                .font(.system(size: 10.5, weight: .semibold))
+                                .foregroundStyle(message.isFromMe ? .white.opacity(0.92) : .primary)
+                        }
+                        Text(resolvedPreview)
+                            .font(.system(size: 11.5))
+                            .foregroundStyle(message.isFromMe ? .white.opacity(0.8) : .secondary)
+                            .lineLimit(2)
+                    }
+                }
+                .padding(.horizontal, 8)
+                .padding(.vertical, 5)
+                .background(
+                    (message.isFromMe ? Color.black.opacity(0.14) : Color.primary.opacity(0.06)),
+                    in: RoundedRectangle(cornerRadius: 10, style: .continuous)
+                )
+            }
+
+            if !renderableAttachments.isEmpty {
+                ForEach(renderableAttachments) { att in
+                    attachmentView(att)
+                }
+            }
+
+            if let subject = message.subject, !subject.isEmpty {
+                Text(subject)
+                    .font(.system(size: 13.5, weight: .bold))
+                    .foregroundStyle(message.isFromMe ? .white : .primary)
+            }
+
+            if !message.text.isEmpty {
+                Text(message.text)
+                    .font(.system(size: 13.5))
+                    .foregroundStyle(message.isFromMe ? .white : .primary)
+                    .textSelection(.enabled)
+            }
+
+            if let lp = message.linkPreview {
+                linkPreviewCard(lp)
+            }
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 7.5)
+        .background(bubbleBackground)
+        .clipShape(bubbleShape)
+        .help("\(message.isRcs ? "RCS" : "SMS") • \(message.deliveryLabel ?? "Received") • \(message.date.formatted(date: .abbreviated, time: .shortened))")
+    }
+
+    @ViewBuilder
+    private var bubbleBackground: some View {
+        if message.isFromMe {
+            if message.isRcs {
+                LinearGradient(
+                    colors: [Color(red: 0.08, green: 0.52, blue: 1.0), Color(red: 0.03, green: 0.44, blue: 0.96)],
+                    startPoint: .top,
+                    endPoint: .bottom
+                )
+            } else if state.bubbleColorStyle == "google" {
+                LinearGradient(
+                    colors: [Color(red: 0.30, green: 0.58, blue: 0.94), Color(red: 0.24, green: 0.51, blue: 0.88)],
+                    startPoint: .top,
+                    endPoint: .bottom
+                )
+            } else {
+                LinearGradient(
+                    colors: [Color(red: 0.20, green: 0.78, blue: 0.35), Color(red: 0.15, green: 0.72, blue: 0.30)],
+                    startPoint: .top,
+                    endPoint: .bottom
+                )
+            }
+        } else {
+            if colorScheme == .dark {
+                Color(white: 0.22)
+            } else {
+                Color(red: 0.91, green: 0.91, blue: 0.93)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func attachmentView(_ att: MediaAttachment) -> some View {
+        if att.mimeType.lowercased() == "image/gif" {
+            AnimatedGIFView(
+                url: state.api?.mediaURL(for: att, thumbnail: false),
+                localPath: att.localPath
+            )
+            .frame(width: 240, height: 180)
+            .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+            .onTapGesture {
+                state.openQuickLook(for: att)
+            }
+            .help("Click to open GIF in Quick Look")
+        } else if att.isImage {
+            Group {
+                if let local = att.localPath, let img = NSImage(contentsOfFile: local) {
+                    Image(nsImage: img)
+                        .resizable()
+                        .scaledToFit()
+                } else if let url = state.api?.mediaURL(for: att, thumbnail: false) {
+                    AsyncImage(url: url) { phase in
+                        switch phase {
+                        case .success(let image):
+                            image.resizable().scaledToFit()
+                        case .failure:
+                            mediaFileRow(att, icon: "photo")
+                        default:
+                            RoundedRectangle(cornerRadius: 10)
+                                .fill(Color.secondary.opacity(0.15))
+                                .frame(width: 220, height: 150)
+                                .overlay(ProgressView())
+                        }
+                    }
+                } else if let actionId = att.actionMessageId, !actionId.isEmpty {
+                    Button {
+                        Task { await state.requestFullSizeMedia(messageId: message.id, actionMessageId: actionId) }
+                    } label: {
+                        HStack(spacing: 8) {
+                            Image(systemName: "arrow.down.circle.fill")
+                                .font(.system(size: 18))
+                            Text("Load photo from phone")
+                                .font(.system(size: 12.5, weight: .medium))
+                        }
+                        .foregroundStyle(message.isFromMe ? .white : Color.accentColor)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 10)
+                        .background((message.isFromMe ? Color.black.opacity(0.14) : Color.primary.opacity(0.06)), in: RoundedRectangle(cornerRadius: 10))
+                    }
+                    .buttonStyle(.plain)
+                } else {
+                    mediaFileRow(att, icon: "photo")
+                }
+            }
+            .frame(maxWidth: 280, maxHeight: 260)
+            .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+            .onTapGesture {
+                state.openQuickLook(for: att)
+            }
+            .help("Click to open in Quick Look")
+        } else {
+            let icon = att.isVideo ? "film" : att.isAudio ? "waveform" : "doc.fill"
+            mediaFileRow(att, icon: icon)
+                .onTapGesture {
+                    state.openQuickLook(for: att)
+                }
+        }
+    }
+
+    private func mediaFileRow(_ att: MediaAttachment, icon: String) -> some View {
+        HStack(spacing: 10) {
+            Image(systemName: icon)
+                .font(.system(size: 18))
+                .foregroundStyle(message.isFromMe ? .white : Color.accentColor)
+                .frame(width: 32, height: 32)
+                .background((message.isFromMe ? Color.white.opacity(0.18) : Color.accentColor.opacity(0.12)), in: RoundedRectangle(cornerRadius: 8))
+
+            VStack(alignment: .leading, spacing: 2) {
+                Text(att.fileName?.isEmpty == false ? att.fileName! : att.mimeType)
+                    .font(.system(size: 12.5, weight: .medium))
+                    .foregroundStyle(message.isFromMe ? .white : .primary)
+                    .lineLimit(1)
+                if att.size > 0 {
+                    Text(ByteCountFormatter.string(fromByteCount: att.size, countStyle: .file))
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(message.isFromMe ? .white.opacity(0.75) : .secondary)
+                }
+            }
+            Spacer(minLength: 4)
+            Image(systemName: "eye")
+                .font(.system(size: 12))
+                .foregroundStyle(message.isFromMe ? .white.opacity(0.8) : .secondary)
+        }
+        .padding(8)
+        .frame(maxWidth: 260)
+        .background((message.isFromMe ? Color.black.opacity(0.12) : Color.primary.opacity(0.05)), in: RoundedRectangle(cornerRadius: 10))
+    }
+
+    private func linkPreviewCard(_ lp: LinkPreview) -> some View {
+        Button {
+            if let url = URL(string: lp.url) {
+                NSWorkspace.shared.open(url)
+            }
+        } label: {
+            VStack(alignment: .leading, spacing: 4) {
+                if let title = lp.title, !title.isEmpty {
+                    Text(title)
+                        .font(.system(size: 12.5, weight: .semibold))
+                        .foregroundStyle(message.isFromMe ? .white : .primary)
+                        .lineLimit(2)
+                }
+                if let desc = lp.description, !desc.isEmpty {
+                    Text(desc)
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(message.isFromMe ? .white.opacity(0.82) : .secondary)
+                        .lineLimit(2)
+                }
+                HStack(spacing: 4) {
+                    Image(systemName: "safari")
+                        .font(.system(size: 10))
+                    Text(lp.domain ?? lp.url)
+                        .font(.system(size: 10.5, weight: .medium))
+                        .lineLimit(1)
+                }
+                .foregroundStyle(message.isFromMe ? .white.opacity(0.78) : Color.accentColor)
+            }
+            .padding(9)
+            .frame(maxWidth: 270, alignment: .leading)
+            .background(
+                (message.isFromMe ? Color.black.opacity(0.16) : Color.primary.opacity(0.06)),
+                in: RoundedRectangle(cornerRadius: 11, style: .continuous)
+            )
+        }
+        .buttonStyle(.plain)
+    }
+
+    private func otpCopyButton(_ code: String) -> some View {
+        Button {
+            state.copyToClipboard(code, label: "Copied verification code \(code)")
+        } label: {
+            HStack(spacing: 5) {
+                Image(systemName: "key.fill")
+                    .font(.system(size: 10.5))
+                Text("Copy \(code)")
+                    .font(.system(size: 11.5, weight: .semibold, design: .monospaced))
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 4)
+            .background(Color.accentColor.opacity(0.14), in: Capsule())
+            .foregroundStyle(Color.accentColor)
+        }
+        .buttonStyle(.plain)
+        .padding(.top, 2)
+    }
+
+    private func reactionsBadgeOverlay(_ reactions: [Reaction]) -> some View {
+        let myIds = state.selfParticipantIDs(for: conversation.id)
+        let totalCount = reactions.reduce(0) { $0 + $1.participantIds.count }
+        let isSingleBadge = reactions.count == 1 && totalCount == 1
+        let pillBg = colorScheme == .dark ? Color(white: 0.16) : Color.white
+        let anyMine = reactions.contains(where: { !Set($0.participantIds).isDisjoint(with: myIds) })
+
+        return HStack(spacing: 3) {
+            ForEach(reactions) { r in
+                Button {
+                    Task { await state.react(to: message, emoji: r.emoji) }
+                } label: {
+                    HStack(spacing: 2) {
+                        Text(r.emoji)
+                            .font(.system(size: 13))
+                        if r.participantIds.count > 1 {
+                            Text("\(r.participantIds.count)")
+                                .font(.system(size: 10, weight: .semibold))
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                }
+                .buttonStyle(.plain)
+            }
+        }
+        .padding(.horizontal, isSingleBadge ? 5 : 7)
+        .padding(.vertical, 3)
+        .frame(minWidth: 24, minHeight: 24)
+        .background(anyMine ? Color.accentColor.opacity(colorScheme == .dark ? 0.35 : 0.14) : pillBg, in: Capsule())
+        .overlay(
+            Capsule().strokeBorder(Color(nsColor: .textBackgroundColor), lineWidth: 2)
+        )
+        .shadow(color: .black.opacity(colorScheme == .dark ? 0.45 : 0.14), radius: 3, y: 1)
+    }
+
+    private var hoverActions: some View {
+        HStack(spacing: 3) {
+            Button {
+                showReactionPopover.toggle()
+            } label: {
+                Image(systemName: "face.smiling")
+                    .font(.system(size: 12))
+                    .foregroundStyle(.secondary)
+                    .frame(width: 24, height: 24)
+                    .background(Color(nsColor: .controlBackgroundColor), in: Circle())
+                    .overlay(Circle().strokeBorder(Color.primary.opacity(0.08), lineWidth: 1))
+            }
+            .buttonStyle(.plain)
+            .help("Add Reaction")
+            .popover(isPresented: $showReactionPopover, arrowEdge: .top) {
+                ReactionPickerView { emoji in
+                    showReactionPopover = false
+                    Task { await state.react(to: message, emoji: emoji) }
+                }
+            }
+
+            Button {
+                state.replyingTo = message
+            } label: {
+                Image(systemName: "arrowshape.turn.up.left")
+                    .font(.system(size: 11))
+                    .foregroundStyle(.secondary)
+                    .frame(width: 24, height: 24)
+                    .background(Color(nsColor: .controlBackgroundColor), in: Circle())
+                    .overlay(Circle().strokeBorder(Color.primary.opacity(0.08), lineWidth: 1))
+            }
+            .buttonStyle(.plain)
+            .help("Reply")
+        }
+        .padding(.bottom, hasReactions ? 14 : 0)
+        .opacity(isHovered || showReactionPopover ? 1 : 0)
+        .animation(.easeInOut(duration: 0.12), value: isHovered)
+    }
+
+    @ViewBuilder
+    private var contextMenuItems: some View {
+        if message.isFromMe && message.status == "failed" {
+            Button("Retry Sending") {
+                Task { await state.retryFailedMessage(message) }
+            }
+            Divider()
+        }
+        Button("Reply") {
+            state.replyingTo = message
+        }
+        Menu("React") {
+            ForEach(["❤️", "👍", "👎", "😂", "😮", "😢", "🔥"], id: \.self) { emoji in
+                Button(emoji) {
+                    Task { await state.react(to: message, emoji: emoji) }
+                }
+            }
+        }
+        if !message.text.isEmpty {
+            Button("Copy Text") {
+                state.copyToClipboard(message.text, label: "Copied message text")
+            }
+        }
+        if let otp = message.otpCode, !otp.isEmpty {
+            Button("Copy Verification Code (\(otp))") {
+                state.copyToClipboard(otp, label: "Copied code \(otp)")
+            }
+        }
+        if let firstAtt = renderableAttachments.first {
+            Button("Quick Look Attachment") {
+                state.openQuickLook(for: firstAtt)
+            }
+        }
+        Divider()
+        Button("Delete Message", role: .destructive) {
+            Task { await state.deleteMessage(message) }
+        }
+    }
+}
+
+/// Constrains a bubble's maximum width without greedily expanding short bubbles to that width.
+private struct MaxWidthLayout: Layout {
+    let maxWidth: CGFloat
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        guard let child = subviews.first else { return .zero }
+        let cappedWidth = proposal.width.map { min($0, maxWidth) } ?? maxWidth
+        return child.sizeThatFits(ProposedViewSize(width: cappedWidth, height: proposal.height))
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        guard let child = subviews.first else { return }
+        let cappedWidth = min(bounds.width, maxWidth)
+        child.place(
+            at: bounds.origin,
+            anchor: .topLeading,
+            proposal: ProposedViewSize(width: cappedWidth, height: bounds.height)
+        )
+    }
+}

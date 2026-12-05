@@ -1,0 +1,162 @@
+import Foundation
+import Testing
+@testable import GMessageKit
+
+@Suite("GMessageKit Unit Tests")
+struct GMessageTests {
+    @Test("Phone number normalization strips punctuation and leading US country code")
+    func phoneNormalization() {
+        #expect(PhoneNormalizer.digitsOnly("+1 (415) 555-0142") == "4155550142")
+        #expect(PhoneNormalizer.digitsOnly("415-555-0142") == "4155550142")
+        #expect(PhoneNormalizer.digitsOnly("22000") == "22000")
+    }
+
+    @Test("Initials generation handles names, single words, phone numbers, and empty strings")
+    func initialsGeneration() {
+        #expect(PhoneNormalizer.initials(for: "Alex Rivera") == "AR")
+        #expect(PhoneNormalizer.initials(for: "Google") == "GO")
+        #expect(PhoneNormalizer.initials(for: "+14155550142") == "#")
+        #expect(PhoneNormalizer.initials(for: "") == "?")
+    }
+
+    @Test("SSE event decoding parses incoming message with OTP code")
+    func sseEventDecoding() throws {
+        let json = """
+        {
+          "type": "message",
+          "timestamp": 1700000001000,
+          "conversationId": "c1",
+          "isNewIncoming": true,
+          "message": {
+            "id": "m1",
+            "conversationId": "c1",
+            "senderName": "Google",
+            "isFromMe": false,
+            "timestamp": 1700000001000,
+            "text": "G-482910 is your Google verification code.",
+            "status": "incoming",
+            "isRcs": false,
+            "isSystem": false,
+            "otpCode": "482910"
+          }
+        }
+        """
+        let evt = try JSONDecoder().decode(SSEEvent.self, from: Data(json.utf8))
+        #expect(evt.type == "message")
+        #expect(evt.isNewIncoming == true)
+        #expect(evt.message?.otpCode == "482910")
+        #expect(evt.message?.isFromMe == false)
+    }
+
+    @Test("Phone-only contact detection identifies numbers and short codes")
+    func phoneOnlyDetection() {
+        #expect(AvatarView.looksLikePhoneNumber("+14155550199") == true)
+        #expect(AvatarView.looksLikePhoneNumber("41646") == true)
+        #expect(AvatarView.looksLikePhoneNumber("(415) 555-0142") == true)
+        #expect(AvatarView.looksLikePhoneNumber("Alex Rivera") == false)
+        #expect(AvatarView.looksLikePhoneNumber("Jamie") == false)
+    }
+
+    @Test("Pending attachments replace GIFs while photos remain additive")
+    @MainActor
+    func pendingAttachmentStagingRules() {
+        let state = AppState()
+        let convId = "test-conv"
+        let gif1 = GIFItem(id: "g1", title: "First", previewURL: URL(string: "https://example.com/1.gif")!, fullURL: URL(string: "https://example.com/1.gif")!, width: 100, height: 100)
+        let gif2 = GIFItem(id: "g2", title: "Second", previewURL: URL(string: "https://example.com/2.gif")!, fullURL: URL(string: "https://example.com/2.gif")!, width: 100, height: 100)
+
+        state.addPendingImageData(Data([1, 2]), fileName: "p1.png", to: convId)
+        state.addPendingImageData(Data([3, 4]), fileName: "p2.png", to: convId)
+        state.setPendingGIF(gif1, data: Data([5]), for: convId)
+        #expect(state.pendingAttachments[convId]?.count == 3)
+
+        // Selecting a second GIF replaces the first GIF while keeping both photos
+        state.setPendingGIF(gif2, data: Data([6]), for: convId)
+        let staged = state.pendingAttachments[convId] ?? []
+        #expect(staged.count == 3)
+        #expect(staged.filter(\.isGIF).count == 1)
+        #expect(staged.first(where: \.isGIF)?.data == Data([6]))
+    }
+
+    @Test("MIME type mapping maps common media extensions")
+    func mimeTypeMapping() {
+        #expect(APIClient.mimeType(for: "jpg") == "image/jpeg")
+        #expect(APIClient.mimeType(for: "PNG") == "image/png")
+        #expect(APIClient.mimeType(for: "mp4") == "video/mp4")
+        #expect(APIClient.mimeType(for: "pdf") == "application/pdf")
+    }
+
+    @Test("Media URL falls back to thumbnail mediaId when full mediaId is empty")
+    func mediaURLThumbnailFallback() {
+        let client = APIClient(endpoint: CoreEndpoint(baseURL: URL(string: "http://127.0.0.1:41234")!, token: "secret-token"))
+        let thumbOnly = MediaAttachment(
+            mediaId: "",
+            thumbnailMediaId: "thumb_abc",
+            fileName: "pic.jpg",
+            mimeType: "image/jpeg",
+            size: 1234,
+            width: 400,
+            height: 300,
+            decryptionKeyB64: "",
+            thumbKeyB64: "dGh1bWJrZXk=",
+            localPath: "",
+            actionMessageId: "act-1"
+        )
+        let url = client.mediaURL(for: thumbOnly, thumbnail: false)
+        #expect(url != nil)
+        #expect(url?.path.contains("thumb_abc") == true)
+        #expect(url?.query?.contains("key=dGh1bWJrZXk") == true)
+    }
+
+    @Test("Self participant ID resolution includes defaultOutgoingId and isMe participants")
+    @MainActor
+    func selfParticipantMatching() {
+        let state = AppState()
+        let conv = Conversation(
+            id: "c-self",
+            name: "Group",
+            previewText: "",
+            lastMessageId: "",
+            lastMessageTimestamp: 0,
+            unread: false,
+            unreadCount: 0,
+            isGroupChat: true,
+            isRcs: true,
+            isArchived: false,
+            isSpam: false,
+            isPinned: false,
+            isMuted: false,
+            readOnly: false,
+            avatarHexColor: "",
+            groupAvatarUrl: "",
+            defaultOutgoingId: "42",
+            simNumber: 0,
+            participants: [
+                Participant(id: "42", firstName: "Me", fullName: "Me", phoneNumber: "", formattedNumber: "", avatarHexColor: "", contactId: "", isMe: true),
+                Participant(id: "99", firstName: "Other", fullName: "Other", phoneNumber: "", formattedNumber: "", avatarHexColor: "", contactId: "", isMe: false),
+            ],
+            draft: ""
+        )
+        state.conversations = [conv]
+        let selfIDs = state.selfParticipantIDs(for: conv.id)
+        #expect(selfIDs.contains("42"))
+        #expect(selfIDs.contains("me"))
+        #expect(!selfIDs.contains("99"))
+    }
+
+    @Test("UpdateService compares semantic versions and parses SHA256 manifests accurately")
+    func updateServiceHelpers() {
+        #expect(UpdateService.isNewer(remote: "1.0.1", than: "1.0.0") == true)
+        #expect(UpdateService.isNewer(remote: "v1.2.0", than: "1.1.9") == true)
+        #expect(UpdateService.isNewer(remote: "2.0.0", than: "1.9.9") == true)
+        #expect(UpdateService.isNewer(remote: "1.0.0", than: "1.0.0") == false)
+        #expect(UpdateService.isNewer(remote: "0.9.9", than: "1.0.0") == false)
+
+        let manifest = """
+        e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  GMessage-1.0.1-universal.zip
+        1111111111111111111111111111111111111111111111111111111111111111  GMessage-1.0.1.dmg
+        """
+        #expect(UpdateService.parseSHA256(from: manifest, forAsset: "GMessage-1.0.1-universal.zip") == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855")
+        #expect(UpdateService.sha256Hex(Data()) == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855")
+    }
+}

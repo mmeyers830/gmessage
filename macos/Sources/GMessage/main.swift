@@ -1,0 +1,3 @@
+import GMessageKit
+
+GMessageApp.main()

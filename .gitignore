@@ -1,0 +1,7 @@
+build/
+macos/.build/
+.DS_Store
+*.swp
+*.dmg
+*.zip
+install.cmd

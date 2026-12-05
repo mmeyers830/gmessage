@@ -1,0 +1,234 @@
+package engine
+
+import (
+	"context"
+	"io"
+	"strings"
+	"testing"
+
+	"github.com/rs/zerolog"
+	"go.mau.fi/mautrix-gmessages/pkg/libgm/gmproto"
+
+	"gmessage-core/protocol"
+	"gmessage-core/store"
+)
+
+func TestParseCookiesFormats(t *testing.T) {
+	cases := []struct {
+		name string
+		raw  string
+	}{
+		{
+			name: "raw header",
+			raw:  "SID=abc123; HSID=def456; SAPISID=sapi789; OSID=osid000",
+		},
+		{
+			name: "curl command",
+			raw:  `curl 'https://messages.google.com/web/config' -H 'cookie: SID=abc123; SAPISID=sapi789' -H 'accept: */*'`,
+		},
+		{
+			name: "json object",
+			raw:  `{"SID":"abc123","SAPISID":"sapi789"}`,
+		},
+		{
+			name: "cookie editor json array",
+			raw:  `[{"name":"SID","value":"abc123"},{"name":"SAPISID","value":"sapi789"}]`,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := ParseCookies(tc.raw)
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if got["SID"] != "abc123" || got["SAPISID"] != "sapi789" {
+				t.Fatalf("unexpected cookies: %+v", got)
+			}
+		})
+	}
+}
+
+func TestExtractOTPCode(t *testing.T) {
+	tests := []struct {
+		text string
+		want string
+	}{
+		{"G-482910 is your Google verification code.", "482910"},
+		{"Your security code is 918273. Do not share it.", "918273"},
+		{"Use OTP 542-819 to confirm your sign-in.", "542819"},
+		{"Your 2026 receipt total is 1234", ""},
+		{"Hey, meet me at 5551234 later!", ""},
+	}
+	for _, tc := range tests {
+		if got := ExtractOTPCode(tc.text); got != tc.want {
+			t.Errorf("ExtractOTPCode(%q) = %q, want %q", tc.text, got, tc.want)
+		}
+	}
+}
+
+func TestOfflineOutboxQueuing(t *testing.T) {
+	st, err := store.Open(t.TempDir())
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer st.Close()
+
+	_ = st.UpsertConversation(protocol.Conversation{
+		ID:                   "conv-1",
+		Name:                 "Alex Rivera",
+		LastMessageTimestamp: 1700000000000,
+		IsRCS:                true,
+	})
+
+	eng := New(st, zerolog.New(io.Discard))
+	defer eng.Close()
+
+	// Sending while disconnected should persist the message as queued in the outbox
+	msg, err := eng.SendMessage(context.Background(), protocol.SendMessageRequest{
+		ConversationID: "conv-1",
+		Text:           "Queued while offline",
+	})
+	if err != nil || msg == nil || msg.Status != "queued" {
+		t.Fatalf("expected queued message while offline, got msg=%+v err=%v", msg, err)
+	}
+	if n, _ := st.CountOutbox(); n != 1 {
+		t.Fatalf("expected 1 outbox item, got %d", n)
+	}
+}
+
+func TestCheckSendResponseDetectsFailures(t *testing.T) {
+	st, err := store.Open(t.TempDir())
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer st.Close()
+	eng := New(st, zerolog.New(io.Discard))
+	defer eng.Close()
+
+	if reason := eng.checkSendResponse(&gmproto.SendMessageResponse{Status: gmproto.SendMessageResponse_SUCCESS}); reason != "" {
+		t.Fatalf("expected empty failure reason on SUCCESS, got %q", reason)
+	}
+	reason := eng.checkSendResponse(&gmproto.SendMessageResponse{Status: gmproto.SendMessageResponse_FAILURE_2})
+	if !strings.Contains(reason, "no active SIM") {
+		t.Fatalf("expected no-SIM failure reason, got %q", reason)
+	}
+}
+
+func TestConvertMessageInlineMediaLocationAndReply(t *testing.T) {
+	st, err := store.Open(t.TempDir())
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer st.Close()
+	eng := New(st, zerolog.New(io.Discard))
+	defer eng.Close()
+
+	// Seed an original message to verify quoted reply resolution
+	_, err = st.UpsertMessage(protocol.Message{
+		ID:             "orig-1",
+		ConversationID: "conv-1",
+		SenderName:     "Sam",
+		Text:           "Original message text",
+		Timestamp:      1700000000000,
+		Status:         "incoming",
+	})
+	if err != nil {
+		t.Fatalf("UpsertMessage orig: %v", err)
+	}
+
+	actionID := "act-99"
+	jpegBytes := []byte{0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10, 'J', 'F', 'I', 'F', 0x00}
+	rm := &gmproto.Message{
+		MessageID:      "msg-2",
+		ConversationID: "conv-1",
+		Timestamp:      1700000005000000, // microseconds
+		MessageStatus:  &gmproto.MessageStatus{Status: gmproto.MessageStatusType_INCOMING_COMPLETE},
+		ReplyMessage:   &gmproto.ReplyMessage{MessageID: "orig-1"},
+		MessageInfo: []*gmproto.MessageInfo{
+			{
+				Data: &gmproto.MessageInfo_LocationContent{
+					LocationContent: &gmproto.LocationContent{
+						MessageContent: &gmproto.MessageContent{Content: "https://maps.google.com/?q=40.7,-111.9"},
+					},
+				},
+			},
+			{
+				ActionMessageID: &actionID,
+				Data: &gmproto.MessageInfo_MediaContent{
+					MediaContent: &gmproto.MediaContent{
+						Format:    gmproto.MediaFormats_IMAGE_JPEG,
+						MediaData: jpegBytes,
+						MediaName: "photo.jpg",
+					},
+				},
+			},
+		},
+	}
+
+	msg := eng.convertMessage(rm, nil)
+	if !strings.Contains(msg.Text, "maps.google.com") {
+		t.Fatalf("expected location content in text, got %q", msg.Text)
+	}
+	if msg.ReplyTo == nil || msg.ReplyTo.Sender != "Sam" || msg.ReplyTo.Preview != "Original message text" {
+		t.Fatalf("expected resolved reply preview, got %+v", msg.ReplyTo)
+	}
+	if len(msg.Attachments) != 1 {
+		t.Fatalf("expected 1 attachment, got %d", len(msg.Attachments))
+	}
+	att := msg.Attachments[0]
+	if att.LocalPath == "" || att.MediaID == "" {
+		t.Fatalf("expected inline media saved to disk with LocalPath & MediaID, got %+v", att)
+	}
+	if att.ActionMessageID != "act-99" {
+		t.Fatalf("expected ActionMessageID act-99, got %q", att.ActionMessageID)
+	}
+}
+
+func TestResolveSIMPayloadAndPreserveMutePin(t *testing.T) {
+	st, err := store.Open(t.TempDir())
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer st.Close()
+	eng := New(st, zerolog.New(io.Discard))
+	defer eng.Close()
+
+	eng.handleSettings(&gmproto.Settings{
+		SIMCards: []*gmproto.SIMCard{
+			{
+				SIMParticipant: &gmproto.SIMParticipant{ID: "9001"},
+				SIMData: &gmproto.SIMData{
+					SIMPayload: &gmproto.SIMPayload{SIMNumber: 2, Two: 2},
+				},
+			},
+		},
+	})
+
+	conv := &protocol.Conversation{
+		ID:                "conv-sim",
+		Name:              "Test",
+		DefaultOutgoingID: "9001",
+		IsMuted:           true,
+		IsPinned:          true,
+		Unread:            true,
+		UnreadCount:       4,
+	}
+	_ = st.UpsertConversation(*conv)
+
+	simPayload := eng.resolveSIMPayload(conv, 0)
+	if simPayload == nil || simPayload.GetSIMNumber() != 2 {
+		t.Fatalf("expected SIM payload with SIMNumber=2, got %+v", simPayload)
+	}
+
+	// Syncing a fresh proto without mute/pin must preserve local mute, pin, and higher unread count
+	merged := eng.mergeExistingConversation(protocol.Conversation{
+		ID:          "conv-sim",
+		Name:        "Test",
+		Unread:      true,
+		UnreadCount: 1,
+	})
+	if !merged.IsMuted || !merged.IsPinned || merged.UnreadCount != 4 {
+		t.Fatalf("expected preserved mute/pin/unreadCount=4, got %+v", merged)
+	}
+}

@@ -1,0 +1,93 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Release version (e.g. 1.0.1)"
+        required: true
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: core/go.mod
+          cache-dependency-path: core/go.sum
+
+      - name: Resolve version
+        id: ver
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            RAW="${{ inputs.version }}"
+          else
+            RAW="${GITHUB_REF_NAME}"
+          fi
+          CLEAN="${RAW#v}"
+          echo "version=$CLEAN" >> "$GITHUB_OUTPUT"
+          echo "tag=v$CLEAN" >> "$GITHUB_OUTPUT"
+
+      - name: Run Go & Swift tests
+        run: |
+          (cd core && go vet ./... && go test -v ./...)
+          (cd macos && swift test)
+
+      - name: Package Universal ZIP, DMG, and SHA256SUMS
+        run: bash scripts/package-release.sh "${{ steps.ver.outputs.version }}"
+
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="${{ steps.ver.outputs.tag }}"
+          VER="${{ steps.ver.outputs.version }}"
+          NOTES=$(cat <<EOF
+          ## GMessage ${TAG}
+
+          ### Install with Homebrew
+          \`\`\`bash
+          brew install --cask mmeyers830/tap/gmessage
+          \`\`\`
+
+          ### Or Direct Download
+          Download **\`GMessage-${VER}-universal.dmg\`** below, drag **GMessage.app** to **Applications**, and if macOS Gatekeeper warns on first launch, run:
+          \`\`\`bash
+          xattr -dr com.apple.quarantine /Applications/GMessage.app
+          \`\`\`
+
+          Existing users can also update automatically via **GMessage → Check for Updates…**.
+          EOF
+          )
+          gh release create "$TAG" \
+            build/dist/GMessage-${VER}-universal.zip \
+            build/dist/GMessage-${VER}-universal.dmg \
+            build/dist/SHA256SUMS.txt \
+            --title "GMessage ${TAG}" \
+            --notes "$NOTES" \
+            --generate-notes
+
+      - name: Update Homebrew Tap (when HOMEBREW_TAP_TOKEN secret is configured)
+        if: ${{ env.TAP_TOKEN != '' }}
+        env:
+          TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+        run: |
+          VER="${{ steps.ver.outputs.version }}"
+          SHA=$(awk '/-universal\.zip$/ {print $1}' build/dist/SHA256SUMS.txt)
+          git clone "https://x-access-token:${TAP_TOKEN}@github.com/mmeyers830/homebrew-tap.git" /tmp/homebrew-tap
+          mkdir -p /tmp/homebrew-tap/Casks
+          bash scripts/render-cask.sh "$VER" "$SHA" > /tmp/homebrew-tap/Casks/gmessage.rb
+          cd /tmp/homebrew-tap
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git add Casks/gmessage.rb
+          git commit -m "Update gmessage to v${VER}"
+          git push

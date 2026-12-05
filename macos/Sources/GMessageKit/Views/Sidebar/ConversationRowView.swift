@@ -1,0 +1,180 @@
+import SwiftUI
+
+public struct ConversationRowView: View {
+    public let conversation: Conversation
+    public let isSelected: Bool
+    public let displayName: String
+    public let draft: String?
+    public let typingLabel: String?
+    public let api: APIClient?
+    public let onAction: ((String) -> Void)?
+
+    @State private var isHovered = false
+
+    public init(
+        conversation: Conversation,
+        isSelected: Bool,
+        displayName: String,
+        draft: String?,
+        typingLabel: String?,
+        api: APIClient?,
+        onAction: ((String) -> Void)? = nil
+    ) {
+        self.conversation = conversation
+        self.isSelected = isSelected
+        self.displayName = displayName
+        self.draft = draft
+        self.typingLabel = typingLabel
+        self.api = api
+        self.onAction = onAction
+    }
+
+    public var body: some View {
+        HStack(spacing: 8) {
+            Circle()
+                .fill(conversation.unread ? Color.accentColor : Color.clear)
+                .frame(width: 8, height: 8)
+
+            AvatarView(
+                name: displayName,
+                phoneNumber: conversation.primaryPhoneNumber,
+                participantId: conversation.primaryOtherParticipant?.id,
+                hexColor: conversation.avatarHexColor,
+                isGroup: conversation.isGroupChat,
+                participants: conversation.participants,
+                size: 38,
+                api: api
+            )
+
+            VStack(alignment: .leading, spacing: 2.5) {
+                HStack(spacing: 4) {
+                    Text(displayName)
+                        .font(.system(size: 13.5, weight: conversation.unread ? .semibold : .medium))
+                        .foregroundStyle(.primary)
+                        .lineLimit(1)
+
+                    if conversation.isRcs {
+                        Image(systemName: "lock.fill")
+                            .font(.system(size: 8.5, weight: .semibold))
+                            .foregroundStyle(.secondary.opacity(0.75))
+                            .help("RCS encrypted chat")
+                    }
+
+                    Spacer(minLength: 4)
+
+                    if conversation.isMuted {
+                        Image(systemName: "bell.slash.fill")
+                            .font(.system(size: 10))
+                            .foregroundStyle(.secondary)
+                            .help("Notifications muted")
+                    }
+
+                    if conversation.isPinned {
+                        Image(systemName: "pin.fill")
+                            .font(.system(size: 9.5))
+                            .foregroundStyle(.secondary)
+                    }
+
+                    Text(Self.formatRelativeDate(conversation.lastMessageDate))
+                        .font(.system(size: 11))
+                        .foregroundStyle(.secondary)
+                }
+
+                HStack(alignment: .center, spacing: 6) {
+                    if let typingLabel {
+                        Text("\(typingLabel) is typing…")
+                            .font(.system(size: 12, weight: .medium))
+                            .foregroundStyle(Color.accentColor)
+                            .lineLimit(1)
+                    } else if let draft, !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        HStack(spacing: 4) {
+                            Text("Draft:")
+                                .font(.system(size: 12, weight: .semibold))
+                                .foregroundStyle(.red)
+                            Text(draft)
+                                .font(.system(size: 12))
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                        }
+                    } else {
+                        Text(conversation.previewText.isEmpty ? "No messages yet" : conversation.previewText)
+                            .font(.system(size: 12))
+                            .foregroundStyle(.secondary)
+                            .lineLimit(2)
+                    }
+
+                    Spacer(minLength: 2)
+
+                    if isHovered, let onAction {
+                        Menu {
+                            Button {
+                                onAction(conversation.isMuted ? "unmute" : "mute")
+                            } label: {
+                                Label(conversation.isMuted ? "Unmute Notifications" : "Mute Notifications",
+                                      systemImage: conversation.isMuted ? "bell" : "bell.slash")
+                            }
+                            Button {
+                                onAction(conversation.isPinned ? "unpin" : "pin")
+                            } label: {
+                                Label(conversation.isPinned ? "Unpin" : "Pin to Top",
+                                      systemImage: conversation.isPinned ? "pin.slash" : "pin")
+                            }
+                            Button {
+                                onAction(conversation.unread ? "mark_read" : "mark_unread")
+                            } label: {
+                                Label(conversation.unread ? "Mark as Read" : "Mark as Unread",
+                                      systemImage: conversation.unread ? "envelope.open" : "envelope.badge")
+                            }
+                            Button {
+                                onAction(conversation.isArchived ? "unarchive" : "archive")
+                            } label: {
+                                Label(conversation.isArchived ? "Move to Inbox" : "Archive",
+                                      systemImage: conversation.isArchived ? "tray.and.arrow.up" : "archivebox")
+                            }
+                            Divider()
+                            Button(role: .destructive) {
+                                onAction("delete")
+                            } label: {
+                                Label("Delete", systemImage: "trash")
+                            }
+                        } label: {
+                            Image(systemName: "ellipsis")
+                                .font(.system(size: 12, weight: .semibold))
+                                .foregroundStyle(.secondary)
+                                .frame(width: 22, height: 18)
+                                .contentShape(Rectangle())
+                        }
+                        .menuStyle(.borderlessButton)
+                        .menuIndicator(.hidden)
+                        .fixedSize()
+                    } else if conversation.unread && conversation.unreadCount > 1 {
+                        Text("\(conversation.unreadCount)")
+                            .font(.system(size: 10.5, weight: .bold))
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 1.5)
+                            .background(Color.accentColor, in: Capsule())
+                    }
+                }
+            }
+        }
+        .padding(.vertical, 4)
+        .contentShape(Rectangle())
+        .onHover { hovering in
+            isHovered = hovering
+        }
+    }
+
+    public static func formatRelativeDate(_ date: Date) -> String {
+        let cal = Calendar.current
+        if cal.isDateInToday(date) {
+            return date.formatted(date: .omitted, time: .shortened)
+        } else if cal.isDateInYesterday(date) {
+            return "Yesterday"
+        } else if let weekAgo = cal.date(byAdding: .day, value: -6, to: Date()), date > weekAgo {
+            return date.formatted(.dateTime.weekday(.abbreviated))
+        } else {
+            return date.formatted(.dateTime.month(.abbreviated).day())
+        }
+    }
+}

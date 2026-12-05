@@ -1,0 +1,419 @@
+import Foundation
+
+public struct APIError: LocalizedError, Sendable {
+    public let statusCode: Int
+    public let message: String
+
+    public var errorDescription: String? { message }
+}
+
+public actor APIClient {
+    private let endpoint: CoreEndpoint
+    private let session: URLSession
+    private let decoder: JSONDecoder
+    private let encoder: JSONEncoder
+
+    public init(endpoint: CoreEndpoint) {
+        self.endpoint = endpoint
+        let config = URLSessionConfiguration.default
+        config.timeoutIntervalForRequest = 30
+        config.timeoutIntervalForResource = 300
+        self.session = URLSession(configuration: config)
+        self.decoder = JSONDecoder()
+        self.encoder = JSONEncoder()
+    }
+
+    nonisolated public var baseURL: URL { endpoint.baseURL }
+    nonisolated public var token: String { endpoint.token }
+
+    nonisolated public func mediaURL(for attachment: MediaAttachment, thumbnail: Bool = false) -> URL? {
+        let primaryID = thumbnail ? attachment.thumbnailMediaId : attachment.mediaId
+        let fallbackID = thumbnail ? attachment.mediaId : attachment.thumbnailMediaId
+        let useThumb: Bool
+        let id: String
+        if let primaryID, !primaryID.isEmpty {
+            id = primaryID
+            useThumb = thumbnail
+        } else if let fallbackID, !fallbackID.isEmpty {
+            id = fallbackID
+            useThumb = !thumbnail
+        } else {
+            return nil
+        }
+        let key = useThumb ? (attachment.thumbKeyB64 ?? attachment.decryptionKeyB64) : (attachment.decryptionKeyB64 ?? attachment.thumbKeyB64)
+        let url = endpoint.baseURL
+            .appendingPathComponent("api")
+            .appendingPathComponent("media")
+            .appendingPathComponent(id)
+        var comps = URLComponents(url: url, resolvingAgainstBaseURL: false)
+        var items = [URLQueryItem(name: "token", value: endpoint.token)]
+        if let key, !key.isEmpty {
+            items.append(URLQueryItem(name: "key", value: key))
+        }
+        if !attachment.mimeType.isEmpty {
+            items.append(URLQueryItem(name: "mime", value: attachment.mimeType))
+        }
+        comps?.queryItems = items
+        return comps?.url
+    }
+
+    nonisolated public func avatarURL(participantId: String) -> URL? {
+        guard !participantId.isEmpty else { return nil }
+        let url = endpoint.baseURL
+            .appendingPathComponent("api")
+            .appendingPathComponent("avatars")
+            .appendingPathComponent(participantId)
+        var comps = URLComponents(url: url, resolvingAgainstBaseURL: false)
+        comps?.queryItems = [URLQueryItem(name: "token", value: endpoint.token)]
+        return comps?.url
+    }
+
+    // MARK: - Core Requests
+
+    private func buildURL(segments: [String], query: [URLQueryItem] = []) -> URL {
+        var url = endpoint.baseURL
+        for seg in segments {
+            url.appendPathComponent(seg)
+        }
+        var comps = URLComponents(url: url, resolvingAgainstBaseURL: false)!
+        if !query.isEmpty {
+            comps.queryItems = query
+        }
+        return comps.url!
+    }
+
+    private func request<T: Decodable>(_ segments: [String], method: String = "GET", query: [URLQueryItem] = [], body: Data? = nil, contentType: String? = "application/json") async throws -> T {
+        var req = URLRequest(url: buildURL(segments: segments, query: query))
+        req.httpMethod = method
+        req.setValue("Bearer \(endpoint.token)", forHTTPHeaderField: "Authorization")
+        if let body {
+            req.httpBody = body
+            if let contentType {
+                req.setValue(contentType, forHTTPHeaderField: "Content-Type")
+            }
+        }
+
+        let (data, resp) = try await session.data(for: req)
+        guard let http = resp as? HTTPURLResponse else {
+            throw APIError(statusCode: 0, message: "Invalid response from sync core")
+        }
+        guard (200..<300).contains(http.statusCode) else {
+            if let errObj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+               let msg = errObj["error"] as? String {
+                throw APIError(statusCode: http.statusCode, message: msg)
+            }
+            throw APIError(statusCode: http.statusCode, message: "HTTP \(http.statusCode)")
+        }
+        return try decoder.decode(T.self, from: data)
+    }
+
+    private func request<T: Decodable>(_ path: String, method: String = "GET", query: [URLQueryItem] = [], body: Data? = nil, contentType: String? = "application/json") async throws -> T {
+        let segments = path.split(separator: "/").map(String.init)
+        return try await request(segments, method: method, query: query, body: body, contentType: contentType)
+    }
+
+    private func requestVoid(_ segments: [String], method: String = "POST", query: [URLQueryItem] = [], body: Data? = nil) async throws {
+        struct OKResp: Decodable { let ok: Bool? }
+        let _: OKResp = try await request(segments, method: method, query: query, body: body)
+    }
+
+    private func requestVoid(_ path: String, method: String = "POST", query: [URLQueryItem] = [], body: Data? = nil) async throws {
+        let segments = path.split(separator: "/").map(String.init)
+        try await requestVoid(segments, method: method, query: query, body: body)
+    }
+
+    // MARK: - Status & Lifecycle
+
+    public func status() async throws -> StatusResponse {
+        try await request("api/status")
+    }
+
+    public func startGaiaPairing(rawCookies: String? = nil, cookies: [String: String]? = nil) async throws -> PairingStatus {
+        struct Body: Encodable {
+            let rawCookies: String?
+            let cookies: [String: String]?
+        }
+        let data = try encoder.encode(Body(rawCookies: rawCookies, cookies: cookies))
+        return try await request("api/pair/gaia", method: "POST", body: data)
+    }
+
+    public func startQRPairing() async throws -> PairingStatus {
+        try await request("api/pair/qr", method: "POST")
+    }
+
+    public func cancelPairing() async throws {
+        try await requestVoid("api/pair/cancel", method: "POST")
+    }
+
+    public func unpair() async throws -> StatusResponse {
+        try await request("api/unpair", method: "POST")
+    }
+
+    public func reconnect() async throws -> StatusResponse {
+        try await request("api/reconnect", method: "POST")
+    }
+
+    public func takeoverSession() async throws -> StatusResponse {
+        try await request("api/takeover", method: "POST")
+    }
+
+    public func triggerSync() async throws {
+        try await requestVoid("api/sync", method: "POST")
+    }
+
+    // MARK: - Conversations & Messages
+
+    public func listConversations(folder: String = "inbox", limit: Int = 200) async throws -> [Conversation] {
+        try await request("api/conversations", query: [
+            URLQueryItem(name: "folder", value: folder),
+            URLQueryItem(name: "limit", value: "\(limit)")
+        ])
+    }
+
+    public func createConversation(numbers: [String], groupName: String? = nil, createRcsGroup: Bool = false) async throws -> Conversation {
+        struct Body: Encodable {
+            let numbers: [String]
+            let groupName: String?
+            let createRcsGroup: Bool
+        }
+        let data = try encoder.encode(Body(numbers: numbers, groupName: groupName, createRcsGroup: createRcsGroup))
+        return try await request("api/conversations", method: "POST", body: data)
+    }
+
+    public func listMessages(conversationId: String, limit: Int = 80, before: Int64 = 0, beforeId: String? = nil, refresh: Bool = false) async throws -> [Message] {
+        var q = [URLQueryItem(name: "limit", value: "\(limit)")]
+        if before > 0 { q.append(URLQueryItem(name: "before", value: "\(before)")) }
+        if let beforeId, !beforeId.isEmpty { q.append(URLQueryItem(name: "beforeId", value: beforeId)) }
+        if refresh { q.append(URLQueryItem(name: "refresh", value: "1")) }
+        return try await request(["api", "conversations", conversationId, "messages"], query: q)
+    }
+
+    public func requestFullSizeMedia(messageId: String, actionMessageId: String) async throws {
+        struct Body: Encodable { let messageId: String; let actionMessageId: String }
+        let data = try encoder.encode(Body(messageId: messageId, actionMessageId: actionMessageId))
+        try await requestVoid(["api", "media", "request-full"], method: "POST", body: data)
+    }
+
+    public func sendMessage(conversationId: String, text: String, replyToId: String? = nil, forceRcs: Bool = false, simNumber: Int32 = 0) async throws -> Message {
+        struct Body: Encodable {
+            let conversationId: String
+            let text: String
+            let replyToId: String?
+            let forceRcs: Bool
+            let simNumber: Int32
+        }
+        let data = try encoder.encode(Body(conversationId: conversationId, text: text, replyToId: replyToId, forceRcs: forceRcs, simNumber: simNumber))
+        return try await request("api/messages/send", method: "POST", body: data)
+    }
+
+    public func sendMedia(conversationId: String, fileURL: URL, caption: String = "", replyToId: String? = nil) async throws -> Message {
+        let fileData = try Data(contentsOf: fileURL)
+        return try await sendMediaData(
+            conversationId: conversationId,
+            data: fileData,
+            fileName: fileURL.lastPathComponent,
+            mimeType: Self.mimeType(for: fileURL.pathExtension),
+            caption: caption,
+            replyToId: replyToId
+        )
+    }
+
+    public func sendMediaData(conversationId: String, data: Data, fileName: String, mimeType: String, caption: String = "", replyToId: String? = nil) async throws -> Message {
+        let boundary = "Boundary-\(UUID().uuidString)"
+        var body = Data()
+        func appendField(_ name: String, _ value: String) {
+            body.append("--\(boundary)\r\n".data(using: .utf8)!)
+            body.append("Content-Disposition: form-data; name=\"\(name)\"\r\n\r\n".data(using: .utf8)!)
+            body.append("\(value)\r\n".data(using: .utf8)!)
+        }
+        appendField("conversationId", conversationId)
+        appendField("mimeType", mimeType)
+        if !caption.isEmpty { appendField("caption", caption) }
+        if let replyToId, !replyToId.isEmpty { appendField("replyToId", replyToId) }
+
+        body.append("--\(boundary)\r\n".data(using: .utf8)!)
+        body.append("Content-Disposition: form-data; name=\"file\"; filename=\"\(fileName)\"\r\n".data(using: .utf8)!)
+        body.append("Content-Type: \(mimeType)\r\n\r\n".data(using: .utf8)!)
+        body.append(data)
+        body.append("\r\n--\(boundary)--\r\n".data(using: .utf8)!)
+
+        return try await request(
+            "api/messages/send-media",
+            method: "POST",
+            body: body,
+            contentType: "multipart/form-data; boundary=\(boundary)"
+        )
+    }
+
+    public func sendReaction(conversationId: String, messageId: String, emoji: String, action: String = "add") async throws {
+        struct Body: Encodable {
+            let conversationId: String
+            let messageId: String
+            let emoji: String
+            let action: String
+        }
+        let data = try encoder.encode(Body(conversationId: conversationId, messageId: messageId, emoji: emoji, action: action))
+        try await requestVoid("api/messages/react", method: "POST", body: data)
+    }
+
+    public func deleteMessage(conversationId: String, messageId: String) async throws {
+        try await requestVoid(["api", "messages", messageId], method: "DELETE", query: [
+            URLQueryItem(name: "conversationId", value: conversationId)
+        ])
+    }
+
+    public func markRead(conversationId: String, messageId: String? = nil) async throws {
+        struct Body: Encodable { let messageId: String? }
+        let data = try encoder.encode(Body(messageId: messageId))
+        try await requestVoid(["api", "conversations", conversationId, "read"], method: "POST", body: data)
+    }
+
+    public func setTyping(conversationId: String, typing: Bool) async throws {
+        struct Body: Encodable { let typing: Bool }
+        let data = try encoder.encode(Body(typing: typing))
+        try await requestVoid(["api", "conversations", conversationId, "typing"], method: "POST", body: data)
+    }
+
+    public func conversationAction(conversationId: String, action: String, name: String? = nil) async throws {
+        struct Body: Encodable { let action: String; let name: String? }
+        let data = try encoder.encode(Body(action: action, name: name))
+        try await requestVoid(["api", "conversations", conversationId, "action"], method: "POST", body: data)
+    }
+
+    public func saveDraft(conversationId: String, text: String) async throws {
+        struct Body: Encodable { let text: String }
+        let data = try encoder.encode(Body(text: text))
+        try await requestVoid(["api", "conversations", conversationId, "draft"], method: "POST", body: data)
+    }
+
+    public func leaveGroup(conversationId: String) async throws {
+        try await requestVoid(["api", "conversations", conversationId, "leave"], method: "POST")
+    }
+
+    public func search(query: String, limit: Int = 50) async throws -> SearchResult {
+        try await request("api/search", query: [
+            URLQueryItem(name: "q", value: query),
+            URLQueryItem(name: "limit", value: "\(limit)")
+        ])
+    }
+
+    public func listContacts(query: String = "") async throws -> [Contact] {
+        var q: [URLQueryItem] = []
+        if !query.isEmpty { q.append(URLQueryItem(name: "q", value: query)) }
+        return try await request("api/contacts", query: q)
+    }
+
+    public func downloadMediaToTempFile(attachment: MediaAttachment) async throws -> URL {
+        if let localPath = attachment.localPath, FileManager.default.fileExists(atPath: localPath) {
+            return URL(fileURLWithPath: localPath)
+        }
+        guard let url = mediaURL(for: attachment, thumbnail: false) else {
+            throw APIError(statusCode: 400, message: "Missing media URL")
+        }
+        let (data, _) = try await session.data(from: url)
+        let ext = Self.fileExtension(for: attachment.mimeType, fallbackName: attachment.fileName)
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("GMessagePreview", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let fileName = (attachment.fileName?.isEmpty == false) ? attachment.fileName! : "\(attachment.mediaId).\(ext)"
+        let dest = dir.appendingPathComponent(fileName)
+        try data.write(to: dest, options: .atomic)
+        return dest
+    }
+
+    // MARK: - SSE Event Stream
+
+    public nonisolated func eventStream() -> AsyncStream<SSEEvent> {
+        let ep = self.endpoint
+        return AsyncStream { continuation in
+            let task = Task {
+                let config = URLSessionConfiguration.default
+                config.timeoutIntervalForRequest = 120
+                config.timeoutIntervalForResource = .infinity
+                let sseSession = URLSession(configuration: config)
+                let decoder = JSONDecoder()
+                var hadConnectedOnce = false
+
+                while !Task.isCancelled {
+                    var req = URLRequest(url: ep.baseURL.appendingPathComponent("api").appendingPathComponent("events"))
+                    req.setValue("Bearer \(ep.token)", forHTTPHeaderField: "Authorization")
+                    req.setValue("text/event-stream", forHTTPHeaderField: "Accept")
+                    do {
+                        let (bytes, resp) = try await sseSession.bytes(for: req)
+                        guard let http = resp as? HTTPURLResponse, http.statusCode == 200 else {
+                            try await Task.sleep(for: .seconds(2))
+                            continue
+                        }
+                        if hadConnectedOnce {
+                            continuation.yield(SSEEvent(
+                                type: "sse_reconnected",
+                                timestamp: Int64(Date().timeIntervalSince1970 * 1000),
+                                status: nil,
+                                conversation: nil,
+                                message: nil,
+                                conversationId: nil,
+                                messageId: nil,
+                                typing: nil,
+                                pairing: nil,
+                                isNewIncoming: nil
+                            ))
+                        }
+                        hadConnectedOnce = true
+                        for try await line in bytes.lines {
+                            if Task.isCancelled { break }
+                            guard line.hasPrefix("data: ") else { continue }
+                            let payload = String(line.dropFirst(6))
+                            if let data = payload.data(using: .utf8),
+                               let event = try? decoder.decode(SSEEvent.self, from: data) {
+                                continuation.yield(event)
+                            }
+                        }
+                    } catch {
+                        if Task.isCancelled { break }
+                        try? await Task.sleep(for: .seconds(2))
+                    }
+                }
+                continuation.finish()
+            }
+            continuation.onTermination = { _ in
+                task.cancel()
+            }
+        }
+    }
+
+    // MARK: - MIME helpers
+
+    public nonisolated static func mimeType(for ext: String) -> String {
+        switch ext.lowercased() {
+        case "jpg", "jpeg": return "image/jpeg"
+        case "png": return "image/png"
+        case "gif": return "image/gif"
+        case "webp": return "image/webp"
+        case "heic": return "image/heic"
+        case "mp4", "m4v": return "video/mp4"
+        case "mov": return "video/quicktime"
+        case "mp3": return "audio/mpeg"
+        case "m4a": return "audio/mp4"
+        case "pdf": return "application/pdf"
+        default: return "application/octet-stream"
+        }
+    }
+
+    public nonisolated static func fileExtension(for mime: String, fallbackName: String?) -> String {
+        if let name = fallbackName, let ext = name.split(separator: ".").last, ext.count <= 5 {
+            return String(ext)
+        }
+        switch mime.lowercased() {
+        case "image/jpeg": return "jpg"
+        case "image/png": return "png"
+        case "image/gif": return "gif"
+        case "image/webp": return "webp"
+        case "image/heic": return "heic"
+        case "video/mp4": return "mp4"
+        case "video/quicktime": return "mov"
+        case "audio/mp4": return "m4a"
+        case "audio/mpeg": return "mp3"
+        case "application/pdf": return "pdf"
+        default: return "bin"
+        }
+    }
+}

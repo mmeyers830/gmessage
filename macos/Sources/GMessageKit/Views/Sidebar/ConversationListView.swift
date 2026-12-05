@@ -1,0 +1,318 @@
+import SwiftUI
+
+public struct ConversationListView: View {
+    @Bindable public var state: AppState
+
+    public init(state: AppState) {
+        self.state = state
+    }
+
+    public var body: some View {
+        VStack(spacing: 0) {
+            // Filter bar
+            Picker("Filter", selection: $state.sidebarFilter) {
+                ForEach(SidebarFilter.allCases) { filter in
+                    if filter == .unread && state.unreadMessageCount > 0 {
+                        Text("Unread (\(state.unreadMessageCount))").tag(filter)
+                    } else {
+                        Text(filter.rawValue).tag(filter)
+                    }
+                }
+            }
+            .pickerStyle(.segmented)
+            .labelsHidden()
+            .padding(.horizontal, 12)
+            .padding(.top, 8)
+            .padding(.bottom, 8)
+
+            // Search results or conversation list
+            if !state.searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+               let results = state.searchResults {
+                searchResultsList(results)
+            } else {
+                conversationList
+            }
+
+            Divider()
+            connectionStatusFooter
+        }
+        .searchable(text: $state.searchQuery, placement: .sidebar, prompt: "Search messages")
+        .onChange(of: state.searchQuery) { _, newValue in
+            Task { await state.runSearch(newValue) }
+        }
+    }
+
+    private var conversationList: some View {
+        List(selection: Binding(
+            get: { state.selectedConversationId },
+            set: { state.selectConversation($0) }
+        )) {
+            if !state.pinnedConversations.isEmpty {
+                Section("Pinned") {
+                    ForEach(state.pinnedConversations) { conv in
+                        row(for: conv)
+                    }
+                }
+                Section("Messages") {
+                    ForEach(state.regularConversations) { conv in
+                        row(for: conv)
+                    }
+                }
+            } else {
+                ForEach(state.regularConversations) { conv in
+                    row(for: conv)
+                }
+            }
+        }
+        .listStyle(.sidebar)
+        .overlay {
+            if state.filteredConversations.isEmpty {
+                VStack(spacing: 10) {
+                    Image(systemName: state.sidebarFilter == .unread ? "checkmark.circle" : "bubble.left.and.bubble.right")
+                        .font(.system(size: 30))
+                        .foregroundStyle(.secondary)
+                    Text(emptyTitle)
+                        .font(.headline)
+                        .foregroundStyle(.secondary)
+                    if state.status.state == .unpaired {
+                        Button("Pair Google Messages") {
+                            state.showPairingSheet = true
+                        }
+                        .buttonStyle(.borderedProminent)
+                    }
+                }
+                .padding()
+            }
+        }
+    }
+
+    private func row(for conv: Conversation) -> some View {
+        ConversationRowView(
+            conversation: conv,
+            isSelected: state.selectedConversationId == conv.id,
+            displayName: state.resolvedConversationName(conv),
+            draft: state.drafts[conv.id],
+            typingLabel: state.typingByConversation[conv.id],
+            api: state.api,
+            onAction: { action in
+                Task {
+                    if action == "mark_read" {
+                        await state.markConversationRead(conv.id)
+                    } else {
+                        await state.performConversationAction(action, conversationId: conv.id)
+                    }
+                }
+            }
+        )
+        .tag(conv.id)
+        .swipeActions(edge: .leading, allowsFullSwipe: true) {
+            Button {
+                Task {
+                    if conv.unread {
+                        await state.markConversationRead(conv.id)
+                    } else {
+                        await state.performConversationAction("mark_unread", conversationId: conv.id)
+                    }
+                }
+            } label: {
+                Label(conv.unread ? "Read" : "Unread", systemImage: conv.unread ? "envelope.open" : "envelope.badge")
+            }
+            .tint(.blue)
+
+            Button {
+                Task {
+                    await state.performConversationAction(conv.isPinned ? "unpin" : "pin", conversationId: conv.id)
+                }
+            } label: {
+                Label(conv.isPinned ? "Unpin" : "Pin", systemImage: conv.isPinned ? "pin.slash" : "pin")
+            }
+            .tint(.orange)
+        }
+        .swipeActions(edge: .trailing, allowsFullSwipe: true) {
+            Button {
+                Task {
+                    await state.performConversationAction(conv.isArchived ? "unarchive" : "archive", conversationId: conv.id)
+                }
+            } label: {
+                Label(conv.isArchived ? "Unarchive" : "Archive", systemImage: conv.isArchived ? "tray.and.arrow.up" : "archivebox")
+            }
+            .tint(.purple)
+
+            Button {
+                Task {
+                    await state.performConversationAction(conv.isMuted ? "unmute" : "mute", conversationId: conv.id)
+                }
+            } label: {
+                Label(conv.isMuted ? "Unmute" : "Mute", systemImage: conv.isMuted ? "bell" : "bell.slash")
+            }
+            .tint(.indigo)
+        }
+        .contextMenu {
+            Button(conv.isPinned ? "Unpin Conversation" : "Pin Conversation") {
+                Task { await state.performConversationAction(conv.isPinned ? "unpin" : "pin", conversationId: conv.id) }
+            }
+            Button(conv.unread ? "Mark as Read" : "Mark as Unread") {
+                Task {
+                    if conv.unread {
+                        await state.markConversationRead(conv.id)
+                    } else {
+                        await state.performConversationAction("mark_unread", conversationId: conv.id)
+                    }
+                }
+            }
+            Button(conv.isMuted ? "Unmute Notifications" : "Mute Notifications") {
+                Task { await state.performConversationAction(conv.isMuted ? "unmute" : "mute", conversationId: conv.id) }
+            }
+            Button(conv.isArchived ? "Move to Inbox" : "Archive Conversation") {
+                Task { await state.performConversationAction(conv.isArchived ? "unarchive" : "archive", conversationId: conv.id) }
+            }
+            Divider()
+            if let phone = conv.primaryPhoneNumber {
+                Button("Copy Phone Number") {
+                    state.copyToClipboard(phone, label: "Copied \(phone)")
+                }
+            }
+            Divider()
+            Button("Delete Conversation", role: .destructive) {
+                Task { await state.performConversationAction("delete", conversationId: conv.id) }
+            }
+        }
+    }
+
+    private func searchResultsList(_ results: SearchResult) -> some View {
+        List {
+            if !results.conversations.isEmpty {
+                Section("Conversations") {
+                    ForEach(results.conversations) { conv in
+                        Button {
+                            state.selectConversation(conv.id)
+                        } label: {
+                            ConversationRowView(
+                                conversation: conv,
+                                isSelected: state.selectedConversationId == conv.id,
+                                displayName: state.resolvedConversationName(conv),
+                                draft: state.drafts[conv.id],
+                                typingLabel: nil,
+                                api: state.api
+                            )
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+            }
+            if !results.messages.isEmpty {
+                Section("Matching Messages") {
+                    ForEach(results.messages) { msg in
+                        Button {
+                            state.selectConversation(msg.conversationId)
+                        } label: {
+                            VStack(alignment: .leading, spacing: 3) {
+                                HStack {
+                                    Text(state.resolvedSenderName(for: msg))
+                                        .font(.system(size: 12.5, weight: .semibold))
+                                    Spacer()
+                                    Text(ConversationRowView.formatRelativeDate(msg.date))
+                                        .font(.caption2)
+                                        .foregroundStyle(.secondary)
+                                }
+                                Text(msg.text)
+                                    .font(.system(size: 12))
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(2)
+                            }
+                            .padding(.vertical, 3)
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+            }
+            if results.conversations.isEmpty && results.messages.isEmpty {
+                Text("No results for \"\(state.searchQuery)\"")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+                    .frame(maxWidth: .infinity, alignment: .center)
+                    .padding(.vertical, 24)
+            }
+        }
+        .listStyle(.sidebar)
+    }
+
+    private var connectionStatusFooter: some View {
+        HStack(spacing: 8) {
+            Circle()
+                .fill(statusDotColor)
+                .frame(width: 8, height: 8)
+
+            VStack(alignment: .leading, spacing: 1) {
+                HStack(spacing: 5) {
+                    Text(state.status.state.displayTitle)
+                        .font(.system(size: 11.5, weight: .semibold))
+                    if state.status.syncing {
+                        ProgressView()
+                            .controlSize(.mini)
+                    }
+                    if state.status.phoneBatteryLow {
+                        Image(systemName: "battery.25")
+                            .font(.system(size: 10))
+                            .foregroundStyle(.orange)
+                            .help("Paired phone battery is low")
+                    }
+                }
+                if state.status.pendingOutbox > 0 {
+                    Text("\(state.status.pendingOutbox) queued to send")
+                        .font(.system(size: 10))
+                        .foregroundStyle(.orange)
+                } else if let msg = state.status.statusMessage, !state.status.state.isHealthy {
+                    Text(msg)
+                        .font(.system(size: 10))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
+            }
+
+            Spacer()
+
+            if state.status.state == .browserTakeover {
+                Button("Use Here") {
+                    Task { await state.takeoverSession() }
+                }
+                .controlSize(.small)
+                .buttonStyle(.borderedProminent)
+            } else if state.status.state == .unpaired || state.status.state == .authExpired {
+                Button("Pair") {
+                    state.showPairingSheet = true
+                }
+                .controlSize(.small)
+                .buttonStyle(.borderedProminent)
+            } else if !state.status.state.isHealthy {
+                Button {
+                    Task { await state.reconnectAndSync() }
+                } label: {
+                    Image(systemName: "arrow.clockwise")
+                }
+                .buttonStyle(.borderless)
+                .help("Reconnect")
+            }
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 8)
+        .background(.ultraThinMaterial)
+    }
+
+    private var statusDotColor: Color {
+        switch state.status.state {
+        case .connected: return .green
+        case .syncing, .connecting, .reconnecting, .pairing: return .orange
+        case .browserTakeover, .phoneOffline: return .yellow
+        case .unpaired, .authExpired: return .red
+        }
+    }
+
+    private var emptyTitle: String {
+        switch state.sidebarFilter {
+        case .inbox: return "No Conversations"
+        case .unread: return "All Caught Up"
+        case .archived: return "No Archived Chats"
+        }
+    }
+}

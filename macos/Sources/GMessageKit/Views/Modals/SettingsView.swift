@@ -1,0 +1,201 @@
+import Contacts
+import SwiftUI
+import UserNotifications
+
+public struct SettingsView: View {
+    @Bindable public var state: AppState
+    @Bindable private var updater = UpdateService.shared
+    @State private var launchAtLogin: Bool = LoginItemService.shared.isEnabled
+    @State private var loginItemError: String?
+    @State private var contactsGranted: Bool = ContactsService.shared.authorizationStatus == .authorized
+    @State private var confirmUnpair = false
+
+    public init(state: AppState) {
+        self.state = state
+    }
+
+    public var body: some View {
+        TabView {
+            generalTab
+                .tabItem { Label("General", systemImage: "gearshape") }
+
+            integrationsTab
+                .tabItem { Label("macOS", systemImage: "macwindow") }
+
+            accountTab
+                .tabItem { Label("Account & Sync", systemImage: "arrow.triangle.2.circlepath") }
+        }
+        .frame(width: 480, height: 320)
+        .padding(16)
+    }
+
+    private var generalTab: some View {
+        Form {
+            Toggle("Keep syncing in menu bar when window is closed", isOn: $state.keepRunningInMenuBar)
+
+            Toggle("Launch GMessage at login", isOn: $launchAtLogin)
+                .disabled(!LoginItemService.shared.isSupported)
+                .onChange(of: launchAtLogin) { _, newValue in
+                    do {
+                        try LoginItemService.shared.setEnabled(newValue)
+                        loginItemError = nil
+                    } catch {
+                        loginItemError = error.localizedDescription
+                        launchAtLogin = LoginItemService.shared.isEnabled
+                    }
+                }
+
+            if let loginItemError {
+                Text(loginItemError)
+                    .font(.caption)
+                    .foregroundStyle(.red)
+            } else if !LoginItemService.shared.isSupported {
+                Text("Install GMessage.app into /Applications to enable Launch at Login.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+
+            Toggle("Send RCS typing indicators", isOn: $state.sendTypingIndicators)
+
+            Picker("Outgoing Bubble Colors", selection: $state.bubbleColorStyle) {
+                Text("Apple Style (Blue RCS, Green SMS)").tag("apple")
+                Text("Google Style (Deep Blue RCS, Soft Blue SMS)").tag("google")
+            }
+
+            Section("Software Updates") {
+                Toggle("Automatically check for updates", isOn: $updater.automaticallyCheckForUpdates)
+
+                HStack {
+                    Text("Version \(updater.currentVersion)")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                    Button("Check for Updates…") {
+                        Task { await updater.checkForUpdates(userInitiated: true) }
+                    }
+                }
+            }
+        }
+        .formStyle(.grouped)
+    }
+
+    private var integrationsTab: some View {
+        let notif = NotificationService.shared
+        return Form {
+            Toggle("Enable macOS notifications (with Quick Reply & OTP Copy)", isOn: $state.notificationsEnabled)
+
+            HStack {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(notificationStatusLabel(notif))
+                        .font(.caption)
+                        .foregroundStyle(notif.authorizationStatus == .authorized ? Color.green : Color.orange)
+                    if let err = notif.lastError, !err.isEmpty {
+                        Text(err)
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                Spacer()
+                if notif.authorizationStatus == .notDetermined {
+                    Button("Allow Notifications") {
+                        notif.requestAuthorization()
+                    }
+                    .buttonStyle(.borderedProminent)
+                }
+                Button("Send Test") {
+                    notif.sendTestNotification(unreadCount: max(state.unreadMessageCount, 1))
+                }
+                Button("System Settings…") {
+                    notif.openSystemNotificationSettings()
+                }
+            }
+
+            Toggle("Index conversations in macOS Spotlight", isOn: $state.spotlightIndexingEnabled)
+
+            HStack {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("macOS Contacts")
+                    Text(contactsGranted ? "Connected — showing real names & photos" : "Grant access to enrich phone numbers with names and photos")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                Spacer()
+                if contactsGranted {
+                    Button("Refresh") {
+                        ContactsService.shared.refreshContacts()
+                        state.showToast("Refreshed macOS Contacts")
+                    }
+                } else {
+                    Button("Connect") {
+                        Task {
+                            contactsGranted = await ContactsService.shared.requestAccessAndLoad()
+                        }
+                    }
+                    .buttonStyle(.borderedProminent)
+                }
+            }
+        }
+        .formStyle(.grouped)
+    }
+
+    private var accountTab: some View {
+        Form {
+            LabeledContent("Connection Status") {
+                Text(state.status.state.displayTitle)
+                    .foregroundStyle(state.status.state.isHealthy ? .green : .orange)
+            }
+            if let sims = state.status.simCards, !sims.isEmpty {
+                LabeledContent("SIM Cards") {
+                    Text(sims.map { $0.carrier ?? "SIM \($0.number)" }.joined(separator: ", "))
+                }
+            }
+            if let last = state.status.lastSyncAt, last > 0 {
+                LabeledContent("Last Synced") {
+                    Text(Date(timeIntervalSince1970: Double(last) / 1000.0).formatted(date: .omitted, time: .standard))
+                }
+            }
+
+            HStack {
+                Button("Force Sync Now") {
+                    Task { await state.forceSync() }
+                }
+                Button("Reconnect") {
+                    Task { await state.reconnectAndSync() }
+                }
+                Spacer()
+                if state.status.paired {
+                    Button("Unpair Device", role: .destructive) {
+                        confirmUnpair = true
+                    }
+                } else {
+                    Button("Pair Phone") {
+                        state.showPairingSheet = true
+                    }
+                    .buttonStyle(.borderedProminent)
+                }
+            }
+        }
+        .formStyle(.grouped)
+        .confirmationDialog("Unpair Google Messages?", isPresented: $confirmUnpair) {
+            Button("Unpair & Clear Local Cache", role: .destructive) {
+                Task { await state.unpair() }
+            }
+            Button("Cancel", role: .cancel) {}
+        }
+    }
+
+    private func notificationStatusLabel(_ notif: NotificationService) -> String {
+        switch notif.authorizationStatus {
+        case .authorized:
+            return notif.badgeSetting == .enabled
+                ? "macOS notifications & Dock badges enabled"
+                : "Notifications allowed (Dock badge using icon fallback)"
+        case .denied:
+            return "macOS notifications disabled — Dock badge still active via icon overlay"
+        case .notDetermined:
+            return "Notification permission not yet granted — Dock badge still active"
+        default:
+            return "Dock badge active"
+        }
+    }
+}

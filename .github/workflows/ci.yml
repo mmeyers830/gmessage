@@ -1,0 +1,30 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test-and-build:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: core/go.mod
+          cache-dependency-path: core/go.sum
+
+      - name: Run Go tests & vet
+        working-directory: core
+        run: |
+          go vet ./...
+          go test -v ./...
+
+      - name: Run Swift tests
+        working-directory: macos
+        run: swift test
+
+      - name: Build Universal GMessage.app bundle
+        run: UNIVERSAL=1 bash scripts/bundle-app.sh release

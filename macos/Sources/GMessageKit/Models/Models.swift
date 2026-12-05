@@ -1,0 +1,307 @@
+import Foundation
+
+public enum ConnectionState: String, Codable, Sendable, Equatable {
+    case unpaired
+    case pairing
+    case connecting
+    case syncing
+    case connected
+    case phoneOffline = "phone_offline"
+    case browserTakeover = "browser_takeover"
+    case reconnecting
+    case authExpired = "auth_expired"
+
+    public var displayTitle: String {
+        switch self {
+        case .unpaired: return "Not Paired"
+        case .pairing: return "Pairing…"
+        case .connecting: return "Connecting…"
+        case .syncing: return "Syncing…"
+        case .connected: return "Connected"
+        case .phoneOffline: return "Phone Offline"
+        case .browserTakeover: return "Active Elsewhere"
+        case .reconnecting: return "Reconnecting…"
+        case .authExpired: return "Session Expired"
+        }
+    }
+
+    public var isHealthy: Bool {
+        self == .connected || self == .syncing
+    }
+}
+
+public struct SIMInfo: Codable, Sendable, Identifiable, Hashable {
+    public var id: Int32 { number }
+    public let number: Int32
+    public let carrier: String?
+    public let phoneNumber: String?
+    public let rcsEnabled: Bool
+}
+
+public struct PairingStatus: Codable, Sendable, Equatable {
+    public let mode: String
+    public let stage: String
+    public let emoji: String?
+    public let emojiUrl: String?
+    public let qrData: String?
+    public let error: String?
+    public let startedAt: Int64?
+}
+
+public struct StatusResponse: Codable, Sendable, Equatable {
+    public let state: ConnectionState
+    public let paired: Bool
+    public let connected: Bool
+    public let syncing: Bool
+    public let phoneBatteryLow: Bool
+    public let phoneConnection: String?
+    public let rcsEnabled: Bool
+    public let statusMessage: String?
+    public let lastSyncAt: Int64?
+    public let unreadTotal: Int
+    public let pendingOutbox: Int
+    public let activePairing: PairingStatus?
+    public let simCards: [SIMInfo]?
+
+    public static let initial = StatusResponse(
+        state: .connecting,
+        paired: false,
+        connected: false,
+        syncing: false,
+        phoneBatteryLow: false,
+        phoneConnection: nil,
+        rcsEnabled: false,
+        statusMessage: "Starting sync engine…",
+        lastSyncAt: nil,
+        unreadTotal: 0,
+        pendingOutbox: 0,
+        activePairing: nil,
+        simCards: nil
+    )
+}
+
+public struct Participant: Codable, Sendable, Identifiable, Hashable {
+    public let id: String
+    public let firstName: String?
+    public let fullName: String?
+    public let phoneNumber: String?
+    public let formattedNumber: String?
+    public let avatarHexColor: String?
+    public let contactId: String?
+    public let isMe: Bool
+
+    public var displayName: String {
+        if let full = fullName, !full.isEmpty { return full }
+        if let first = firstName, !first.isEmpty { return first }
+        if let fmt = formattedNumber, !fmt.isEmpty { return fmt }
+        if let num = phoneNumber, !num.isEmpty { return num }
+        return "Unknown"
+    }
+}
+
+public struct Conversation: Codable, Sendable, Identifiable, Hashable {
+    public let id: String
+    public var name: String
+    public var previewText: String
+    public var lastMessageId: String?
+    public var lastMessageTimestamp: Int64
+    public var unread: Bool
+    public var unreadCount: Int
+    public var isGroupChat: Bool
+    public var isRcs: Bool
+    public var isArchived: Bool
+    public var isSpam: Bool
+    public var isPinned: Bool
+    public var isMuted: Bool
+    public var readOnly: Bool
+    public var avatarHexColor: String?
+    public var groupAvatarUrl: String?
+    public var defaultOutgoingId: String?
+    public var simNumber: Int32?
+    public var participants: [Participant]
+    public var draft: String?
+
+    public var primaryOtherParticipant: Participant? {
+        participants.first(where: { !$0.isMe })
+    }
+
+    public var primaryPhoneNumber: String? {
+        primaryOtherParticipant?.phoneNumber ?? primaryOtherParticipant?.formattedNumber
+    }
+
+    public var lastMessageDate: Date {
+        Date(timeIntervalSince1970: Double(lastMessageTimestamp) / 1000.0)
+    }
+}
+
+public struct MediaAttachment: Codable, Sendable, Identifiable, Hashable {
+    public var id: String {
+        if !mediaId.isEmpty { return mediaId }
+        if let thumb = thumbnailMediaId, !thumb.isEmpty { return thumb }
+        if let local = localPath, !local.isEmpty { return local }
+        if let action = actionMessageId, !action.isEmpty { return action }
+        return "\(mimeType)-\(fileName ?? "")-\(size)"
+    }
+    public let mediaId: String
+    public let thumbnailMediaId: String?
+    public let fileName: String?
+    public let mimeType: String
+    public let size: Int64
+    public let width: Int64?
+    public let height: Int64?
+    public let decryptionKeyB64: String?
+    public let thumbKeyB64: String?
+    public let localPath: String?
+    public let actionMessageId: String?
+
+    public var isImage: Bool { mimeType.hasPrefix("image/") }
+    public var isVideo: Bool { mimeType.hasPrefix("video/") }
+    public var isAudio: Bool { mimeType.hasPrefix("audio/") }
+
+    public var isRenderable: Bool {
+        if mimeType.lowercased().hasPrefix("apple/plugin:") &&
+            (localPath?.isEmpty ?? true) &&
+            mediaId.isEmpty &&
+            (thumbnailMediaId?.isEmpty ?? true) {
+            return false
+        }
+        return true
+    }
+}
+
+public struct Reaction: Codable, Sendable, Hashable, Identifiable {
+    public var id: String { emoji }
+    public let emoji: String
+    public let participantIds: [String]
+}
+
+public struct LinkPreview: Codable, Sendable, Hashable {
+    public let url: String
+    public let title: String?
+    public let description: String?
+    public let imageUrl: String?
+    public let domain: String?
+}
+
+public struct ReplyInfo: Codable, Sendable, Hashable {
+    public let messageId: String
+    public let sender: String?
+    public let preview: String?
+}
+
+public struct Message: Codable, Sendable, Identifiable, Hashable {
+    public let id: String
+    public let tmpId: String?
+    public let conversationId: String
+    public let senderId: String?
+    public let senderName: String?
+    public let senderNumber: String?
+    public let isFromMe: Bool
+    public let timestamp: Int64
+    public let text: String
+    public let subject: String?
+    public let status: String
+    public let statusText: String?
+    public let isRcs: Bool
+    public let isSystem: Bool
+    public let attachments: [MediaAttachment]?
+    public let reactions: [Reaction]?
+    public let replyTo: ReplyInfo?
+    public let linkPreview: LinkPreview?
+    public let otpCode: String?
+
+    public var date: Date {
+        Date(timeIntervalSince1970: Double(timestamp) / 1000.0)
+    }
+
+    public var deliveryLabel: String? {
+        guard isFromMe else { return nil }
+        switch status {
+        case "sending": return "Sending…"
+        case "queued": return "Queued (offline)"
+        case "sent": return "Sent"
+        case "delivered": return "Delivered"
+        case "read": return "Read"
+        case "failed": return statusText ?? "Not Delivered"
+        default: return nil
+        }
+    }
+}
+
+public struct Contact: Codable, Sendable, Identifiable, Hashable {
+    public var id: String { "\(phoneNumber)|\(participantId ?? name)" }
+    public let participantId: String?
+    public let contactId: String?
+    public let name: String
+    public let phoneNumber: String
+    public let formattedNumber: String?
+    public let avatarHexColor: String?
+    public var fromMacContacts: Bool?
+}
+
+public struct SearchResult: Codable, Sendable {
+    public let conversations: [Conversation]
+    public let messages: [Message]
+}
+
+public struct TypingEventPayload: Codable, Sendable {
+    public let conversationId: String
+    public let participantId: String?
+    public let participant: String?
+    public let isTyping: Bool
+}
+
+public struct SSEEvent: Codable, Sendable {
+    public let type: String
+    public let timestamp: Int64
+    public let status: StatusResponse?
+    public let conversation: Conversation?
+    public let message: Message?
+    public let conversationId: String?
+    public let messageId: String?
+    public let typing: TypingEventPayload?
+    public let pairing: PairingStatus?
+    public let isNewIncoming: Bool?
+}
+
+public enum SidebarFilter: String, CaseIterable, Identifiable, Sendable {
+    case inbox = "All"
+    case unread = "Unread"
+    case archived = "Archived"
+
+    public var id: String { rawValue }
+
+    public var apiFolder: String {
+        switch self {
+        case .inbox: return "inbox"
+        case .unread: return "unread"
+        case .archived: return "archived"
+        }
+    }
+}
+
+public enum PhoneNormalizer {
+    public static func digitsOnly(_ raw: String) -> String {
+        let digits = raw.filter(\.isNumber)
+        if digits.count == 11 && digits.hasPrefix("1") {
+            return String(digits.dropFirst())
+        }
+        return digits
+    }
+
+    public static func initials(for name: String) -> String {
+        let parts = name
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .split(whereSeparator: { $0.isWhitespace || $0 == "-" })
+            .filter { !$0.isEmpty }
+        if parts.isEmpty { return "?" }
+        if parts.count == 1 {
+            let s = String(parts[0])
+            if s.first?.isNumber == true || s.first == "+" { return "#" }
+            return String(s.prefix(2)).uppercased()
+        }
+        let first = parts.first?.first.map(String.init) ?? ""
+        let last = parts.last?.first.map(String.init) ?? ""
+        return (first + last).uppercased()
+    }
+}
