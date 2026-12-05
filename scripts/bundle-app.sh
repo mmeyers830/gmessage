@@ -30,8 +30,12 @@ if [ -z "${SDKROOT:-}" ] && [ ! -d "/Applications/Xcode.app" ] && [ -d "/Library
 fi
 
 if [ "$UNIVERSAL" = "1" ]; then
-    (cd "$ROOT_DIR/macos" && swift build -c "$CONFIG" --arch arm64 --arch x86_64)
-    SWIFT_BIN="$(cd "$ROOT_DIR/macos" && swift build -c "$CONFIG" --arch arm64 --arch x86_64 --show-bin-path)/GMessage"
+    (cd "$ROOT_DIR/macos" && swift build -c "$CONFIG" --arch arm64)
+    (cd "$ROOT_DIR/macos" && swift build -c "$CONFIG" --arch x86_64)
+    ARM_BIN="$(cd "$ROOT_DIR/macos" && swift build -c "$CONFIG" --arch arm64 --show-bin-path)/GMessage"
+    X64_BIN="$(cd "$ROOT_DIR/macos" && swift build -c "$CONFIG" --arch x86_64 --show-bin-path)/GMessage"
+    lipo -create -output "$BUILD_DIR/GMessage-universal" "$ARM_BIN" "$X64_BIN"
+    SWIFT_BIN="$BUILD_DIR/GMessage-universal"
 else
     (cd "$ROOT_DIR/macos" && swift build -c "$CONFIG")
     SWIFT_BIN="$(cd "$ROOT_DIR/macos" && swift build -c "$CONFIG" --show-bin-path)/GMessage"
