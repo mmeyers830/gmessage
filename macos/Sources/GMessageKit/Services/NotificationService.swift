@@ -287,6 +287,9 @@ public final class NotificationService: NSObject, UNUserNotificationCenterDelega
                 if let otp {
                     NSPasteboard.general.clearContents()
                     NSPasteboard.general.setString(otp, forType: .string)
+                    if let convId, OTPAutoFillService.shared.markReadOnOTPUse {
+                        self.onMarkRead?(convId)
+                    }
                 }
             case UNNotificationDefaultActionIdentifier:
                 if let convId {

@@ -5,6 +5,7 @@ import UserNotifications
 public struct SettingsView: View {
     @Bindable public var state: AppState
     @Bindable private var updater = UpdateService.shared
+    @Bindable private var otpService = OTPAutoFillService.shared
     @State private var launchAtLogin: Bool = LoginItemService.shared.isEnabled
     @State private var loginItemError: String?
     @State private var contactsGranted: Bool = ContactsService.shared.authorizationStatus == .authorized
@@ -25,7 +26,7 @@ public struct SettingsView: View {
             accountTab
                 .tabItem { Label("Account & Sync", systemImage: "arrow.triangle.2.circlepath") }
         }
-        .frame(width: 480, height: 320)
+        .frame(width: 500, height: 430)
         .padding(16)
     }
 
@@ -110,28 +111,57 @@ public struct SettingsView: View {
                 }
             }
 
-            Toggle("Index conversations in macOS Spotlight", isOn: $state.spotlightIndexingEnabled)
+            Section("2FA Verification Codes") {
+                Toggle("Auto-copy incoming 2FA codes to clipboard", isOn: $otpService.autoCopyOTPCodes)
+                Toggle("Show floating Auto-Fill pill for 2FA codes", isOn: $otpService.showOTPAutoFillHUD)
+                Toggle("Mark conversation read after copying or auto-filling", isOn: $otpService.markReadOnOTPUse)
 
-            HStack {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("macOS Contacts")
-                    Text(contactsGranted ? "Connected — showing real names & photos" : "Grant access to enrich phone numbers with names and photos")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                }
-                Spacer()
-                if contactsGranted {
-                    Button("Refresh") {
-                        ContactsService.shared.refreshContacts()
-                        state.showToast("Refreshed macOS Contacts")
+                HStack {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("1-Click Auto-Fill into Active Field")
+                        Text(otpService.accessibilityGranted
+                             ? "Accessibility granted — clicking Auto-Fill pastes directly into any app"
+                             : "Grant Accessibility permission so Auto-Fill can paste into browsers & apps")
+                            .font(.caption)
+                            .foregroundStyle(otpService.accessibilityGranted ? Color.green : Color.secondary)
                     }
-                } else {
-                    Button("Connect") {
-                        Task {
-                            contactsGranted = await ContactsService.shared.requestAccessAndLoad()
+                    Spacer()
+                    if !otpService.accessibilityGranted {
+                        Button("Grant Access") {
+                            otpService.requestAccessibilityPermission()
                         }
+                        .buttonStyle(.borderedProminent)
                     }
-                    .buttonStyle(.borderedProminent)
+                    Button("Test Pill") {
+                        otpService.showTestHUD()
+                    }
+                }
+            }
+
+            Section("System Integrations") {
+                Toggle("Index conversations in macOS Spotlight", isOn: $state.spotlightIndexingEnabled)
+
+                HStack {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("macOS Contacts")
+                        Text(contactsGranted ? "Connected — showing real names & photos" : "Grant access to enrich phone numbers with names and photos")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    if contactsGranted {
+                        Button("Refresh") {
+                            ContactsService.shared.refreshContacts()
+                            state.showToast("Refreshed macOS Contacts")
+                        }
+                    } else {
+                        Button("Connect") {
+                            Task {
+                                contactsGranted = await ContactsService.shared.requestAccessAndLoad()
+                            }
+                        }
+                        .buttonStyle(.borderedProminent)
+                    }
                 }
             }
         }

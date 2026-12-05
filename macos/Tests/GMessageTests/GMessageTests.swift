@@ -1,3 +1,4 @@
+import AppKit
 import Foundation
 import Testing
 @testable import GMessageKit
@@ -158,5 +159,36 @@ struct GMessageTests {
         """
         #expect(UpdateService.parseSHA256(from: manifest, forAsset: "GMessage-1.0.1-universal.zip") == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855")
         #expect(UpdateService.sha256Hex(Data()) == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855")
+    }
+
+    @Test("OTPAutoFillService ignores muted threads and auto-copies unmuted codes")
+    @MainActor
+    func otpAutoFillMuteAndCopy() {
+        let svc = OTPAutoFillService.shared
+        let origCopy = svc.autoCopyOTPCodes
+        let origHUD = svc.showOTPAutoFillHUD
+        let origPasteboard = NSPasteboard.general.string(forType: .string)
+        defer {
+            svc.autoCopyOTPCodes = origCopy
+            svc.showOTPAutoFillHUD = origHUD
+            if let origPasteboard {
+                NSPasteboard.general.clearContents()
+                NSPasteboard.general.setString(origPasteboard, forType: .string)
+            }
+        }
+
+        svc.autoCopyOTPCodes = true
+        svc.showOTPAutoFillHUD = false
+
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString("before-otp", forType: .string)
+
+        // Muted thread must not overwrite clipboard
+        svc.handleIncomingOTP(code: "111222", sender: "Muted", conversationId: "c1", isMuted: true)
+        #expect(NSPasteboard.general.string(forType: .string) == "before-otp")
+
+        // Unmuted thread auto-copies the verification code
+        svc.handleIncomingOTP(code: "948201", sender: "Google", conversationId: "c2", isMuted: false)
+        #expect(NSPasteboard.general.string(forType: .string) == "948201")
     }
 }

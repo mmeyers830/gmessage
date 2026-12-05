@@ -236,6 +236,11 @@ public final class AppState {
                 await self?.markConversationRead(convId)
             }
         }
+        OTPAutoFillService.shared.onMarkRead = { [weak self] convId in
+            Task { @MainActor in
+                await self?.markConversationRead(convId)
+            }
+        }
     }
 
     private func setupSystemObservers() {
@@ -357,6 +362,15 @@ public final class AppState {
                         unreadCount: unreadMessageCount,
                         notificationsEnabled: notificationsEnabled
                     )
+                    if let otp = msg.otpCode, !otp.isEmpty {
+                        let senderLabel = conv.map { resolvedConversationName($0) } ?? resolvedSenderName(for: msg)
+                        OTPAutoFillService.shared.handleIncomingOTP(
+                            code: otp,
+                            sender: senderLabel,
+                            conversationId: msg.conversationId,
+                            isMuted: conv?.isMuted == true
+                        )
+                    }
                     let windowVisible = NSApp.windows.contains { $0.isVisible && $0.canBecomeMain && !$0.isMiniaturized }
                     if NSApp.isActive && windowVisible && selectedConversationId == msg.conversationId {
                         Task { await markConversationRead(msg.conversationId) }

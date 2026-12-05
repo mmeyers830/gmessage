@@ -36,7 +36,7 @@ GMessage checks GitHub Releases automatically in the background (and on demand v
 
 ### Native macOS Integrations
 - **Native Split View & Inspector** — macOS vibrancy sidebar, All / Unread / Archived filters, pinned threads, hover quick actions, Apple or Google bubble color themes, and slide-over Conversation Info inspector with Shared Media grid.
-- **macOS Notifications & Dock Unread Badge** — inline Quick Reply, Mark as Read, one-click Copy OTP verification code, active-window suppression, and reliable Dock + Menu Bar unread badges.
+- **macOS Notifications & 2FA Auto-Fill** — inline Quick Reply, Mark as Read, one-click Copy OTP, **automatic clipboard copy for incoming 2FA codes**, and a **non-activating floating Auto-Fill pill** that pastes verification codes directly into whatever text box is focused (works in Chrome, Arc, Safari, and every macOS app), plus reliable Dock + Menu Bar unread badges.
 - **macOS Contacts (`CNContactStore`)** — enriches phone numbers with real macOS Contacts names, photos, and New Message autocomplete.
 - **Menu Bar Extra & Launch at Login** — keep syncing in the background when the main window is closed, plus native `SMAppService` Launch at Login.
 - **Drag & Drop + `⌘V` Clipboard Paste + CoreSpotlight** — drop photos or paste screenshots directly into the composer, and search threads from Spotlight.

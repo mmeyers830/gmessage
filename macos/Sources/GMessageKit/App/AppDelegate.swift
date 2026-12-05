@@ -14,6 +14,7 @@ public final class GMessageAppDelegate: NSObject, NSApplicationDelegate {
     public func applicationDidBecomeActive(_ notification: Notification) {
         Task { @MainActor in
             await NotificationService.shared.refreshAuthorizationStatus()
+            OTPAutoFillService.shared.refreshAccessibilityStatus()
             appState?.syncDockBadge()
         }
     }
