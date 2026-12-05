@@ -24,8 +24,10 @@ run: build
 	open build/GMessage.app
 
 install: build
-	rm -rf /Applications/GMessage.app
-	cp -R build/GMessage.app /Applications/GMessage.app
+	@mkdir -p /Applications/GMessage.app
+	@rm -rf /Applications/GMessage.app/Contents
+	@cp -R build/GMessage.app/Contents /Applications/GMessage.app/Contents
+	@touch /Applications/GMessage.app
 	@echo "Installed /Applications/GMessage.app"
 
 clean:

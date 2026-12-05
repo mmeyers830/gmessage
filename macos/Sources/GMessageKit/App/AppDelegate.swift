@@ -7,6 +7,17 @@ public final class GMessageAppDelegate: NSObject, NSApplicationDelegate {
     public weak var appState: AppState?
 
     public func applicationDidFinishLaunching(_ notification: Notification) {
+        // Enforce single running instance — if another GMessage is already open, activate it and exit cleanly
+        if let bundleID = Bundle.main.bundleIdentifier {
+            let currentPID = ProcessInfo.processInfo.processIdentifier
+            let others = NSRunningApplication.runningApplications(withBundleIdentifier: bundleID)
+                .filter { $0.processIdentifier != currentPID && !$0.isTerminated }
+            if let existing = others.first {
+                existing.activate(options: [.activateAllWindows])
+                NSApp.terminate(nil)
+                return
+            }
+        }
         NSApp.setActivationPolicy(.regular)
         appState?.syncDockBadge()
     }

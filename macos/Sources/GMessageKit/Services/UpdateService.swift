@@ -265,7 +265,7 @@ public final class UpdateService {
             // Verify code signature integrity on the extracted bundle
             try await Self.runToolAsync("/usr/bin/codesign", args: ["--verify", "--deep", "--strict", newAppURL.path])
 
-            // 4. Write detached atomic swap + relaunch script
+            // 4. Write detached in-place swap + relaunch script (preserves .app inode so pinned Dock icon stays linked!)
             let pid = ProcessInfo.processInfo.processIdentifier
             let scriptURL = stagingDir.appendingPathComponent("apply-update.sh")
             let script = """
@@ -275,30 +275,42 @@ public final class UpdateService {
             TARGET="\(shellEscape(appURL.path))"
             NEW_APP="\(shellEscape(newAppURL.path))"
             STAGING="\(shellEscape(stagingDir.path))"
-            BACKUP="${TARGET}.previous"
+            BACKUP_CONTENTS="${STAGING}/Contents.previous"
 
-            # Wait up to 15s for the current app process to exit cleanly
+            # Wait up to 4s for graceful exit, then ensure old instance terminates cleanly
             i=0
-            while kill -0 "$OLD_PID" 2>/dev/null && [ $i -lt 75 ]; do
+            while kill -0 "$OLD_PID" 2>/dev/null && [ $i -lt 20 ]; do
                 sleep 0.2
                 i=$((i + 1))
             done
-
-            rm -rf "$BACKUP"
-            if [ -e "$TARGET" ]; then
-                mv "$TARGET" "$BACKUP"
+            if kill -0 "$OLD_PID" 2>/dev/null; then
+                kill -TERM "$OLD_PID" 2>/dev/null || true
+                sleep 0.8
             fi
-            if mv "$NEW_APP" "$TARGET"; then
-                rm -rf "$BACKUP"
+            if kill -0 "$OLD_PID" 2>/dev/null; then
+                kill -KILL "$OLD_PID" 2>/dev/null || true
+                sleep 0.3
+            fi
+
+            # Replace Contents inside TARGET to preserve TARGET's directory inode for pinned Dock icons
+            mkdir -p "$TARGET"
+            if [ -d "$TARGET/Contents" ]; then
+                mv "$TARGET/Contents" "$BACKUP_CONTENTS"
+            fi
+            if cp -R "$NEW_APP/Contents" "$TARGET/Contents"; then
+                rm -rf "$BACKUP_CONTENTS"
             else
-                if [ -e "$BACKUP" ]; then
-                    mv "$BACKUP" "$TARGET"
+                if [ -d "$BACKUP_CONTENTS" ]; then
+                    rm -rf "$TARGET/Contents"
+                    mv "$BACKUP_CONTENTS" "$TARGET/Contents"
                 fi
                 exit 1
             fi
 
+            /usr/bin/touch "$TARGET"
             /usr/bin/xattr -dr com.apple.quarantine "$TARGET" 2>/dev/null || true
-            /usr/bin/open -n "$TARGET"
+            /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f "$TARGET" 2>/dev/null || true
+            /usr/bin/open "$TARGET"
             rm -rf "$STAGING"
             """
             try script.write(to: scriptURL, atomically: true, encoding: .utf8)
@@ -312,8 +324,11 @@ public final class UpdateService {
             launcher.arguments = ["-c", "nohup \"\(scriptURL.path)\" >/dev/null 2>&1 &"]
             try launcher.run()
 
-            // Quit current app so the updater swaps and relaunches immediately
+            // Force clean exit immediately so the updater swaps and relaunches without stalling
             NSApp.terminate(nil)
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
+                exit(0)
+            }
         } catch {
             status = .error(error.localizedDescription)
         }
