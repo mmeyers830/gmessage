@@ -476,6 +476,20 @@ public final class AppState {
         selectConversation(list[next].id)
     }
 
+    public func selectNextUnreadConversation() {
+        let unread = unreadConversations
+        guard !unread.isEmpty else {
+            showToast("No unread conversations")
+            return
+        }
+        if let cur = selectedConversationId, let idx = unread.firstIndex(where: { $0.id == cur }) {
+            let next = unread[(idx + 1) % unread.count]
+            selectConversation(next.id)
+        } else {
+            selectConversation(unread[0].id)
+        }
+    }
+
     public func loadMessages(for conversationId: String, refresh: Bool = false) async {
         guard let api else { return }
         let hadMessages = !(messagesByConversation[conversationId]?.isEmpty ?? true)

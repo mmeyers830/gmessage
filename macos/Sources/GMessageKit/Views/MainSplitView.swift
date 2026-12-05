@@ -142,7 +142,7 @@ public struct MainSplitView: View {
                 } label: {
                     Image(systemName: "magnifyingglass")
                 }
-                .help("Quick Switcher (⌘K)")
+                .help("Quick Switcher (⌘P)")
 
                 if let conv = state.selectedConversation {
                     Button {

@@ -45,7 +45,8 @@ GMessage checks GitHub Releases automatically in the background (and on demand v
 | Shortcut | Action |
 |---|---|
 | `⌘N` | New message |
-| `⌘K` | Quick conversation switcher |
+| `⌘P` | Quick conversation switcher (keyboard navigable) |
+| `⌥⌘U` | Jump to next unread conversation |
 | `⌘F` | Search conversations & messages (FTS5) |
 | `⌘1` – `⌘9` | Jump to top conversations |
 | `⌥↑` / `⌥↓` | Previous / next conversation |

@@ -37,10 +37,24 @@ public struct GMessageApp: App {
                 Button("Quick Switcher…") {
                     state.showQuickSwitcher = true
                 }
-                .keyboardShortcut("k", modifiers: .command)
+                .keyboardShortcut("p", modifiers: .command)
             }
 
+            // Free ⌘P from default macOS Print so Quick Switcher owns ⌘P cleanly
+            CommandGroup(replacing: .printItem) {}
+
             CommandMenu("Conversation") {
+                Button("Quick Switcher…") {
+                    state.showQuickSwitcher = true
+                }
+                .keyboardShortcut("p", modifiers: .command)
+
+                Button("Next Unread Conversation") {
+                    state.selectNextUnreadConversation()
+                }
+                .keyboardShortcut("u", modifiers: [.command, .option])
+                .disabled(state.unreadConversations.isEmpty)
+
                 Button("Previous Conversation") {
                     state.stepConversation(delta: -1)
                 }
@@ -69,9 +83,15 @@ public struct GMessageApp: App {
                 .keyboardShortcut("m", modifiers: [.command, .shift])
                 .disabled(state.selectedConversation == nil)
 
-                Button("Mark Unread") {
+                Button(state.selectedConversation?.unread == true ? "Mark as Read" : "Mark as Unread") {
                     if let conv = state.selectedConversation {
-                        Task { await state.performConversationAction("mark_unread", conversationId: conv.id) }
+                        Task {
+                            if conv.unread {
+                                await state.markConversationRead(conv.id)
+                            } else {
+                                await state.performConversationAction("mark_unread", conversationId: conv.id)
+                            }
+                        }
                     }
                 }
                 .keyboardShortcut("u", modifiers: [.command, .shift])
@@ -93,13 +113,21 @@ public struct GMessageApp: App {
                 .keyboardShortcut("i", modifiers: .command)
                 .disabled(state.selectedConversation == nil)
 
-                Divider()
+                let recentConvs = Array(state.filteredConversations.prefix(9))
+                if !recentConvs.isEmpty {
+                    Divider()
 
-                ForEach(1...9, id: \.self) { num in
-                    Button("Conversation \(num)") {
-                        state.selectConversationByIndex(num - 1)
+                    Menu("Jump to Recent") {
+                        ForEach(Array(recentConvs.enumerated()), id: \.element.id) { idx, conv in
+                            let rawName = state.resolvedConversationName(conv)
+                            let shortName = rawName.count > 34 ? String(rawName.prefix(33)) + "…" : rawName
+                            let label = conv.unread ? "● \(shortName)" : shortName
+                            Button(label) {
+                                state.selectConversation(conv.id)
+                            }
+                            .keyboardShortcut(KeyEquivalent(Character("\(idx + 1)")), modifiers: .command)
+                        }
                     }
-                    .keyboardShortcut(KeyEquivalent(Character("\(num)")), modifiers: .command)
                 }
             }
 
