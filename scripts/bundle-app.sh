@@ -12,6 +12,7 @@ BUILD_NUMBER="${BUILD_NUMBER:-1}"
 mkdir -p "$BUILD_DIR"
 
 echo "==> Building Go sync core (gmessage-core) [universal=$UNIVERSAL, version=$APP_VERSION]..."
+rm -f "$BUILD_DIR/gmessage-core"
 if [ "$UNIVERSAL" = "1" ]; then
     (cd "$ROOT_DIR/core" && CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go build -ldflags="-s -w" -o "$BUILD_DIR/gmessage-core-arm64" .)
     (cd "$ROOT_DIR/core" && CGO_ENABLED=0 GOOS=darwin GOARCH=amd64 go build -ldflags="-s -w" -o "$BUILD_DIR/gmessage-core-amd64" .)
