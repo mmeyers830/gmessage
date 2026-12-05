@@ -80,23 +80,49 @@ public struct UpdateSheetView: View {
                     .font(.system(size: 12.5))
                     .foregroundStyle(.secondary)
 
-                if !update.releaseNotes.isEmpty {
+                let blocks = UpdateService.formattedReleaseNotes(from: update.releaseNotes)
+                if !blocks.isEmpty {
                     ScrollView {
-                        Text(update.releaseNotes)
-                            .font(.system(size: 12))
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .textSelection(.enabled)
-                            .padding(10)
+                        VStack(alignment: .leading, spacing: 6) {
+                            ForEach(Array(blocks.enumerated()), id: \.offset) { _, block in
+                                switch block {
+                                case .heading(let text):
+                                    Text(text)
+                                        .font(.system(size: 12.5, weight: .semibold))
+                                        .padding(.top, 2)
+                                case .bullet(let text):
+                                    HStack(alignment: .top, spacing: 6) {
+                                        Text("•")
+                                            .font(.system(size: 12, weight: .bold))
+                                            .foregroundStyle(.secondary)
+                                        markdownInlineText(text)
+                                            .font(.system(size: 12))
+                                    }
+                                case .paragraph(let text):
+                                    markdownInlineText(text)
+                                        .font(.system(size: 12))
+                                        .foregroundStyle(.secondary)
+                                }
+                            }
+                        }
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .textSelection(.enabled)
+                        .padding(10)
                     }
-                    .frame(maxHeight: 150)
+                    .frame(maxHeight: 160)
                     .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 8))
                     .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(Color.primary.opacity(0.08)))
                 }
 
-                if update.assetSize > 0 {
-                    Text("Download size: \(ByteCountFormatter.string(fromByteCount: update.assetSize, countStyle: .file))")
+                HStack {
+                    if update.assetSize > 0 {
+                        Text("Download size: \(ByteCountFormatter.string(fromByteCount: update.assetSize, countStyle: .file))")
+                            .font(.system(size: 11))
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    Link("Release Notes on GitHub", destination: update.releasePageURL)
                         .font(.system(size: 11))
-                        .foregroundStyle(.secondary)
                 }
             }
 
@@ -183,5 +209,12 @@ public struct UpdateSheetView: View {
             .buttonStyle(.borderedProminent)
             .keyboardShortcut(.defaultAction)
         }
+    }
+
+    private func markdownInlineText(_ raw: String) -> Text {
+        if let attr = try? AttributedString(markdown: raw, options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace)) {
+            return Text(attr)
+        }
+        return Text(raw)
     }
 }

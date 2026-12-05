@@ -159,6 +159,25 @@ struct GMessageTests {
         """
         #expect(UpdateService.parseSHA256(from: manifest, forAsset: "GMessage-1.0.1-universal.zip") == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855")
         #expect(UpdateService.sha256Hex(Data()) == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855")
+
+        let rawNotes = """
+        ### What's New
+        - Added 2FA Auto-Fill pill
+        - Faster update downloads
+
+        <details>
+        <summary>Installation</summary>
+        ```bash
+        brew install --cask mmeyers830/tap/gmessage
+        ```
+        </details>
+        """
+        let blocks = UpdateService.formattedReleaseNotes(from: rawNotes)
+        #expect(blocks == [
+            .heading("What's New"),
+            .bullet("Added 2FA Auto-Fill pill"),
+            .bullet("Faster update downloads"),
+        ])
     }
 
     @Test("OTPAutoFillService ignores muted threads and auto-copies unmuted codes")

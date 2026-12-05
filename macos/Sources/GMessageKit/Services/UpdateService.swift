@@ -223,8 +223,9 @@ public final class UpdateService {
         status = .downloading(progress: 0.02)
 
         do {
-            // 1. Download zip archive with progress
-            let zipData = try await downloadWithProgress(from: update.downloadURL, expectedBytes: update.assetSize)
+            // 1. Download zip archive at full native speed directly to disk with smooth progress
+            let downloadedZipURL = try await downloadFileWithProgress(from: update.downloadURL, expectedBytes: update.assetSize)
+            defer { try? FileManager.default.removeItem(at: downloadedZipURL) }
 
             // 2. Verify SHA-256 if checksum manifest is published
             status = .verifying
@@ -233,26 +234,28 @@ public final class UpdateService {
                 if let http = sumResp as? HTTPURLResponse, (200...299).contains(http.statusCode),
                    let sumText = String(data: sumData, encoding: .utf8),
                    let expectedHash = Self.parseSHA256(from: sumText, forAsset: update.assetName) {
-                    let actualHash = Self.sha256Hex(zipData)
+                    let actualHash = try await Task.detached(priority: .userInitiated) {
+                        try UpdateService.sha256Hex(fileAt: downloadedZipURL)
+                    }.value
                     guard actualHash.caseInsensitiveCompare(expectedHash) == .orderedSame else {
                         throw UpdateError.checksumMismatch
                     }
                 }
             }
 
-            // 3. Extract archive to a clean staging directory
+            // 3. Extract archive to a clean staging directory on a background thread
             status = .installing
             let fm = FileManager.default
             let stagingDir = fm.temporaryDirectory.appendingPathComponent("GMessageUpdate-\(UUID().uuidString)", isDirectory: true)
             try fm.createDirectory(at: stagingDir, withIntermediateDirectories: true)
 
             let zipFile = stagingDir.appendingPathComponent(update.assetName)
-            try zipData.write(to: zipFile, options: .atomic)
+            try fm.copyItem(at: downloadedZipURL, to: zipFile)
 
             let extractDir = stagingDir.appendingPathComponent("extracted", isDirectory: true)
             try fm.createDirectory(at: extractDir, withIntermediateDirectories: true)
 
-            try runTool("/usr/bin/ditto", args: ["-x", "-k", zipFile.path, extractDir.path])
+            try await Self.runToolAsync("/usr/bin/ditto", args: ["-x", "-k", zipFile.path, extractDir.path])
 
             // Locate GMessage.app in extracted directory
             guard let newAppURL = findAppBundle(in: extractDir) else {
@@ -260,7 +263,7 @@ public final class UpdateService {
             }
 
             // Verify code signature integrity on the extracted bundle
-            try runTool("/usr/bin/codesign", args: ["--verify", "--deep", "--strict", newAppURL.path])
+            try await Self.runToolAsync("/usr/bin/codesign", args: ["--verify", "--deep", "--strict", newAppURL.path])
 
             // 4. Write detached atomic swap + relaunch script
             let pid = ProcessInfo.processInfo.processIdentifier
@@ -324,41 +327,21 @@ public final class UpdateService {
         UserDefaults.standard.set(now.timeIntervalSince1970, forKey: "gmessage.lastUpdateCheck")
     }
 
-    private func downloadWithProgress(from url: URL, expectedBytes: Int64) async throws -> Data {
+    private func downloadFileWithProgress(from url: URL, expectedBytes: Int64) async throws -> URL {
         var req = URLRequest(url: url)
         req.setValue("GMessage/\(currentVersion)", forHTTPHeaderField: "User-Agent")
-        let (bytes, resp) = try await URLSession.shared.bytes(for: req)
-        guard let http = resp as? HTTPURLResponse, (200...299).contains(http.statusCode) else {
-            throw UpdateError.network("Failed to download update archive")
-        }
-        let total = max(expectedBytes, resp.expectedContentLength)
-        var result = Data()
-        if total > 0 {
-            result.reserveCapacity(Int(min(total, 200_000_000)))
-        }
-        var buffer = [UInt8]()
-        buffer.reserveCapacity(65536)
-        var lastReported = 0.0
-
-        for try await byte in bytes {
-            buffer.append(byte)
-            if buffer.count >= 65536 {
-                result.append(contentsOf: buffer)
-                buffer.removeAll(keepingCapacity: true)
-                if total > 0 {
-                    let frac = min(0.99, Double(result.count) / Double(total))
-                    if frac - lastReported >= 0.02 {
-                        lastReported = frac
-                        status = .downloading(progress: frac)
-                    }
+        return try await withCheckedThrowingContinuation { continuation in
+            let delegate = UpdateDownloadDelegate(expectedBytes: expectedBytes) { [weak self] frac in
+                Task { @MainActor in
+                    self?.status = .downloading(progress: frac)
                 }
+            } onFinish: { result in
+                continuation.resume(with: result)
             }
+            let session = URLSession(configuration: .ephemeral, delegate: delegate, delegateQueue: nil)
+            delegate.session = session
+            session.downloadTask(with: req).resume()
         }
-        if !buffer.isEmpty {
-            result.append(contentsOf: buffer)
-        }
-        status = .downloading(progress: 1.0)
-        return result
     }
 
     private func findAppBundle(in dir: URL) -> URL? {
@@ -377,18 +360,20 @@ public final class UpdateService {
         return nil
     }
 
-    private func runTool(_ path: String, args: [String]) throws {
-        let proc = Process()
-        proc.executableURL = URL(fileURLWithPath: path)
-        proc.arguments = args
-        let errPipe = Pipe()
-        proc.standardError = errPipe
-        try proc.run()
-        proc.waitUntilExit()
-        if proc.terminationStatus != 0 {
-            let errText = String(data: errPipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
-            throw UpdateError.extractionFailed(errText.isEmpty ? "\(path) exited with \(proc.terminationStatus)" : errText.trimmingCharacters(in: .whitespacesAndNewlines))
-        }
+    private nonisolated static func runToolAsync(_ path: String, args: [String]) async throws {
+        try await Task.detached(priority: .userInitiated) {
+            let proc = Process()
+            proc.executableURL = URL(fileURLWithPath: path)
+            proc.arguments = args
+            let errPipe = Pipe()
+            proc.standardError = errPipe
+            try proc.run()
+            proc.waitUntilExit()
+            if proc.terminationStatus != 0 {
+                let errText = String(data: errPipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
+                throw UpdateError.extractionFailed(errText.isEmpty ? "\(path) exited with \(proc.terminationStatus)" : errText.trimmingCharacters(in: .whitespacesAndNewlines))
+            }
+        }.value
     }
 
     private func shellEscape(_ s: String) -> String {
@@ -447,9 +432,157 @@ public final class UpdateService {
         return nil
     }
 
+    public enum ReleaseNoteBlock: Equatable, Sendable {
+        case heading(String)
+        case bullet(String)
+        case paragraph(String)
+    }
+
+    /// Cleans GitHub Release markdown for customer-facing in-app display:
+    /// strips install-instruction boilerplate, HTML <details> blocks, and code fences,
+    /// leaving clean headings, bullets, and paragraphs.
+    public nonisolated static func formattedReleaseNotes(from raw: String) -> [ReleaseNoteBlock] {
+        // Remove <details>...</details> install blocks
+        let withoutDetails = raw.replacingOccurrences(
+            of: #"(?s)<details>.*?</details>"#,
+            with: "",
+            options: .regularExpression
+        )
+
+        var blocks: [ReleaseNoteBlock] = []
+        var inCodeBlock = false
+        var skippingInstallSection = false
+
+        for rawLine in withoutDetails.components(separatedBy: .newlines) {
+            let line = rawLine.trimmingCharacters(in: .whitespaces)
+            if line.hasPrefix("```") {
+                inCodeBlock.toggle()
+                continue
+            }
+            if inCodeBlock { continue }
+            if line.isEmpty { continue }
+
+            // Headings
+            if line.hasPrefix("#") {
+                let heading = line.drop(while: { $0 == "#" || $0 == " " })
+                let lower = heading.lowercased()
+                if lower.contains("install with homebrew") || lower.contains("direct download") || lower.contains("installation") {
+                    skippingInstallSection = true
+                    continue
+                }
+                if lower.hasPrefix("gmessage v") {
+                    skippingInstallSection = false
+                    continue
+                }
+                skippingInstallSection = false
+                blocks.append(.heading(String(heading)))
+                continue
+            }
+
+            if skippingInstallSection {
+                if line.lowercased().hasPrefix("**full changelog**") || line.hasPrefix("- ") || line.hasPrefix("* ") {
+                    skippingInstallSection = false
+                } else {
+                    continue
+                }
+            }
+
+            if line.lowercased().hasPrefix("existing users can also update") {
+                continue
+            }
+            if line.lowercased().hasPrefix("**full changelog**") {
+                continue
+            }
+
+            if line.hasPrefix("- ") || line.hasPrefix("* ") {
+                blocks.append(.bullet(String(line.dropFirst(2)).trimmingCharacters(in: .whitespaces)))
+            } else {
+                blocks.append(.paragraph(line))
+            }
+        }
+        return blocks
+    }
+
     public nonisolated static func sha256Hex(_ data: Data) -> String {
         let digest = SHA256.hash(data: data)
         return digest.map { String(format: "%02x", $0) }.joined()
+    }
+
+    public nonisolated static func sha256Hex(fileAt url: URL) throws -> String {
+        let handle = try FileHandle(forReadingFrom: url)
+        defer { try? handle.close() }
+        var hasher = SHA256()
+        while autoreleasepool(invoking: {
+            let chunk = handle.readData(ofLength: 1_048_576)
+            if chunk.isEmpty { return false }
+            hasher.update(data: chunk)
+            return true
+        }) {}
+        return hasher.finalize().map { String(format: "%02x", $0) }.joined()
+    }
+}
+
+private final class UpdateDownloadDelegate: NSObject, URLSessionDownloadDelegate, @unchecked Sendable {
+    private let expectedBytes: Int64
+    private let onProgress: @Sendable (Double) -> Void
+    private var onFinish: (@Sendable (Result<URL, Error>) -> Void)?
+    private let lock = NSLock()
+    private var lastReported = 0.0
+    var session: URLSession?
+
+    init(
+        expectedBytes: Int64,
+        onProgress: @escaping @Sendable (Double) -> Void,
+        onFinish: @escaping @Sendable (Result<URL, Error>) -> Void
+    ) {
+        self.expectedBytes = expectedBytes
+        self.onProgress = onProgress
+        self.onFinish = onFinish
+    }
+
+    private func complete(_ result: Result<URL, Error>) {
+        lock.lock()
+        let cb = onFinish
+        onFinish = nil
+        let sess = session
+        session = nil
+        lock.unlock()
+        sess?.finishTasksAndInvalidate()
+        cb?(result)
+    }
+
+    func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask, didWriteData bytesWritten: Int64, totalBytesWritten: Int64, totalBytesExpectedToWrite: Int64) {
+        let total = max(expectedBytes, totalBytesExpectedToWrite)
+        guard total > 0 else { return }
+        let frac = min(0.99, Double(totalBytesWritten) / Double(total))
+        lock.lock()
+        let shouldReport = (frac - lastReported) >= 0.02
+        if shouldReport { lastReported = frac }
+        lock.unlock()
+        if shouldReport {
+            onProgress(frac)
+        }
+    }
+
+    func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask, didFinishDownloadingTo location: URL) {
+        if let http = downloadTask.response as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
+            complete(.failure(UpdateError.network("Download failed (HTTP \(http.statusCode))")))
+            return
+        }
+        let tempCopy = FileManager.default.temporaryDirectory.appendingPathComponent("GMessageDL-\(UUID().uuidString).zip")
+        do {
+            try FileManager.default.copyItem(at: location, to: tempCopy)
+            onProgress(1.0)
+            complete(.success(tempCopy))
+        } catch {
+            complete(.failure(error))
+        }
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+        if let error {
+            complete(.failure(error))
+        }
     }
 }
 

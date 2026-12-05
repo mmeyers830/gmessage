@@ -18,6 +18,8 @@ jobs:
     runs-on: macos-15
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - uses: actions/setup-go@v5
         with:
@@ -50,21 +52,32 @@ jobs:
         run: |
           TAG="${{ steps.ver.outputs.tag }}"
           VER="${{ steps.ver.outputs.version }}"
-          NOTES=$(cat <<EOF
-          ## GMessage ${TAG}
 
-          ### Install with Homebrew
+          PREV_TAG=$(git tag --sort=-v:refname | grep -v "^${TAG}$" | head -n 1 || true)
+          if [ -n "$PREV_TAG" ]; then
+            CHANGES=$(git log "${PREV_TAG}..HEAD" --no-merges --pretty=format:"- %s" | sed "s/^- v[0-9.]*: /- /")
+          else
+            CHANGES="- Initial release of GMessage for macOS"
+          fi
+
+          NOTES=$(cat <<EOF
+          ### What's New
+          ${CHANGES}
+
+          <details>
+          <summary>Installation & Upgrade Instructions</summary>
+
+          **Install with Homebrew:**
           \`\`\`bash
           brew install --cask mmeyers830/tap/gmessage
           \`\`\`
 
-          ### Or Direct Download
+          **Or Direct Download:**
           Download **\`GMessage-${VER}-universal.dmg\`** below, drag **GMessage.app** to **Applications**, and if macOS Gatekeeper warns on first launch, run:
           \`\`\`bash
           xattr -dr com.apple.quarantine /Applications/GMessage.app
           \`\`\`
-
-          Existing users can also update automatically via **GMessage → Check for Updates…**.
+          </details>
           EOF
           )
           gh release create "$TAG" \
@@ -72,8 +85,7 @@ jobs:
             build/dist/GMessage-${VER}-universal.dmg \
             build/dist/SHA256SUMS.txt \
             --title "GMessage ${TAG}" \
-            --notes "$NOTES" \
-            --generate-notes
+            --notes "$NOTES"
 
       - name: Update Homebrew Tap (when HOMEBREW_TAP_TOKEN secret is configured)
         if: ${{ env.TAP_TOKEN != '' }}
