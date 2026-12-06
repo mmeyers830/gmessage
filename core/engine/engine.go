@@ -53,6 +53,8 @@ type Engine struct {
 	lastTakeover       time.Time
 	autoReactivate     bool
 	reconnectScheduled bool
+	paused             bool
+	pauseReason        string
 
 	// Event fan-out for SSE subscribers
 	subMu       sync.RWMutex
@@ -156,12 +158,24 @@ func (e *Engine) broadcastStatus() {
 	})
 }
 
+func (e *Engine) hasSavedSession() bool {
+	if st, err := os.Stat(e.sessionPath()); err == nil && st.Size() > 0 {
+		return true
+	}
+	if st, err := os.Stat(e.sessionPath() + ".bak"); err == nil && st.Size() > 0 {
+		return true
+	}
+	return false
+}
+
 func (e *Engine) Status() protocol.StatusResponse {
 	e.mu.RLock()
+	paired := (e.client != nil && e.client.IsLoggedIn()) || (e.paused && e.hasSavedSession())
+	connected := !e.paused && (e.state == protocol.StateConnected || (e.client != nil && e.client.IsConnected()))
 	st := protocol.StatusResponse{
 		State:           e.state,
-		Paired:          e.client != nil && e.client.IsLoggedIn(),
-		Connected:       e.state == protocol.StateConnected || (e.client != nil && e.client.IsConnected()),
+		Paired:          paired,
+		Connected:       connected,
 		Syncing:         e.syncing,
 		PhoneBatteryLow: e.phoneBatteryLow,
 		PhoneConnection: e.phoneConnection,
@@ -244,6 +258,8 @@ func (e *Engine) Start() error {
 
 func (e *Engine) connectWithAuth(auth *libgm.AuthData) error {
 	e.mu.Lock()
+	e.paused = false
+	e.pauseReason = ""
 	if e.client != nil {
 		e.client.Disconnect()
 	}
@@ -268,6 +284,12 @@ func (e *Engine) connectWithAuth(auth *libgm.AuthData) error {
 		// IMPORTANT: c.Connect retains the passed context for the lifetime of the long-polling loop.
 		// Never pass a short-lived timeout context here!
 		if err := c.Connect(clientCtx); err != nil {
+			e.mu.RLock()
+			isPaused := e.paused
+			e.mu.RUnlock()
+			if isPaused {
+				return
+			}
 			e.logger.Error().Err(err).Msg("Failed to connect libgm client")
 			if errors.Is(err, events.ErrInvalidCredentials) {
 				e.setState(protocol.StateAuthExpired, "Google session expired — please sign in again")
@@ -543,6 +565,8 @@ func (e *Engine) Unpair(ctx context.Context) error {
 	e.mu.Lock()
 	c := e.client
 	e.client = nil
+	e.paused = false
+	e.pauseReason = ""
 	e.state = protocol.StateUnpaired
 	e.statusMessage = "Unpaired"
 	e.activePairing = nil
@@ -560,8 +584,62 @@ func (e *Engine) Unpair(ctx context.Context) error {
 
 // Reconnect & Active Session
 
+func (e *Engine) Pause(reason string) error {
+	e.mu.Lock()
+	if e.state == protocol.StateUnpaired || e.state == protocol.StatePairing || e.state == protocol.StateAuthExpired {
+		e.mu.Unlock()
+		return nil
+	}
+	c := e.client
+	e.paused = true
+	e.pauseReason = reason
+	if e.clientCancel != nil {
+		e.clientCancel()
+		e.clientCancel = nil
+	}
+	e.client = nil
+	e.syncing = false
+	e.state = protocol.StatePaused
+	switch reason {
+	case "screen_locked":
+		e.statusMessage = "Paused while Mac is locked — phone alerts active"
+	case "away":
+		e.statusMessage = "Paused while away — phone alerts active"
+	case "background":
+		e.statusMessage = "Paused in background — phone alerts active"
+	default:
+		e.statusMessage = "Paused — phone alerts active"
+	}
+	e.mu.Unlock()
+
+	if c != nil {
+		if c.AuthData != nil && c.IsLoggedIn() {
+			_ = e.saveSession(c.AuthData)
+		}
+		c.Disconnect()
+	}
+	e.broadcastStatus()
+	return nil
+}
+
+func (e *Engine) Resume(ctx context.Context) error {
+	e.mu.Lock()
+	wasPaused := e.paused
+	hasClient := e.client != nil
+	e.paused = false
+	e.pauseReason = ""
+	e.mu.Unlock()
+
+	if !wasPaused && hasClient {
+		return nil
+	}
+	return e.Start()
+}
+
 func (e *Engine) Reconnect(ctx context.Context) error {
 	e.mu.Lock()
+	e.paused = false
+	e.pauseReason = ""
 	c := e.client
 	if c == nil {
 		e.mu.Unlock()
@@ -632,7 +710,7 @@ func (e *Engine) scheduleReconnect(delay time.Duration) {
 			e.mu.Lock()
 			c := e.client
 			st := e.state
-			if c == nil || st == protocol.StateConnected || st == protocol.StateUnpaired || st == protocol.StateAuthExpired {
+			if e.paused || c == nil || st == protocol.StateConnected || st == protocol.StateUnpaired || st == protocol.StateAuthExpired {
 				e.mu.Unlock()
 				return
 			}
@@ -654,6 +732,12 @@ func (e *Engine) scheduleReconnect(delay time.Duration) {
 // libgm Event Dispatch
 
 func (e *Engine) handleEvent(rawEvt any) {
+	e.mu.RLock()
+	isPaused := e.paused
+	e.mu.RUnlock()
+	if isPaused {
+		return
+	}
 	switch evt := rawEvt.(type) {
 	case *events.PairSuccessful:
 		e.logger.Info().Str("phone_id", evt.PhoneID).Msg("QR pairing succeeded")

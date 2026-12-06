@@ -32,7 +32,7 @@ GMessage checks GitHub Releases automatically in the background (and on demand v
 - **Google Account (Gaia) Emoji Pairing** — built-in Google Sign-In sheet (`WKWebView` cookie capture), plus an advanced **Paste Cookies / Copy as cURL** fallback and legacy **QR Code** tab.
 - **Full SMS / MMS / RCS Support** — 1:1 and group chats, RCS encryption indicators, dual-SIM awareness, delivery & read receipts (`Sending`, `Queued`, `Sent`, `Delivered`, `Read`, `Not Delivered` with 1-click Retry).
 - **Rich Interactions** — Google Messages-style overlapping emoji reactions (`❤️ 👍 👎 😂 😮 😢 🔥 🎉`), quoted replies, link previews, built-in **GIF picker**, staged photo/GIF attachments, Quick Look media viewer, message deletion, group renaming, mute/pin/archive, and leave RCS group.
-- **Always Synced** — persistent Tachyon long-poll with exponential-backoff reconnection, instant wake-from-sleep & network-change reconnect, periodic cookie refresh, browser-takeover recovery (**Use Here**), and a persistent offline outbox queue.
+- **Always Synced + Phone Alert Protection** — persistent Tachyon long-poll with exponential-backoff reconnection, instant wake-from-sleep & network-change reconnect, configurable **Pause When Away / Locked** and **Only While GMessage Is Focused** modes (plus 1-click manual Pause/Resume) so your Android phone still alerts when you step away from your Mac, idle auto-read protection, browser-takeover recovery (**Use Here**), and a persistent offline outbox queue.
 
 ### Native macOS Integrations
 - **Native Split View & Inspector** — macOS vibrancy sidebar, All / Unread / Archived filters, pinned threads, hover quick actions, Apple or Google bubble color themes, and slide-over Conversation Info inspector with Shared Media grid.
@@ -53,6 +53,7 @@ GMessage checks GitHub Releases automatically in the background (and on demand v
 | `⌘I` | Toggle conversation info inspector |
 | `⌘⇧P` / `⌘⇧M` / `⌘⇧U` / `⌘⇧A` | Pin / Mute / Mark Unread / Archive |
 | `⌘R` / `⌘⇧R` | Sync now / Reconnect to phone |
+| `⌥⌘P` | Pause / Resume sync (Phone Alerts) |
 | `Return` / `⇧Return` | Send message / Insert newline |
 | `⌘,` | Settings |
 

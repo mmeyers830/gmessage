@@ -66,6 +66,8 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("POST /api/unpair", s.handleUnpair)
 	s.mux.HandleFunc("POST /api/reconnect", s.handleReconnect)
 	s.mux.HandleFunc("POST /api/takeover", s.handleTakeover)
+	s.mux.HandleFunc("POST /api/pause", s.handlePause)
+	s.mux.HandleFunc("POST /api/resume", s.handleResume)
 	s.mux.HandleFunc("POST /api/sync", s.handleSync)
 
 	// Conversations
@@ -191,6 +193,24 @@ func (s *Server) handleReconnect(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleTakeover(w http.ResponseWriter, r *http.Request) {
 	if err := s.engine.TakeOverSession(r.Context()); err != nil {
 		writeError(w, http.StatusBadGateway, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, s.engine.Status())
+}
+
+func (s *Server) handlePause(w http.ResponseWriter, r *http.Request) {
+	var req protocol.PauseSessionRequest
+	_ = json.NewDecoder(r.Body).Decode(&req)
+	if err := s.engine.Pause(req.Reason); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, s.engine.Status())
+}
+
+func (s *Server) handleResume(w http.ResponseWriter, r *http.Request) {
+	if err := s.engine.Resume(r.Context()); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
 	writeJSON(w, http.StatusOK, s.engine.Status())

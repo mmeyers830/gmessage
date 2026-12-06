@@ -138,6 +138,14 @@ public struct GMessageApp: App {
             }
 
             CommandMenu("Sync") {
+                Button(state.status.state == .paused ? "Resume Sync" : "Pause Sync (Phone Alerts)") {
+                    Task { await state.toggleManualPause() }
+                }
+                .keyboardShortcut("p", modifiers: [.command, .option])
+                .disabled(!state.status.paired)
+
+                Divider()
+
                 Button("Sync Now") {
                     Task { await state.forceSync() }
                 }
@@ -160,7 +168,7 @@ public struct GMessageApp: App {
             MenuBarContentView(state: state)
         } label: {
             HStack(spacing: 3) {
-                Image(systemName: state.unreadMessageCount > 0 ? "message.badge.filled.fill" : "message.fill")
+                Image(systemName: state.unreadMessageCount > 0 ? "message.badge.filled.fill" : (state.status.state == .paused ? "message" : "message.fill"))
                 if state.unreadMessageCount > 0 {
                     Text("\(state.unreadMessageCount)")
                 }

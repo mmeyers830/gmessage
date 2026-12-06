@@ -279,4 +279,101 @@ struct GMessageTests {
         state.flashHighlight(messageId: "msg-42")
         #expect(state.highlightedMessageId == "msg-42")
     }
+
+    @Test("PresenceMonitor evaluates Always, Pause When Away, Active Only, screen lock, and manual pause")
+    func presenceMonitorDesiredStateRules() {
+        // Manual pause overrides all modes
+        #expect(PresenceMonitor.evaluateDesiredState(
+            mode: .always,
+            isManuallyPaused: true,
+            isScreenLocked: false,
+            isDisplayAsleep: false,
+            isAppFocused: true,
+            idleSeconds: 0,
+            awayIdleMinutes: 3,
+            pauseOnScreenLock: false,
+            backgroundElapsedSeconds: 0,
+            backgroundDisconnectSeconds: 15
+        ) == .paused(reason: "manual"))
+
+        // Screen lock pauses when enabled, even in Always mode
+        #expect(PresenceMonitor.evaluateDesiredState(
+            mode: .always,
+            isManuallyPaused: false,
+            isScreenLocked: true,
+            isDisplayAsleep: false,
+            isAppFocused: true,
+            idleSeconds: 0,
+            awayIdleMinutes: 3,
+            pauseOnScreenLock: true,
+            backgroundElapsedSeconds: 0,
+            backgroundDisconnectSeconds: 15
+        ) == .paused(reason: "screen_locked"))
+
+        // Always mode stays connected when idle if screen lock pause is off
+        #expect(PresenceMonitor.evaluateDesiredState(
+            mode: .always,
+            isManuallyPaused: false,
+            isScreenLocked: false,
+            isDisplayAsleep: false,
+            isAppFocused: false,
+            idleSeconds: 900,
+            awayIdleMinutes: 3,
+            pauseOnScreenLock: true,
+            backgroundElapsedSeconds: 600,
+            backgroundDisconnectSeconds: 15
+        ) == .connected)
+
+        // Pause When Away stays connected while active, pauses after idle threshold
+        #expect(PresenceMonitor.evaluateDesiredState(
+            mode: .pauseWhenAway,
+            isManuallyPaused: false,
+            isScreenLocked: false,
+            isDisplayAsleep: false,
+            isAppFocused: false,
+            idleSeconds: 120,
+            awayIdleMinutes: 3,
+            pauseOnScreenLock: true,
+            backgroundElapsedSeconds: 600,
+            backgroundDisconnectSeconds: 15
+        ) == .connected)
+        #expect(PresenceMonitor.evaluateDesiredState(
+            mode: .pauseWhenAway,
+            isManuallyPaused: false,
+            isScreenLocked: false,
+            isDisplayAsleep: false,
+            isAppFocused: true,
+            idleSeconds: 185,
+            awayIdleMinutes: 3,
+            pauseOnScreenLock: true,
+            backgroundElapsedSeconds: 0,
+            backgroundDisconnectSeconds: 15
+        ) == .paused(reason: "away"))
+
+        // Active Only stays connected while focused or within grace period, then pauses in background
+        #expect(PresenceMonitor.evaluateDesiredState(
+            mode: .activeOnly,
+            isManuallyPaused: false,
+            isScreenLocked: false,
+            isDisplayAsleep: false,
+            isAppFocused: false,
+            idleSeconds: 2,
+            awayIdleMinutes: 3,
+            pauseOnScreenLock: true,
+            backgroundElapsedSeconds: 8,
+            backgroundDisconnectSeconds: 15
+        ) == .connected)
+        #expect(PresenceMonitor.evaluateDesiredState(
+            mode: .activeOnly,
+            isManuallyPaused: false,
+            isScreenLocked: false,
+            isDisplayAsleep: false,
+            isAppFocused: false,
+            idleSeconds: 2,
+            awayIdleMinutes: 3,
+            pauseOnScreenLock: true,
+            backgroundElapsedSeconds: 16,
+            backgroundDisconnectSeconds: 15
+        ) == .paused(reason: "background"))
+    }
 }

@@ -317,12 +317,27 @@ public struct ConversationListView: View {
                 }
                 .controlSize(.small)
                 .buttonStyle(.borderedProminent)
+            } else if state.status.state == .paused {
+                Button("Resume") {
+                    Task { await state.resumeSync(clearManual: true) }
+                }
+                .controlSize(.small)
+                .buttonStyle(.borderedProminent)
             } else if state.status.state == .unpaired || state.status.state == .authExpired {
                 Button("Pair") {
                     state.showPairingSheet = true
                 }
                 .controlSize(.small)
                 .buttonStyle(.borderedProminent)
+            } else if state.status.state.isHealthy {
+                Button {
+                    Task { await state.toggleManualPause() }
+                } label: {
+                    Image(systemName: "pause.circle")
+                        .foregroundStyle(.secondary)
+                }
+                .buttonStyle(.borderless)
+                .help("Pause Sync (Phone Alerts Only)")
             } else if !state.status.state.isHealthy {
                 Button {
                     Task { await state.reconnectAndSync() }
@@ -341,6 +356,7 @@ public struct ConversationListView: View {
     private var statusDotColor: Color {
         switch state.status.state {
         case .connected: return .green
+        case .paused: return .blue
         case .syncing, .connecting, .reconnecting, .pairing: return .orange
         case .browserTakeover, .phoneOffline: return .yellow
         case .unpaired, .authExpired: return .red

@@ -12,7 +12,11 @@ public struct MenuBarContentView: View {
         VStack(alignment: .leading, spacing: 6) {
             HStack {
                 Circle()
-                    .fill(state.status.state.isHealthy ? Color.green : Color.orange)
+                    .fill(
+                        state.status.state.isHealthy
+                            ? Color.green
+                            : (state.status.state == .paused ? Color.blue : Color.orange)
+                    )
                     .frame(width: 8, height: 8)
                 Text("GMessage — \(state.status.state.displayTitle)")
                     .font(.caption.weight(.semibold))
@@ -87,6 +91,11 @@ public struct MenuBarContentView: View {
                         Task { await state.takeoverSession() }
                     }
                 } else {
+                    if state.status.paired {
+                        Button(state.status.state == .paused ? "Resume Sync" : "Pause Sync (Phone Alerts)") {
+                            Task { await state.toggleManualPause() }
+                        }
+                    }
                     Button("Sync Now") {
                         Task { await state.forceSync() }
                     }

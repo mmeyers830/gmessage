@@ -9,6 +9,7 @@ public enum ConnectionState: String, Codable, Sendable, Equatable {
     case phoneOffline = "phone_offline"
     case browserTakeover = "browser_takeover"
     case reconnecting
+    case paused
     case authExpired = "auth_expired"
 
     public var displayTitle: String {
@@ -21,6 +22,7 @@ public enum ConnectionState: String, Codable, Sendable, Equatable {
         case .phoneOffline: return "Phone Offline"
         case .browserTakeover: return "Active Elsewhere"
         case .reconnecting: return "Reconnecting…"
+        case .paused: return "Paused (Phone Alerts)"
         case .authExpired: return "Session Expired"
         }
     }

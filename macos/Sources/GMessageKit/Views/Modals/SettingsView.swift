@@ -7,6 +7,7 @@ public struct SettingsView: View {
     @Bindable private var updater = UpdateService.shared
     @Bindable private var otpService = OTPAutoFillService.shared
     @Bindable private var linkPreviewService = LinkPreviewService.shared
+    @Bindable private var presence = PresenceMonitor.shared
     @State private var launchAtLogin: Bool = LoginItemService.shared.isEnabled
     @State private var loginItemError: String?
     @State private var contactsGranted: Bool = ContactsService.shared.authorizationStatus == .authorized
@@ -27,7 +28,7 @@ public struct SettingsView: View {
             accountTab
                 .tabItem { Label("Account & Sync", systemImage: "arrow.triangle.2.circlepath") }
         }
-        .frame(width: 500, height: 430)
+        .frame(width: 520, height: 520)
         .padding(16)
     }
 
@@ -182,38 +183,106 @@ public struct SettingsView: View {
 
     private var accountTab: some View {
         Form {
-            LabeledContent("Connection Status") {
-                Text(state.status.state.displayTitle)
-                    .foregroundStyle(state.status.state.isHealthy ? .green : .orange)
-            }
-            if let sims = state.status.simCards, !sims.isEmpty {
-                LabeledContent("SIM Cards") {
-                    Text(sims.map { $0.carrier ?? "SIM \($0.number)" }.joined(separator: ", "))
+            Section("Connection") {
+                LabeledContent("Connection Status") {
+                    Text(state.status.state.displayTitle)
+                        .foregroundStyle(
+                            state.status.state.isHealthy
+                                ? Color.green
+                                : (state.status.state == .paused ? Color.blue : Color.orange)
+                        )
                 }
-            }
-            if let last = state.status.lastSyncAt, last > 0 {
-                LabeledContent("Last Synced") {
-                    Text(Date(timeIntervalSince1970: Double(last) / 1000.0).formatted(date: .omitted, time: .standard))
+                if let msg = state.status.statusMessage, !msg.isEmpty, !state.status.state.isHealthy {
+                    Text(msg)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                if let sims = state.status.simCards, !sims.isEmpty {
+                    LabeledContent("SIM Cards") {
+                        Text(sims.map { $0.carrier ?? "SIM \($0.number)" }.joined(separator: ", "))
+                    }
+                }
+                if let last = state.status.lastSyncAt, last > 0 {
+                    LabeledContent("Last Synced") {
+                        Text(Date(timeIntervalSince1970: Double(last) / 1000.0).formatted(date: .omitted, time: .standard))
+                    }
+                }
+
+                HStack {
+                    if state.status.paired {
+                        Button(state.status.state == .paused ? "Resume Sync" : "Pause Sync") {
+                            Task { await state.toggleManualPause() }
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .tint(state.status.state == .paused ? .blue : nil)
+                    }
+                    Button("Force Sync") {
+                        Task { await state.forceSync() }
+                    }
+                    Button("Reconnect") {
+                        Task { await state.reconnectAndSync() }
+                    }
+                    Spacer()
+                    if state.status.paired {
+                        Button("Unpair", role: .destructive) {
+                            confirmUnpair = true
+                        }
+                    } else {
+                        Button("Pair Phone") {
+                            state.showPairingSheet = true
+                        }
+                        .buttonStyle(.borderedProminent)
+                    }
                 }
             }
 
-            HStack {
-                Button("Force Sync Now") {
-                    Task { await state.forceSync() }
-                }
-                Button("Reconnect") {
-                    Task { await state.reconnectAndSync() }
-                }
-                Spacer()
-                if state.status.paired {
-                    Button("Unpair Device", role: .destructive) {
-                        confirmUnpair = true
+            Section("Phone Alerts & Sync Presence") {
+                VStack(alignment: .leading, spacing: 4) {
+                    Picker("Connection Mode", selection: $presence.mode) {
+                        ForEach(SyncPresenceMode.allCases) { mode in
+                            Text(mode.title).tag(mode)
+                        }
                     }
-                } else {
-                    Button("Pair Phone") {
-                        state.showPairingSheet = true
+                    Text(presence.mode.subtitle)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+
+                if presence.mode != .always {
+                    Picker("Pause after Mac is idle for", selection: $presence.awayIdleMinutes) {
+                        Text("1 minute").tag(1)
+                        Text("2 minutes").tag(2)
+                        Text("3 minutes").tag(3)
+                        Text("5 minutes").tag(5)
+                        Text("10 minutes").tag(10)
+                        Text("15 minutes").tag(15)
                     }
-                    .buttonStyle(.borderedProminent)
+                }
+
+                if presence.mode == .activeOnly {
+                    Picker("Disconnect after switching away", selection: $presence.backgroundDisconnectSeconds) {
+                        Text("5 seconds").tag(5)
+                        Text("15 seconds").tag(15)
+                        Text("30 seconds").tag(30)
+                        Text("1 minute").tag(60)
+                    }
+                }
+
+                Toggle("Pause sync when Mac locks or display sleeps", isOn: $presence.pauseOnScreenLock)
+
+                VStack(alignment: .leading, spacing: 4) {
+                    Toggle("Only auto-mark messages read while active at Mac", isOn: $presence.preventIdleAutoRead)
+                    Text("Prevents open threads from silently clearing phone notifications when you step away.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+
+                if presence.preventIdleAutoRead {
+                    Picker("Auto-read idle threshold", selection: $presence.autoReadIdleSeconds) {
+                        Text("30 seconds").tag(30)
+                        Text("1 minute").tag(60)
+                        Text("2 minutes").tag(120)
+                    }
                 }
             }
         }

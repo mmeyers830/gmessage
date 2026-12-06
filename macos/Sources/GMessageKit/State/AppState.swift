@@ -246,6 +246,17 @@ public final class AppState {
         }
         UpdateService.shared.startAutomaticChecks()
 
+        PresenceMonitor.shared.onPauseNeeded = { [weak self] reason in
+            Task { @MainActor in
+                await self?.pauseSync(reason: reason)
+            }
+        }
+        PresenceMonitor.shared.onResumeNeeded = { [weak self] in
+            Task { @MainActor in
+                await self?.resumeSync()
+            }
+        }
+
         do {
             let endpoint = try await coreManager.start()
             let client = APIClient(endpoint: endpoint)
@@ -254,6 +265,7 @@ public final class AppState {
 
             await refreshAll()
             startSSE()
+            PresenceMonitor.shared.start()
 
             if status.state == .unpaired || status.state == .authExpired {
                 showPairingSheet = true
@@ -265,6 +277,7 @@ public final class AppState {
     }
 
     public func shutdown() {
+        PresenceMonitor.shared.stop()
         sseTask?.cancel()
         pathMonitor.cancel()
         coreManager.stop()
@@ -304,7 +317,12 @@ public final class AppState {
         ) { [weak self] _ in
             Task { @MainActor in
                 try? await Task.sleep(for: .seconds(1.5))
-                await self?.reconnectAndSync()
+                guard let self else { return }
+                if PresenceMonitor.shared.lastDesiredState == .connected {
+                    await self.reconnectAndSync()
+                } else {
+                    PresenceMonitor.shared.evaluateNow()
+                }
             }
         }
 
@@ -315,7 +333,11 @@ public final class AppState {
                 guard let self else { return }
                 if satisfied && !self.lastNetworkSatisfied {
                     try? await Task.sleep(for: .seconds(1))
-                    await self.reconnectAndSync()
+                    if PresenceMonitor.shared.lastDesiredState == .connected {
+                        await self.reconnectAndSync()
+                    } else {
+                        PresenceMonitor.shared.evaluateNow()
+                    }
                 }
                 self.lastNetworkSatisfied = satisfied
             }
@@ -424,7 +446,7 @@ public final class AppState {
                         )
                     }
                     let windowVisible = NSApp.windows.contains { $0.isVisible && $0.canBecomeMain && !$0.isMiniaturized }
-                    if NSApp.isActive && windowVisible && selectedConversationId == msg.conversationId {
+                    if NSApp.isActive && windowVisible && selectedConversationId == msg.conversationId && PresenceMonitor.shared.isUserActivelyPresentForAutoRead() {
                         Task { await markConversationRead(msg.conversationId) }
                     }
                 }
@@ -725,6 +747,10 @@ public final class AppState {
             return
         }
 
+        if status.state == .paused {
+            await resumeSync(clearManual: true)
+        }
+
         guard let api else { return }
         for (idx, att) in attachments.enumerated() {
             let isLast = idx == attachments.count - 1
@@ -761,6 +787,10 @@ public final class AppState {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
 
+        if status.state == .paused {
+            await resumeSync(clearManual: true)
+        }
+
         let replyId = overrideReplyId ?? replyingTo?.id
         replyingTo = nil
         drafts[convId] = ""
@@ -776,6 +806,9 @@ public final class AppState {
 
     public func sendAttachment(fileURL: URL, caption: String = "") async {
         guard let api, let convId = selectedConversationId else { return }
+        if status.state == .paused {
+            await resumeSync(clearManual: true)
+        }
         let replyId = replyingTo?.id
         replyingTo = nil
         do {
@@ -788,6 +821,9 @@ public final class AppState {
 
     public func sendImageData(_ data: Data, fileName: String = "image.png", mimeType: String = "image/png", caption: String = "") async {
         guard let api, let convId = selectedConversationId else { return }
+        if status.state == .paused {
+            await resumeSync(clearManual: true)
+        }
         let replyId = replyingTo?.id
         replyingTo = nil
         do {
@@ -956,6 +992,7 @@ public final class AppState {
 
     public func unpair() async {
         guard let api else { return }
+        PresenceMonitor.shared.isManuallyPaused = false
         if let st = try? await api.unpair() {
             status = st
             conversations = []
@@ -967,8 +1004,44 @@ public final class AppState {
         }
     }
 
+    public func pauseSync(reason: String = "manual", manual: Bool = false) async {
+        guard let api else { return }
+        guard status.paired && status.state != .unpaired && status.state != .pairing && status.state != .authExpired else { return }
+        if manual && !PresenceMonitor.shared.isManuallyPaused {
+            PresenceMonitor.shared.isManuallyPaused = true
+        }
+        if let st = try? await api.pauseSession(reason: reason) {
+            status = st
+        }
+    }
+
+    public func resumeSync(clearManual: Bool = false) async {
+        guard let api else { return }
+        if clearManual && PresenceMonitor.shared.isManuallyPaused {
+            PresenceMonitor.shared.isManuallyPaused = false
+        }
+        guard status.paired || status.state == .paused else { return }
+        if let st = try? await api.resumeSession() {
+            status = st
+        }
+        await refreshConversationsAndContacts()
+    }
+
+    public func toggleManualPause() async {
+        if status.state == .paused || PresenceMonitor.shared.isManuallyPaused {
+            await resumeSync(clearManual: true)
+            showToast("Sync resumed")
+        } else {
+            await pauseSync(reason: "manual", manual: true)
+            showToast("Sync paused — phone alerts active")
+        }
+    }
+
     public func reconnectAndSync() async {
         guard let api else { return }
+        if PresenceMonitor.shared.isManuallyPaused {
+            PresenceMonitor.shared.isManuallyPaused = false
+        }
         if let st = try? await api.reconnect() {
             status = st
         }
@@ -985,6 +1058,9 @@ public final class AppState {
 
     public func forceSync() async {
         guard let api else { return }
+        if status.state == .paused {
+            await resumeSync(clearManual: true)
+        }
         try? await api.triggerSync()
         showToast("Syncing with phone…")
     }

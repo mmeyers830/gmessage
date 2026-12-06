@@ -10,11 +10,16 @@ const (
 	StateConnecting     ConnectionState = "connecting"
 	StateSyncing        ConnectionState = "syncing"
 	StateConnected      ConnectionState = "connected"
-	StatePhoneOffline   ConnectionState = "phone_offline"
+	StatePhoneOffline    ConnectionState = "phone_offline"
 	StateBrowserTakeover ConnectionState = "browser_takeover"
-	StateReconnecting   ConnectionState = "reconnecting"
+	StateReconnecting    ConnectionState = "reconnecting"
+	StatePaused          ConnectionState = "paused"
 	StateAuthExpired     ConnectionState = "auth_expired"
 )
+
+type PauseSessionRequest struct {
+	Reason string `json:"reason,omitempty"` // "manual" | "away" | "screen_locked" | "background"
+}
 
 type StatusResponse struct {
 	State            ConnectionState `json:"state"`

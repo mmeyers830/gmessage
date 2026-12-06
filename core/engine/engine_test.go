@@ -3,6 +3,7 @@ package engine
 import (
 	"context"
 	"io"
+	"os"
 	"strings"
 	"testing"
 
@@ -243,5 +244,46 @@ func TestSafeMediaCacheKeyHandlesSlashesAndHEIC(t *testing.T) {
 	}
 	if extForMimeType("image/heic") != ".heic" {
 		t.Fatalf("expected .heic extension, got %q", extForMimeType("image/heic"))
+	}
+}
+
+func TestPausePreservesPairedStateAndIgnoresUnpaired(t *testing.T) {
+	st, err := store.Open(t.TempDir())
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer st.Close()
+	eng := New(st, zerolog.New(io.Discard))
+	defer eng.Close()
+
+	// When unpaired, Pause must leave state unpaired
+	if err := eng.Pause("away"); err != nil {
+		t.Fatalf("Pause unpaired: %v", err)
+	}
+	if got := eng.Status(); got.State != protocol.StateUnpaired {
+		t.Fatalf("expected StateUnpaired when pausing unpaired engine, got %q", got.State)
+	}
+
+	// Simulate an active paired session on disk
+	if err := os.WriteFile(eng.sessionPath(), []byte(`{"mobile":{}}`), 0o600); err != nil {
+		t.Fatalf("write fake session: %v", err)
+	}
+	eng.setState(protocol.StateConnected, "Connected")
+
+	if err := eng.Pause("away"); err != nil {
+		t.Fatalf("Pause connected: %v", err)
+	}
+	status := eng.Status()
+	if status.State != protocol.StatePaused {
+		t.Fatalf("expected StatePaused, got %q", status.State)
+	}
+	if !status.Paired {
+		t.Fatalf("expected Paired=true while paused with saved session")
+	}
+	if status.Connected {
+		t.Fatalf("expected Connected=false while paused")
+	}
+	if !strings.Contains(status.StatusMessage, "phone alerts active") {
+		t.Fatalf("expected phone alerts status message, got %q", status.StatusMessage)
 	}
 }

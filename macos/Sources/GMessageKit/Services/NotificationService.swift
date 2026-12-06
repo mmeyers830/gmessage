@@ -125,8 +125,9 @@ public final class NotificationService: NSObject, UNUserNotificationCenterDelega
         if conversation?.isMuted == true { return }
 
         // Don't interrupt only if the main window is actually visible & focused on this exact conversation
+        // AND the user is genuinely present at an unlocked Mac.
         let windowVisible = NSApp.windows.contains { $0.isVisible && $0.canBecomeMain && !$0.isMiniaturized }
-        if NSApp.isActive && windowVisible && activeConversationId == message.conversationId {
+        if NSApp.isActive && windowVisible && activeConversationId == message.conversationId && PresenceMonitor.shared.isUserActivelyPresentForAutoRead() {
             return
         }
 

@@ -159,6 +159,16 @@ public actor APIClient {
         try await request("api/takeover", method: "POST")
     }
 
+    public func pauseSession(reason: String = "manual") async throws -> StatusResponse {
+        struct Body: Encodable { let reason: String }
+        let data = try encoder.encode(Body(reason: reason))
+        return try await request("api/pause", method: "POST", body: data)
+    }
+
+    public func resumeSession() async throws -> StatusResponse {
+        try await request("api/resume", method: "POST")
+    }
+
     public func triggerSync() async throws {
         try await requestVoid("api/sync", method: "POST")
     }
