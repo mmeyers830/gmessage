@@ -93,7 +93,7 @@ public struct MessageBubbleView: View {
                         size: 28,
                         api: state.api
                     )
-                    .padding(.bottom, hasReactions ? 12 : 0)
+                    .padding(.bottom, hasReactions ? 16 : 0)
                 } else {
                     Color.clear.frame(width: 28, height: 28)
                 }
@@ -120,14 +120,14 @@ public struct MessageBubbleView: View {
                             .stroke(Color.accentColor, lineWidth: isHighlighted ? 2.5 : 0)
                     )
                     .scaleEffect(isHighlighted ? 1.02 : 1.0)
-                    // Google Messages-style reactions hovering cleanly over the bottom-trailing corner of the bubble
+                    // Google Messages-style reactions sitting cleanly on the bottom-trailing edge without covering text
                     .overlay(alignment: .bottomTrailing) {
                         if let reactions = message.reactions, !reactions.isEmpty {
                             reactionsBadgeOverlay(reactions)
-                                .offset(x: -4, y: 13)
+                                .offset(x: -2, y: 17)
                         }
                     }
-                    .padding(.bottom, hasReactions ? 14 : 0)
+                    .padding(.bottom, hasReactions ? 18 : 0)
                     .contextMenu { contextMenuItems }
 
                     if !message.isFromMe {
@@ -550,10 +550,10 @@ public struct MessageBubbleView: View {
                 } label: {
                     HStack(spacing: 2) {
                         Text(r.emoji)
-                            .font(.system(size: 13))
+                            .font(.system(size: 12))
                         if r.participantIds.count > 1 {
                             Text("\(r.participantIds.count)")
-                                .font(.system(size: 10, weight: .semibold))
+                                .font(.system(size: 9.5, weight: .semibold))
                                 .foregroundStyle(.secondary)
                         }
                     }
@@ -561,9 +561,9 @@ public struct MessageBubbleView: View {
                 .buttonStyle(.plain)
             }
         }
-        .padding(.horizontal, isSingleBadge ? 5 : 7)
-        .padding(.vertical, 3)
-        .frame(minWidth: 24, minHeight: 24)
+        .padding(.horizontal, isSingleBadge ? 4.5 : 6.5)
+        .padding(.vertical, 2)
+        .frame(minWidth: 22, minHeight: 22)
         .background(anyMine ? Color.accentColor.opacity(colorScheme == .dark ? 0.35 : 0.14) : pillBg, in: Capsule())
         .overlay(
             Capsule().strokeBorder(Color(nsColor: .textBackgroundColor), lineWidth: 2)
@@ -605,7 +605,7 @@ public struct MessageBubbleView: View {
             .buttonStyle(.plain)
             .help("Reply")
         }
-        .padding(.bottom, hasReactions ? 14 : 0)
+        .padding(.bottom, hasReactions ? 18 : 0)
         .opacity(isHovered || showReactionPopover ? 1 : 0)
         .animation(.easeInOut(duration: 0.12), value: isHovered)
     }
