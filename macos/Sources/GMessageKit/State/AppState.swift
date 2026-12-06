@@ -116,6 +116,7 @@ public final class AppState {
     private var typingStopTasks: [String: Task<Void, Never>] = [:]
     private var outgoingTypingTask: Task<Void, Never>?
     private var draftSaveTask: Task<Void, Never>?
+    private var searchTask: Task<Void, Never>?
     private var toastTask: Task<Void, Never>?
     private var highlightClearTask: Task<Void, Never>?
     private var jumpLoadTask: Task<Void, Never>?
@@ -913,6 +914,7 @@ public final class AppState {
     // MARK: - Search
 
     public func runSearch(_ query: String) async {
+        searchTask?.cancel()
         guard let api else { return }
         let q = query.trimmingCharacters(in: .whitespacesAndNewlines)
         if q.isEmpty {
@@ -921,8 +923,19 @@ public final class AppState {
             return
         }
         isSearching = true
-        searchResults = try? await api.search(query: q, limit: 40)
-        isSearching = false
+        let task = Task { [weak self] in
+            try? await Task.sleep(for: .milliseconds(120))
+            guard !Task.isCancelled else { return }
+            let result = try? await api.search(query: q, limit: 40)
+            guard !Task.isCancelled else { return }
+            await MainActor.run {
+                guard let self, self.searchQuery.trimmingCharacters(in: .whitespacesAndNewlines) == q else { return }
+                self.searchResults = result
+                self.isSearching = false
+            }
+        }
+        searchTask = task
+        await task.value
     }
 
     // MARK: - Pairing & Connection

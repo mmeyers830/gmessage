@@ -2,11 +2,20 @@ import SwiftUI
 
 public struct QuickSwitcherView: View {
     @Bindable public var state: AppState
+    public var onDismiss: (() -> Void)?
     @Environment(\.dismiss) private var dismiss
 
     @State private var query: String = ""
     @State private var selectedIndex: Int = 0
     @FocusState private var isFocused: Bool
+
+    private func close() {
+        if let onDismiss {
+            onDismiss()
+        } else {
+            dismiss()
+        }
+    }
 
     private var matches: [Conversation] {
         let q = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
@@ -51,10 +60,14 @@ public struct QuickSwitcherView: View {
                         moveSelection(by: -1)
                         return .handled
                     }
+                    .onKeyPress(.escape) {
+                        close()
+                        return .handled
+                    }
                     .onSubmit {
                         confirmSelection()
                     }
-                Button("Esc") { dismiss() }
+                Button("Esc") { close() }
                     .keyboardShortcut(.cancelAction)
                     .buttonStyle(.bordered)
                     .controlSize(.small)
@@ -76,7 +89,7 @@ public struct QuickSwitcherView: View {
                                 let isSelected = index == selectedIndex
                                 Button {
                                     state.selectConversation(conv.id)
-                                    dismiss()
+                                    close()
                                 } label: {
                                     HStack(spacing: 10) {
                                         AvatarView(
@@ -173,6 +186,10 @@ public struct QuickSwitcherView: View {
             confirmSelection()
             return .handled
         }
+        .onKeyPress(.escape) {
+            close()
+            return .handled
+        }
     }
 
     private func moveSelection(by delta: Int) {
@@ -184,6 +201,6 @@ public struct QuickSwitcherView: View {
         guard !matches.isEmpty else { return }
         let idx = min(max(selectedIndex, 0), matches.count - 1)
         state.selectConversation(matches[idx].id)
-        dismiss()
+        close()
     }
 }

@@ -185,14 +185,37 @@ public struct MainSplitView: View {
             }
         }
         .animation(.spring(duration: 0.25), value: state.toastMessage)
+        .overlay {
+            if state.showQuickSwitcher {
+                ZStack(alignment: .top) {
+                    Color.black.opacity(0.28)
+                        .ignoresSafeArea()
+                        .contentShape(Rectangle())
+                        .onTapGesture {
+                            state.showQuickSwitcher = false
+                        }
+
+                    QuickSwitcherView(state: state) {
+                        state.showQuickSwitcher = false
+                    }
+                    .background(Color(nsColor: .windowBackgroundColor), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                    .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 14, style: .continuous)
+                            .strokeBorder(Color.primary.opacity(0.14), lineWidth: 1)
+                    )
+                    .shadow(color: .black.opacity(0.32), radius: 24, y: 12)
+                    .padding(.top, 56)
+                }
+                .transition(.opacity)
+            }
+        }
+        .animation(.easeOut(duration: 0.14), value: state.showQuickSwitcher)
         .sheet(isPresented: $state.showPairingSheet) {
             PairingSheetView(state: state)
         }
         .sheet(isPresented: $state.showNewConversationSheet) {
             NewConversationSheet(state: state)
-        }
-        .sheet(isPresented: $state.showQuickSwitcher) {
-            QuickSwitcherView(state: state)
         }
         .sheet(isPresented: $updater.showUpdateSheet) {
             UpdateSheetView(updater: updater)

@@ -232,3 +232,16 @@ func TestResolveSIMPayloadAndPreserveMutePin(t *testing.T) {
 		t.Fatalf("expected preserved mute/pin/unreadCount=4, got %+v", merged)
 	}
 }
+
+func TestSafeMediaCacheKeyHandlesSlashesAndHEIC(t *testing.T) {
+	key := safeMediaCacheKey("0cb666a6-910d-46ab-9999/abc_123")
+	if strings.Contains(key, "/") {
+		t.Fatalf("expected flat cache key without slashes, got %q", key)
+	}
+	if safeMediaCacheKey("inline_123_0") != "inline_123_0" {
+		t.Fatalf("expected inline cache key preserved")
+	}
+	if extForMimeType("image/heic") != ".heic" {
+		t.Fatalf("expected .heic extension, got %q", extForMimeType("image/heic"))
+	}
+}

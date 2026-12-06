@@ -44,9 +44,11 @@ public actor APIClient {
         let url = endpoint.baseURL
             .appendingPathComponent("api")
             .appendingPathComponent("media")
-            .appendingPathComponent(id)
         var comps = URLComponents(url: url, resolvingAgainstBaseURL: false)
-        var items = [URLQueryItem(name: "token", value: endpoint.token)]
+        var items = [
+            URLQueryItem(name: "id", value: id),
+            URLQueryItem(name: "token", value: endpoint.token),
+        ]
         if let key, !key.isEmpty {
             items.append(URLQueryItem(name: "key", value: key))
         }
@@ -314,7 +316,11 @@ public actor APIClient {
         let ext = Self.fileExtension(for: attachment.mimeType, fallbackName: attachment.fileName)
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent("GMessagePreview", isDirectory: true)
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        let fileName = (attachment.fileName?.isEmpty == false) ? attachment.fileName! : "\(attachment.mediaId).\(ext)"
+        let safeBase = attachment.mediaId
+            .replacingOccurrences(of: "/", with: "_")
+            .replacingOccurrences(of: ":", with: "_")
+        let rawName = (attachment.fileName?.isEmpty == false) ? attachment.fileName! : "\(safeBase).\(ext)"
+        let fileName = (rawName as NSString).lastPathComponent
         let dest = dir.appendingPathComponent(fileName)
         try data.write(to: dest, options: .atomic)
         return dest

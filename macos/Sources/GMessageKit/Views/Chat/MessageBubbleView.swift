@@ -376,19 +376,9 @@ public struct MessageBubbleView: View {
                     Image(nsImage: img)
                         .resizable()
                         .scaledToFit()
-                } else if let url = state.api?.mediaURL(for: att, thumbnail: false) {
-                    AsyncImage(url: url) { phase in
-                        switch phase {
-                        case .success(let image):
-                            image.resizable().scaledToFit()
-                        case .failure:
-                            mediaFileRow(att, icon: "photo")
-                        default:
-                            RoundedRectangle(cornerRadius: 10)
-                                .fill(Color.secondary.opacity(0.15))
-                                .frame(width: 220, height: 150)
-                                .overlay(ProgressView())
-                        }
+                } else if state.api?.mediaURL(for: att, thumbnail: false) != nil {
+                    RemoteMediaImageView(attachment: att, api: state.api) {
+                        mediaFileRow(att, icon: "photo")
                     }
                 } else if let actionId = att.actionMessageId, !actionId.isEmpty {
                     Button {
@@ -678,5 +668,76 @@ private struct MaxWidthLayout: Layout {
             anchor: .topLeading,
             proposal: ProposedViewSize(width: cappedWidth, height: bounds.height)
         )
+    }
+}
+
+private enum RemoteMediaImageCache {
+    static let shared: NSCache<NSString, NSImage> = {
+        let c = NSCache<NSString, NSImage>()
+        c.countLimit = 120
+        return c
+    }()
+}
+
+/// Loads remote image attachments (including HEIC/HEIF/JPEG/PNG/WebP) natively via AppKit NSImage,
+/// with automatic fallback to thumbnailMediaId and in-memory caching.
+private struct RemoteMediaImageView<Fallback: View>: View {
+    let attachment: MediaAttachment
+    let api: APIClient?
+    @ViewBuilder let fallback: () -> Fallback
+
+    @State private var loadedImage: NSImage?
+    @State private var failed = false
+
+    var body: some View {
+        Group {
+            if let img = loadedImage {
+                Image(nsImage: img)
+                    .resizable()
+                    .scaledToFit()
+            } else if failed {
+                fallback()
+            } else {
+                RoundedRectangle(cornerRadius: 10)
+                    .fill(Color.secondary.opacity(0.15))
+                    .frame(width: 220, height: 150)
+                    .overlay(ProgressView())
+            }
+        }
+        .task(id: attachment.id) {
+            await load()
+        }
+    }
+
+    private func load() async {
+        let cacheKey = attachment.id as NSString
+        if let cached = RemoteMediaImageCache.shared.object(forKey: cacheKey) {
+            loadedImage = cached
+            return
+        }
+
+        let candidates = [
+            api?.mediaURL(for: attachment, thumbnail: false),
+            api?.mediaURL(for: attachment, thumbnail: true),
+        ].compactMap { $0 }
+
+        var seen = Set<String>()
+        for url in candidates {
+            guard seen.insert(url.absoluteString).inserted else { continue }
+            do {
+                let (data, resp) = try await URLSession.shared.data(from: url)
+                guard let http = resp as? HTTPURLResponse, (200...299).contains(http.statusCode),
+                      let img = NSImage(data: data) else {
+                    continue
+                }
+                RemoteMediaImageCache.shared.setObject(img, forKey: cacheKey)
+                loadedImage = img
+                failed = false
+                return
+            } catch {
+                continue
+            }
+        }
+        failed = true
     }
 }

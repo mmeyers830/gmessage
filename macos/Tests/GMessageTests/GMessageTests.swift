@@ -105,8 +105,27 @@ struct GMessageTests {
         )
         let url = client.mediaURL(for: thumbOnly, thumbnail: false)
         #expect(url != nil)
-        #expect(url?.path.contains("thumb_abc") == true)
+        #expect(url?.query?.contains("id=thumb_abc") == true)
         #expect(url?.query?.contains("key=dGh1bWJrZXk") == true)
+
+        // Slash-containing Google mediaIds must be encoded safely as query parameters
+        let slashMedia = MediaAttachment(
+            mediaId: "0cb666a6-910d-46ab-9999/abc_123",
+            thumbnailMediaId: nil,
+            fileName: "IMG_7978.HEIC",
+            mimeType: "image/heic",
+            size: 1000,
+            width: 3024,
+            height: 4032,
+            decryptionKeyB64: "a2V5",
+            thumbKeyB64: nil,
+            localPath: nil,
+            actionMessageId: nil
+        )
+        let slashURL = client.mediaURL(for: slashMedia, thumbnail: false)
+        #expect(slashURL?.path == "/api/media")
+        let comps = slashURL.flatMap { URLComponents(url: $0, resolvingAgainstBaseURL: false) }
+        #expect(comps?.queryItems?.first(where: { $0.name == "id" })?.value == "0cb666a6-910d-46ab-9999/abc_123")
     }
 
     @Test("Self participant ID resolution includes defaultOutgoingId and isMe participants")

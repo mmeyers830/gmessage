@@ -2,7 +2,9 @@ package engine
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -1802,9 +1804,49 @@ func (e *Engine) requestFullSizeImageOnce(messageID, actionMessageID string) {
 
 // Media & Avatars
 
+func safeMediaCacheKey(mediaID string) string {
+	if !strings.ContainsAny(mediaID, `/\:*?"<>|`) && (strings.HasPrefix(mediaID, "inline_") || strings.HasPrefix(mediaID, "local_")) {
+		return mediaID
+	}
+	sum := sha256.Sum256([]byte(mediaID))
+	return "m_" + hex.EncodeToString(sum[:])
+}
+
+func extForMimeType(mimeType string) string {
+	switch strings.ToLower(strings.Split(mimeType, ";")[0]) {
+	case "image/heic":
+		return ".heic"
+	case "image/heif":
+		return ".heif"
+	case "image/jpeg", "image/jpg":
+		return ".jpg"
+	case "image/png":
+		return ".png"
+	case "image/gif":
+		return ".gif"
+	case "image/webp":
+		return ".webp"
+	case "video/mp4":
+		return ".mp4"
+	case "video/quicktime":
+		return ".mov"
+	case "audio/mp4":
+		return ".m4a"
+	case "audio/mpeg":
+		return ".mp3"
+	case "application/pdf":
+		return ".pdf"
+	}
+	if exts, _ := mime.ExtensionsByType(mimeType); len(exts) > 0 {
+		return exts[0]
+	}
+	return ".bin"
+}
+
 func (e *Engine) GetMediaFile(ctx context.Context, mediaID, keyB64, mimeType string) (string, string, error) {
+	cacheKey := safeMediaCacheKey(mediaID)
 	// 1. Check disk cache first
-	matches, _ := filepath.Glob(filepath.Join(e.store.MediaDir(), mediaID+"*"))
+	matches, _ := filepath.Glob(filepath.Join(e.store.MediaDir(), cacheKey+"*"))
 	for _, path := range matches {
 		if st, err := os.Stat(path); err == nil && st.Size() > 0 {
 			if mimeType == "" {
@@ -1838,14 +1880,18 @@ func (e *Engine) GetMediaFile(ctx context.Context, mediaID, keyB64, mimeType str
 	if err != nil {
 		return "", "", err
 	}
-	if mimeType == "" {
-		mimeType = http.DetectContentType(data)
+	if mimeType == "" || mimeType == "application/octet-stream" {
+		detected := http.DetectContentType(data)
+		if len(data) >= 12 && string(data[4:8]) == "ftyp" {
+			brand := string(data[8:12])
+			if brand == "heic" || brand == "heix" || brand == "hevc" || brand == "mif1" {
+				detected = "image/heic"
+			}
+		}
+		mimeType = detected
 	}
-	ext := ".bin"
-	if exts, _ := mime.ExtensionsByType(mimeType); len(exts) > 0 {
-		ext = exts[0]
-	}
-	outPath := filepath.Join(e.store.MediaDir(), mediaID+ext)
+	ext := extForMimeType(mimeType)
+	outPath := filepath.Join(e.store.MediaDir(), cacheKey+ext)
 	if err := os.WriteFile(outPath, data, 0o600); err != nil {
 		return "", "", err
 	}

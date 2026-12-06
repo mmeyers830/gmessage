@@ -83,7 +83,8 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("POST /api/messages/send-media", s.handleSendMedia)
 	s.mux.HandleFunc("POST /api/messages/react", s.handleSendReaction)
 	s.mux.HandleFunc("DELETE /api/messages/{id}", s.handleDeleteMessage)
-	s.mux.HandleFunc("GET /api/media/{mediaId}", s.handleGetMedia)
+	s.mux.HandleFunc("GET /api/media", s.handleGetMedia)
+	s.mux.HandleFunc("GET /api/media/{mediaId...}", s.handleGetMedia)
 	s.mux.HandleFunc("POST /api/media/request-full", s.handleRequestFullMedia)
 	s.mux.HandleFunc("GET /api/avatars/{participantId}", s.handleGetAvatar)
 
@@ -389,7 +390,14 @@ func (s *Server) handleDeleteMessage(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleGetMedia(w http.ResponseWriter, r *http.Request) {
-	mediaID := r.PathValue("mediaId")
+	mediaID := r.URL.Query().Get("id")
+	if mediaID == "" {
+		mediaID = r.PathValue("mediaId")
+	}
+	if mediaID == "" {
+		writeError(w, http.StatusBadRequest, "media id is required")
+		return
+	}
 	keyB64 := r.URL.Query().Get("key")
 	mimeType := r.URL.Query().Get("mime")
 	path, resolvedMime, err := s.engine.GetMediaFile(r.Context(), mediaID, keyB64, mimeType)

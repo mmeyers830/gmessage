@@ -9,6 +9,38 @@ public struct ConversationListView: View {
 
     public var body: some View {
         VStack(spacing: 0) {
+            // Persistent inline search bar — never loses focus when results update
+            HStack(spacing: 6) {
+                Image(systemName: "magnifyingglass")
+                    .font(.system(size: 12))
+                    .foregroundStyle(.secondary)
+                TextField("Search messages", text: $state.searchQuery)
+                    .textFieldStyle(.plain)
+                    .font(.system(size: 12.5))
+                if state.isSearching {
+                    ProgressView()
+                        .controlSize(.mini)
+                } else if !state.searchQuery.isEmpty {
+                    Button {
+                        state.searchQuery = ""
+                        state.searchResults = nil
+                    } label: {
+                        Image(systemName: "xmark.circle.fill")
+                            .font(.system(size: 12))
+                            .foregroundStyle(.secondary)
+                    }
+                    .buttonStyle(.plain)
+                    .help("Clear search")
+                }
+            }
+            .padding(.horizontal, 9)
+            .padding(.vertical, 6)
+            .background(Color(nsColor: .controlBackgroundColor).opacity(0.85), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(Color.primary.opacity(0.09), lineWidth: 1))
+            .padding(.horizontal, 12)
+            .padding(.top, 8)
+            .padding(.bottom, 6)
+
             // Filter bar
             Picker("Filter", selection: $state.sidebarFilter) {
                 ForEach(SidebarFilter.allCases) { filter in
@@ -22,32 +54,97 @@ public struct ConversationListView: View {
             .pickerStyle(.segmented)
             .labelsHidden()
             .padding(.horizontal, 12)
-            .padding(.top, 8)
             .padding(.bottom, 8)
 
-            // Search results or conversation list
-            if !state.searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
-               let results = state.searchResults {
-                searchResultsList(results)
-            } else {
-                conversationList
-            }
+            // Single stable List so typing in search never tears down the sidebar or steals focus
+            sidebarList
 
             Divider()
             connectionStatusFooter
         }
-        .searchable(text: $state.searchQuery, placement: .sidebar, prompt: "Search messages")
         .onChange(of: state.searchQuery) { _, newValue in
             Task { await state.runSearch(newValue) }
         }
     }
 
-    private var conversationList: some View {
+    private var isSearchActive: Bool {
+        !state.searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    private var sidebarList: some View {
         List(selection: Binding(
-            get: { state.selectedConversationId },
-            set: { state.selectConversation($0) }
+            get: { isSearchActive ? nil : state.selectedConversationId },
+            set: { newId in
+                guard !isSearchActive, let newId else { return }
+                state.selectConversation(newId)
+            }
         )) {
-            if !state.pinnedConversations.isEmpty {
+            if isSearchActive, let results = state.searchResults {
+                if !results.conversations.isEmpty {
+                    Section("Conversations") {
+                        ForEach(results.conversations) { conv in
+                            Button {
+                                state.selectConversation(conv.id)
+                            } label: {
+                                ConversationRowView(
+                                    conversation: conv,
+                                    isSelected: state.selectedConversationId == conv.id,
+                                    displayName: state.resolvedConversationName(conv),
+                                    draft: state.drafts[conv.id],
+                                    typingLabel: nil,
+                                    api: state.api
+                                )
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                }
+                if !results.messages.isEmpty {
+                    Section("Matching Messages") {
+                        ForEach(results.messages) { msg in
+                            let convName = state.conversations
+                                .first(where: { $0.id == msg.conversationId })
+                                .map { state.resolvedConversationName($0) }
+                            let senderLabel = state.resolvedSenderName(for: msg)
+                            let headerTitle: String = {
+                                if let convName, !convName.isEmpty, convName != senderLabel {
+                                    return "\(senderLabel) · \(convName)"
+                                }
+                                return senderLabel
+                            }()
+                            Button {
+                                state.jumpToMessage(id: msg.id, in: msg.conversationId)
+                            } label: {
+                                VStack(alignment: .leading, spacing: 3) {
+                                    HStack {
+                                        Text(headerTitle)
+                                            .font(.system(size: 12.5, weight: .semibold))
+                                            .lineLimit(1)
+                                        Spacer()
+                                        Text(ConversationRowView.formatRelativeDate(msg.date))
+                                            .font(.caption2)
+                                            .foregroundStyle(.secondary)
+                                    }
+                                    Text(msg.text)
+                                        .font(.system(size: 12))
+                                        .foregroundStyle(.secondary)
+                                        .lineLimit(2)
+                                }
+                                .padding(.vertical, 3)
+                                .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                }
+                if results.conversations.isEmpty && results.messages.isEmpty && !state.isSearching {
+                    Text("No results for \"\(state.searchQuery)\"")
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                        .frame(maxWidth: .infinity, alignment: .center)
+                        .padding(.vertical, 24)
+                }
+            } else if !state.pinnedConversations.isEmpty {
                 Section("Pinned") {
                     ForEach(state.pinnedConversations) { conv in
                         row(for: conv)
@@ -66,7 +163,7 @@ public struct ConversationListView: View {
         }
         .listStyle(.sidebar)
         .overlay {
-            if state.filteredConversations.isEmpty {
+            if !isSearchActive && state.filteredConversations.isEmpty {
                 VStack(spacing: 10) {
                     Image(systemName: state.sidebarFilter == .unread ? "checkmark.circle" : "bubble.left.and.bubble.right")
                         .font(.system(size: 30))
@@ -177,76 +274,6 @@ public struct ConversationListView: View {
                 Task { await state.performConversationAction("delete", conversationId: conv.id) }
             }
         }
-    }
-
-    private func searchResultsList(_ results: SearchResult) -> some View {
-        List {
-            if !results.conversations.isEmpty {
-                Section("Conversations") {
-                    ForEach(results.conversations) { conv in
-                        Button {
-                            state.selectConversation(conv.id)
-                        } label: {
-                            ConversationRowView(
-                                conversation: conv,
-                                isSelected: state.selectedConversationId == conv.id,
-                                displayName: state.resolvedConversationName(conv),
-                                draft: state.drafts[conv.id],
-                                typingLabel: nil,
-                                api: state.api
-                            )
-                        }
-                        .buttonStyle(.plain)
-                    }
-                }
-            }
-            if !results.messages.isEmpty {
-                Section("Matching Messages") {
-                    ForEach(results.messages) { msg in
-                        let convName = state.conversations
-                            .first(where: { $0.id == msg.conversationId })
-                            .map { state.resolvedConversationName($0) }
-                        let senderLabel = state.resolvedSenderName(for: msg)
-                        let headerTitle: String = {
-                            if let convName, !convName.isEmpty, convName != senderLabel {
-                                return "\(senderLabel) · \(convName)"
-                            }
-                            return senderLabel
-                        }()
-                        Button {
-                            state.jumpToMessage(id: msg.id, in: msg.conversationId)
-                        } label: {
-                            VStack(alignment: .leading, spacing: 3) {
-                                HStack {
-                                    Text(headerTitle)
-                                        .font(.system(size: 12.5, weight: .semibold))
-                                        .lineLimit(1)
-                                    Spacer()
-                                    Text(ConversationRowView.formatRelativeDate(msg.date))
-                                        .font(.caption2)
-                                        .foregroundStyle(.secondary)
-                                }
-                                Text(msg.text)
-                                    .font(.system(size: 12))
-                                    .foregroundStyle(.secondary)
-                                    .lineLimit(2)
-                            }
-                            .padding(.vertical, 3)
-                            .contentShape(Rectangle())
-                        }
-                        .buttonStyle(.plain)
-                    }
-                }
-            }
-            if results.conversations.isEmpty && results.messages.isEmpty {
-                Text("No results for \"\(state.searchQuery)\"")
-                    .font(.callout)
-                    .foregroundStyle(.secondary)
-                    .frame(maxWidth: .infinity, alignment: .center)
-                    .padding(.vertical, 24)
-            }
-        }
-        .listStyle(.sidebar)
     }
 
     private var connectionStatusFooter: some View {
