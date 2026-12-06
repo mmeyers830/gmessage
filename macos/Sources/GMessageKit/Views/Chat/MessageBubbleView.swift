@@ -74,6 +74,10 @@ public struct MessageBubbleView: View {
         return AvatarView.resolvedColor(hex: hex, seed: message.senderNumber ?? state.resolvedSenderName(for: message))
     }
 
+    private var isHighlighted: Bool {
+        state.highlightedMessageId == message.id
+    }
+
     private var messageRow: some View {
         HStack(alignment: .bottom, spacing: 8) {
             if message.isFromMe {
@@ -111,6 +115,11 @@ public struct MessageBubbleView: View {
                     MaxWidthLayout(maxWidth: 460) {
                         bubbleContent
                     }
+                    .overlay(
+                        bubbleShape
+                            .stroke(Color.accentColor, lineWidth: isHighlighted ? 2.5 : 0)
+                    )
+                    .scaleEffect(isHighlighted ? 1.02 : 1.0)
                     // Google Messages-style reactions hovering cleanly over the bottom-trailing corner of the bubble
                     .overlay(alignment: .bottomTrailing) {
                         if let reactions = message.reactions, !reactions.isEmpty {
@@ -141,6 +150,13 @@ public struct MessageBubbleView: View {
             }
         }
         .padding(.horizontal, 16)
+        .padding(.vertical, isHighlighted ? 4 : 0)
+        .background(
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .fill(isHighlighted ? Color.accentColor.opacity(0.16) : Color.clear)
+                .padding(.horizontal, 8)
+        )
+        .animation(.easeInOut(duration: 0.24), value: isHighlighted)
         .onHover { hovering in
             isHovered = hovering
         }
@@ -227,28 +243,35 @@ public struct MessageBubbleView: View {
                     return "Replied message"
                 }()
 
-                HStack(spacing: 6) {
-                    RoundedRectangle(cornerRadius: 1.5)
-                        .fill(message.isFromMe ? Color.white.opacity(0.75) : Color.accentColor)
-                        .frame(width: 2.5)
-                    VStack(alignment: .leading, spacing: 1) {
-                        if let sender = resolvedSender, !sender.isEmpty {
-                            Text(sender)
-                                .font(.system(size: 10.5, weight: .semibold))
-                                .foregroundStyle(message.isFromMe ? .white.opacity(0.92) : .primary)
+                Button {
+                    state.jumpToMessage(id: reply.messageId, in: conversation.id)
+                } label: {
+                    HStack(spacing: 6) {
+                        RoundedRectangle(cornerRadius: 1.5)
+                            .fill(message.isFromMe ? Color.white.opacity(0.75) : Color.accentColor)
+                            .frame(width: 2.5)
+                        VStack(alignment: .leading, spacing: 1) {
+                            if let sender = resolvedSender, !sender.isEmpty {
+                                Text(sender)
+                                    .font(.system(size: 10.5, weight: .semibold))
+                                    .foregroundStyle(message.isFromMe ? .white.opacity(0.92) : .primary)
+                            }
+                            Text(resolvedPreview)
+                                .font(.system(size: 11.5))
+                                .foregroundStyle(message.isFromMe ? .white.opacity(0.8) : .secondary)
+                                .lineLimit(2)
                         }
-                        Text(resolvedPreview)
-                            .font(.system(size: 11.5))
-                            .foregroundStyle(message.isFromMe ? .white.opacity(0.8) : .secondary)
-                            .lineLimit(2)
                     }
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 5)
+                    .background(
+                        (message.isFromMe ? Color.black.opacity(0.14) : Color.primary.opacity(0.06)),
+                        in: RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    )
+                    .contentShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
                 }
-                .padding(.horizontal, 8)
-                .padding(.vertical, 5)
-                .background(
-                    (message.isFromMe ? Color.black.opacity(0.14) : Color.primary.opacity(0.06)),
-                    in: RoundedRectangle(cornerRadius: 10, style: .continuous)
-                )
+                .buttonStyle(.plain)
+                .help("Jump to original message")
             }
 
             if !renderableAttachments.isEmpty {

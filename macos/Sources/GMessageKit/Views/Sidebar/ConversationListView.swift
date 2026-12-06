@@ -203,13 +203,24 @@ public struct ConversationListView: View {
             if !results.messages.isEmpty {
                 Section("Matching Messages") {
                     ForEach(results.messages) { msg in
+                        let convName = state.conversations
+                            .first(where: { $0.id == msg.conversationId })
+                            .map { state.resolvedConversationName($0) }
+                        let senderLabel = state.resolvedSenderName(for: msg)
+                        let headerTitle: String = {
+                            if let convName, !convName.isEmpty, convName != senderLabel {
+                                return "\(senderLabel) · \(convName)"
+                            }
+                            return senderLabel
+                        }()
                         Button {
-                            state.selectConversation(msg.conversationId)
+                            state.jumpToMessage(id: msg.id, in: msg.conversationId)
                         } label: {
                             VStack(alignment: .leading, spacing: 3) {
                                 HStack {
-                                    Text(state.resolvedSenderName(for: msg))
+                                    Text(headerTitle)
                                         .font(.system(size: 12.5, weight: .semibold))
+                                        .lineLimit(1)
                                     Spacer()
                                     Text(ConversationRowView.formatRelativeDate(msg.date))
                                         .font(.caption2)
@@ -221,6 +232,7 @@ public struct ConversationListView: View {
                                     .lineLimit(2)
                             }
                             .padding(.vertical, 3)
+                            .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
                     }

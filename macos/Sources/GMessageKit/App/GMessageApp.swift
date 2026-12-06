@@ -49,6 +49,12 @@ public struct GMessageApp: App {
                 }
                 .keyboardShortcut("p", modifiers: .command)
 
+                Button("Find in Conversation…") {
+                    state.showInThreadSearch.toggle()
+                }
+                .keyboardShortcut("f", modifiers: .command)
+                .disabled(state.selectedConversation == nil)
+
                 Button("Next Unread Conversation") {
                     state.selectNextUnreadConversation()
                 }

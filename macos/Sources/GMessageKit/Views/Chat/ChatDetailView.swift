@@ -9,6 +9,11 @@ public struct ChatDetailView: View {
 
     public var body: some View {
         VStack(spacing: 0) {
+            if state.showInThreadSearch {
+                InThreadSearchBar(state: state, conversationId: conversation.id)
+                Divider()
+            }
+
             ConversationTimelineView(state: state, conversation: conversation)
                 // Re-create the scroll view per conversation so .defaultScrollAnchor(.bottom)
                 // always starts cleanly at the very bottom with zero top-to-bottom sweep.
@@ -172,6 +177,10 @@ private struct ConversationTimelineView: View {
             .defaultScrollAnchor(.bottom)
             .onAppear {
                 lastSeenMessageId = msgs.last?.id
+                if handlePendingJumpIfReady(proxy: proxy, msgs: msgs, animated: false) {
+                    hasSettledInitialScroll = true
+                    return
+                }
                 // Snap immediately without animation on initial mount just in case
                 if !msgs.isEmpty {
                     var tx = Transaction()
@@ -182,8 +191,24 @@ private struct ConversationTimelineView: View {
                     hasSettledInitialScroll = true
                 }
             }
+            .onChange(of: state.pendingJumpTarget) { _, _ in
+                _ = handlePendingJumpIfReady(proxy: proxy, msgs: msgs, animated: hasSettledInitialScroll)
+            }
+            .onChange(of: msgs.count) { _, _ in
+                if handlePendingJumpIfReady(proxy: proxy, msgs: msgs, animated: hasSettledInitialScroll) {
+                    hasSettledInitialScroll = true
+                }
+            }
             .onChange(of: msgs.last?.id) { oldId, newId in
                 guard let newId, newId != oldId else { return }
+                // Don't snap to bottom if a jump-to-message is actively targeting this conversation
+                if state.pendingJumpTarget?.conversationId == conversation.id {
+                    if handlePendingJumpIfReady(proxy: proxy, msgs: msgs, animated: false) {
+                        lastSeenMessageId = newId
+                        hasSettledInitialScroll = true
+                    }
+                    return
+                }
                 if !hasSettledInitialScroll || lastSeenMessageId == nil {
                     // First batch of messages arrived for this conversation: snap immediately with NO animation
                     var tx = Transaction()
@@ -202,13 +227,36 @@ private struct ConversationTimelineView: View {
                 }
             }
             .onChange(of: state.typingByConversation[conversation.id]) { _, newVal in
-                if newVal != nil && hasSettledInitialScroll {
+                if newVal != nil && hasSettledInitialScroll && state.pendingJumpTarget == nil {
                     withAnimation(.easeOut(duration: 0.18)) {
                         proxy.scrollTo("bottom-anchor", anchor: .bottom)
                     }
                 }
             }
         }
+    }
+
+    @discardableResult
+    private func handlePendingJumpIfReady(proxy: ScrollViewProxy, msgs: [Message], animated: Bool) -> Bool {
+        guard let target = state.pendingJumpTarget,
+              target.conversationId == conversation.id,
+              msgs.contains(where: { $0.id == target.messageId }) else {
+            return false
+        }
+        state.pendingJumpTarget = nil
+        if animated {
+            withAnimation(.easeInOut(duration: 0.28)) {
+                proxy.scrollTo(target.messageId, anchor: .center)
+            }
+        } else {
+            var tx = Transaction()
+            tx.disablesAnimations = true
+            withTransaction(tx) {
+                proxy.scrollTo(target.messageId, anchor: .center)
+            }
+        }
+        state.flashHighlight(messageId: target.messageId)
+        return true
     }
 
     private func shouldShowTimestampDivider(prev: Message?, current: Message) -> Bool {
@@ -261,5 +309,133 @@ private struct TypingIndicatorBubble: View {
                 }
             }
         }
+    }
+}
+
+private struct InThreadSearchBar: View {
+    @Bindable var state: AppState
+    let conversationId: String
+
+    @State private var query: String = ""
+    @State private var currentMatchIndex: Int = 0
+    @FocusState private var isFocused: Bool
+
+    /// Matching messages ordered newest-first so Match 1 is the most recent hit.
+    private var matchingMessageIDs: [String] {
+        let q = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !q.isEmpty else { return [] }
+        let msgs = state.messagesByConversation[conversationId] ?? []
+        return msgs.reversed().compactMap { msg in
+            if msg.text.lowercased().contains(q) || (msg.subject?.lowercased().contains(q) == true) {
+                return msg.id
+            }
+            return nil
+        }
+    }
+
+    var body: some View {
+        HStack(spacing: 8) {
+            HStack(spacing: 6) {
+                Image(systemName: "magnifyingglass")
+                    .font(.system(size: 12))
+                    .foregroundStyle(.secondary)
+                TextField("Find in conversation…", text: $query)
+                    .textFieldStyle(.plain)
+                    .font(.system(size: 12.5))
+                    .focused($isFocused)
+                    .onSubmit {
+                        stepMatch(by: 1)
+                    }
+                    .onKeyPress(.upArrow) {
+                        stepMatch(by: -1)
+                        return .handled
+                    }
+                    .onKeyPress(.downArrow) {
+                        stepMatch(by: 1)
+                        return .handled
+                    }
+                    .onKeyPress(.escape) {
+                        state.showInThreadSearch = false
+                        return .handled
+                    }
+                if !query.isEmpty {
+                    Button {
+                        query = ""
+                        currentMatchIndex = 0
+                    } label: {
+                        Image(systemName: "xmark.circle.fill")
+                            .font(.system(size: 11))
+                            .foregroundStyle(.secondary)
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+            .padding(.horizontal, 9)
+            .padding(.vertical, 5)
+            .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: 7, style: .continuous).strokeBorder(Color.primary.opacity(0.1), lineWidth: 1))
+
+            if !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                let total = matchingMessageIDs.count
+                Text(total == 0 ? "0 matches" : "\(min(currentMatchIndex + 1, total)) of \(total)")
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(.secondary)
+                    .monospacedDigit()
+                    .frame(minWidth: 56, alignment: .trailing)
+
+                HStack(spacing: 2) {
+                    Button {
+                        stepMatch(by: 1)
+                    } label: {
+                        Image(systemName: "chevron.up")
+                            .font(.system(size: 11, weight: .semibold))
+                            .frame(width: 22, height: 22)
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .disabled(total == 0)
+                    .help("Older match")
+
+                    Button {
+                        stepMatch(by: -1)
+                    } label: {
+                        Image(systemName: "chevron.down")
+                            .font(.system(size: 11, weight: .semibold))
+                            .frame(width: 22, height: 22)
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .disabled(total == 0)
+                    .help("Newer match")
+                }
+            }
+
+            Button("Done") {
+                state.showInThreadSearch = false
+            }
+            .buttonStyle(.plain)
+            .font(.system(size: 12, weight: .medium))
+            .foregroundStyle(Color.accentColor)
+            .keyboardShortcut(.cancelAction)
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 8)
+        .background(.bar)
+        .onAppear {
+            isFocused = true
+        }
+        .onChange(of: query) { _, _ in
+            currentMatchIndex = 0
+            if let first = matchingMessageIDs.first {
+                state.jumpToMessage(id: first, in: conversationId)
+            }
+        }
+    }
+
+    private func stepMatch(by delta: Int) {
+        let ids = matchingMessageIDs
+        guard !ids.isEmpty else { return }
+        currentMatchIndex = (currentMatchIndex + delta + ids.count) % ids.count
+        state.jumpToMessage(id: ids[currentMatchIndex], in: conversationId)
     }
 }

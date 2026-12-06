@@ -247,4 +247,17 @@ struct GMessageTests {
         // URL detection
         #expect(LinkPreviewService.extractFirstWebURL(from: "Check out https://apple.com/mac right now!")?.absoluteString == "https://apple.com/mac")
     }
+
+    @Test("Jump-to-message selects target conversation, queues jump target, and highlights message")
+    @MainActor
+    func jumpToMessageState() {
+        let state = AppState()
+        state.jumpToMessage(id: "msg-42", in: "conv-7")
+        #expect(state.selectedConversationId == "conv-7")
+        #expect(state.pendingJumpTarget?.conversationId == "conv-7")
+        #expect(state.pendingJumpTarget?.messageId == "msg-42")
+
+        state.flashHighlight(messageId: "msg-42")
+        #expect(state.highlightedMessageId == "msg-42")
+    }
 }

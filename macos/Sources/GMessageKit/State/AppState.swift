@@ -3,6 +3,18 @@ import Foundation
 import Network
 import Observation
 
+public struct MessageJumpTarget: Equatable, Sendable {
+    public let id: UUID
+    public let conversationId: String
+    public let messageId: String
+
+    public init(id: UUID = UUID(), conversationId: String, messageId: String) {
+        self.id = id
+        self.conversationId = conversationId
+        self.messageId = messageId
+    }
+}
+
 public struct PendingAttachment: Identifiable, Sendable {
     public enum Kind: Sendable {
         case gif(previewURL: URL)
@@ -64,6 +76,9 @@ public final class AppState {
     public var showNewConversationSheet: Bool = false
     public var showQuickSwitcher: Bool = false
     public var showPairingSheet: Bool = false
+    public var showInThreadSearch: Bool = false
+    public var pendingJumpTarget: MessageJumpTarget?
+    public var highlightedMessageId: String?
 
     public var isStartingCore: Bool = true
     public var loadingConversationIds: Set<String> = []
@@ -102,6 +117,8 @@ public final class AppState {
     private var outgoingTypingTask: Task<Void, Never>?
     private var draftSaveTask: Task<Void, Never>?
     private var toastTask: Task<Void, Never>?
+    private var highlightClearTask: Task<Void, Never>?
+    private var jumpLoadTask: Task<Void, Never>?
     private let pathMonitor = NWPathMonitor()
     private var lastNetworkSatisfied = true
 
@@ -495,14 +512,66 @@ public final class AppState {
     }
 
     public func selectConversation(_ id: String?) {
+        let changed = selectedConversationId != id
         selectedConversationId = id
         replyingTo = nil
+        if changed {
+            showInThreadSearch = false
+        }
         guard let id else { return }
         NotificationService.shared.clearNotifications(forConversation: id)
         Task {
             await loadMessages(for: id, refresh: false)
             if conversations.first(where: { $0.id == id })?.unread == true {
                 await markConversationRead(id)
+            }
+        }
+    }
+
+    public func jumpToMessage(id messageId: String, in conversationId: String) {
+        guard !messageId.isEmpty, !conversationId.isEmpty else { return }
+        if selectedConversationId != conversationId {
+            selectConversation(conversationId)
+        }
+        let target = MessageJumpTarget(conversationId: conversationId, messageId: messageId)
+        pendingJumpTarget = target
+
+        jumpLoadTask?.cancel()
+        jumpLoadTask = Task { [weak self] in
+            guard let self else { return }
+            if self.messagesByConversation[conversationId] == nil {
+                await self.loadMessages(for: conversationId, refresh: false)
+            }
+            // If target message is older than the currently loaded slice, page backward automatically
+            var pagesLoaded = 0
+            while !Task.isCancelled && pagesLoaded < 8 {
+                let loaded = self.messagesByConversation[conversationId] ?? []
+                if loaded.contains(where: { $0.id == messageId }) {
+                    return
+                }
+                let added = await self.loadOlderMessages(for: conversationId)
+                if added == 0 { break }
+                pagesLoaded += 1
+            }
+            guard !Task.isCancelled else { return }
+            let loaded = self.messagesByConversation[conversationId] ?? []
+            if !loaded.contains(where: { $0.id == messageId }) {
+                if self.pendingJumpTarget?.id == target.id {
+                    self.pendingJumpTarget = nil
+                }
+                self.showToast("Original message isn't in loaded history")
+            }
+        }
+    }
+
+    public func flashHighlight(messageId: String) {
+        highlightClearTask?.cancel()
+        highlightedMessageId = messageId
+        highlightClearTask = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(1.8))
+            guard let self, !Task.isCancelled else { return }
+            if self.highlightedMessageId == messageId {
+                self.highlightedMessageId = nil
             }
         }
     }
@@ -550,14 +619,19 @@ public final class AppState {
         }
     }
 
-    public func loadOlderMessages(for conversationId: String) async {
-        guard let api, let oldest = messagesByConversation[conversationId]?.first else { return }
+    @discardableResult
+    public func loadOlderMessages(for conversationId: String) async -> Int {
+        guard let api, let oldest = messagesByConversation[conversationId]?.first else { return 0 }
         if let older = try? await api.listMessages(conversationId: conversationId, limit: 60, before: oldest.timestamp, beforeId: oldest.id), !older.isEmpty {
             let existing = messagesByConversation[conversationId] ?? []
             let existingIds = Set(existing.map(\.id))
             let unique = older.filter { !existingIds.contains($0.id) }
-            messagesByConversation[conversationId] = (unique + existing).sorted(by: { $0.timestamp < $1.timestamp })
+            if !unique.isEmpty {
+                messagesByConversation[conversationId] = (unique + existing).sorted(by: { $0.timestamp < $1.timestamp })
+            }
+            return unique.count
         }
+        return 0
     }
 
     public func requestFullSizeMedia(messageId: String, actionMessageId: String) async {
