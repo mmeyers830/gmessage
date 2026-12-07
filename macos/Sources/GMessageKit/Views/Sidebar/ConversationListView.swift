@@ -5,6 +5,7 @@ public struct ConversationListView: View {
     @Bindable public var state: AppState
     @FocusState private var isSearchFocused: Bool
     @State private var conversationToDelete: Conversation?
+    @State private var mouseUpMonitor: Any?
 
     public init(state: AppState) {
         self.state = state
@@ -88,6 +89,13 @@ public struct ConversationListView: View {
                 if let tv = NSApp.keyWindow?.firstResponder as? NSTextView, tv.isFieldEditor {
                     NSApp.keyWindow?.makeFirstResponder(nil)
                 }
+            }
+            installSidebarClickFocusMonitor()
+        }
+        .onDisappear {
+            if let monitor = mouseUpMonitor {
+                NSEvent.removeMonitor(monitor)
+                mouseUpMonitor = nil
             }
         }
         .alert(
@@ -255,12 +263,6 @@ public struct ConversationListView: View {
             }
         )
         .tag(conv.id)
-        .simultaneousGesture(TapGesture().onEnded {
-            isSearchFocused = false
-            if state.selectedConversationId == conv.id {
-                state.requestComposerFocus()
-            }
-        })
         .swipeActions(edge: .leading, allowsFullSwipe: true) {
             Button {
                 Task {
@@ -419,6 +421,39 @@ public struct ConversationListView: View {
         case .syncing, .connecting, .reconnecting, .pairing: return .orange
         case .browserTakeover, .phoneOffline: return .yellow
         case .unpaired, .authExpired: return .red
+        }
+    }
+
+    private func installSidebarClickFocusMonitor() {
+        guard mouseUpMonitor == nil else { return }
+        mouseUpMonitor = NSEvent.addLocalMonitorForEvents(matching: .leftMouseUp) { event in
+            // Purely passive observation: always return the event untouched so NSTableView selection works natively.
+            guard let win = event.window,
+                  win.attachedSheet == nil,
+                  event.modifierFlags.intersection([.command, .control, .option]).isEmpty,
+                  !isSearchActive,
+                  state.selectedConversationId != nil,
+                  let hitView = win.contentView?.hitTest(event.locationInWindow) else {
+                return event
+            }
+            // Ignore clicks on buttons, menus, or text inputs inside a row (e.g., the hover "…" menu)
+            var cursor: NSView? = hitView
+            var insideTableRow = false
+            while let view = cursor {
+                if view is NSButton || view is NSPopUpButton || view is NSTextField || view is NSTextView {
+                    return event
+                }
+                if let rowView = view as? NSTableRowView {
+                    insideTableRow = !rowView.isGroupRowStyle
+                    break
+                }
+                cursor = view.superview
+            }
+            if insideTableRow {
+                isSearchFocused = false
+                state.requestComposerFocus()
+            }
+            return event
         }
     }
 

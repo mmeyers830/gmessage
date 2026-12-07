@@ -1,5 +1,6 @@
 import AppKit
 import Foundation
+import SwiftUI
 import Testing
 @testable import GMessageKit
 
@@ -602,5 +603,262 @@ struct GMessageTests {
         let momHits = state.searchableConversationContacts(matching: "mom")
         #expect(momHits.count == 1)
         #expect(momHits.first?.name == "Mom")
+    }
+
+    @Test("Live AppKit UI: clicking sidebar conversations selects them and moves keyboard focus to composer")
+    @MainActor
+    func sidebarClickSelectsAndFocusesComposerInLiveWindow() async {
+        let app = NSApplication.shared
+        app.setActivationPolicy(.regular)
+        app.finishLaunching()
+
+        let state = AppState()
+        state.isStartingCore = false
+        state.conversations = [
+            Conversation(
+                id: "c-wifey", name: "Wifey", previewText: "See you soon", lastMessageId: "m1",
+                lastMessageTimestamp: 1_700_000_300_000, unread: false, unreadCount: 0,
+                isGroupChat: false, isRcs: true, isArchived: false, isSpam: false,
+                isPinned: true, isMuted: false, readOnly: false, avatarHexColor: nil,
+                groupAvatarUrl: nil, defaultOutgoingId: nil, simNumber: nil,
+                participants: [
+                    Participant(id: "p-me", firstName: "Me", fullName: "Me", phoneNumber: "+14155550000", formattedNumber: nil, avatarHexColor: nil, contactId: nil, isMe: true),
+                    Participant(id: "p-wifey", firstName: "Wifey", fullName: "Wifey", phoneNumber: "+14155551234", formattedNumber: "(415) 555-1234", avatarHexColor: nil, contactId: nil, isMe: false)
+                ],
+                draft: nil
+            ),
+            Conversation(
+                id: "c-alex", name: "Alex Chen", previewText: "Lunch tomorrow?", lastMessageId: "m2",
+                lastMessageTimestamp: 1_700_000_200_000, unread: false, unreadCount: 0,
+                isGroupChat: false, isRcs: true, isArchived: false, isSpam: false,
+                isPinned: false, isMuted: false, readOnly: false, avatarHexColor: nil,
+                groupAvatarUrl: nil, defaultOutgoingId: nil, simNumber: nil,
+                participants: [
+                    Participant(id: "p-me", firstName: "Me", fullName: "Me", phoneNumber: "+14155550000", formattedNumber: nil, avatarHexColor: nil, contactId: nil, isMe: true),
+                    Participant(id: "p-alex", firstName: "Alex", fullName: "Alex Chen", phoneNumber: "+14155552222", formattedNumber: "(415) 555-2222", avatarHexColor: nil, contactId: nil, isMe: false)
+                ],
+                draft: nil
+            ),
+            Conversation(
+                id: "c-mom", name: "Mom", previewText: "Call me later", lastMessageId: "m3",
+                lastMessageTimestamp: 1_700_000_100_000, unread: false, unreadCount: 0,
+                isGroupChat: false, isRcs: false, isArchived: false, isSpam: false,
+                isPinned: false, isMuted: false, readOnly: false, avatarHexColor: nil,
+                groupAvatarUrl: nil, defaultOutgoingId: nil, simNumber: nil,
+                participants: [
+                    Participant(id: "p-me", firstName: "Me", fullName: "Me", phoneNumber: "+14155550000", formattedNumber: nil, avatarHexColor: nil, contactId: nil, isMe: true),
+                    Participant(id: "p-mom", firstName: "Mom", fullName: "Mom", phoneNumber: "+14155553333", formattedNumber: "(415) 555-3333", avatarHexColor: nil, contactId: nil, isMe: false)
+                ],
+                draft: nil
+            )
+        ]
+
+        final class KeyableTestWindow: NSWindow {
+            override var canBecomeKey: Bool { true }
+            override var canBecomeMain: Bool { true }
+            override var isKeyWindow: Bool { true }
+            override var isMainWindow: Bool { true }
+        }
+
+        let window = KeyableTestWindow(
+            contentRect: NSRect(x: 100, y: 100, width: 1080, height: 720),
+            styleMask: [.titled, .closable, .resizable],
+            backing: .buffered,
+            defer: false
+        )
+        let hosting = NSHostingView(rootView: MainSplitView(state: state))
+        window.contentView = hosting
+        window.makeKeyAndOrderFront(nil)
+        defer { window.orderOut(nil) }
+
+        func drainRunLoopSync() {
+            RunLoop.main.run(until: Date().addingTimeInterval(0.02))
+        }
+
+        func pump(_ duration: TimeInterval = 0.12) async {
+            let ms = Int(duration * 1000)
+            try? await Task.sleep(for: .milliseconds(max(ms, 20)))
+            drainRunLoopSync()
+        }
+
+        func allDescendants(of view: NSView) -> [NSView] {
+            var out: [NSView] = [view]
+            for sub in view.subviews {
+                out.append(contentsOf: allDescendants(of: sub))
+            }
+            return out
+        }
+
+        func findSidebarTableView() -> NSTableView? {
+            allDescendants(of: hosting).compactMap { $0 as? NSTableView }.first
+        }
+
+        func findComposerTextView() -> NSTextView? {
+            allDescendants(of: hosting)
+                .compactMap { $0 as? NSTextView }
+                .first(where: { !$0.isFieldEditor && $0.isEditable })
+        }
+
+        func clickableRows(in table: NSTableView) -> [Int] {
+            var rows: [Int] = []
+            for r in 0..<table.numberOfRows {
+                if let rowView = table.rowView(atRow: r, makeIfNecessary: false), !rowView.isGroupRowStyle {
+                    rows.append(r)
+                }
+            }
+            return rows
+        }
+
+        func clickRow(_ row: Int, in table: NSTableView, alreadySelected: Bool = false) {
+            let rect = table.rect(ofRow: row)
+            let centerInTable = NSPoint(x: rect.midX, y: rect.midY)
+            let ptInWindow = table.convert(centerInTable, to: nil)
+            let ts = ProcessInfo.processInfo.systemUptime
+            guard let up = NSEvent.mouseEvent(
+                with: .leftMouseUp,
+                location: ptInWindow,
+                modifierFlags: [],
+                timestamp: ts,
+                windowNumber: window.windowNumber,
+                context: nil,
+                eventNumber: 2,
+                clickCount: 1,
+                pressure: 0.0
+            ) else { return }
+
+            // Verify row is natively hit-testable and selectable by AppKit NSTableView (no SwiftUI gesture blocking it)
+            let hit = window.contentView?.hitTest(ptInWindow)
+            #expect(hit != nil)
+            #expect(table.row(at: centerInTable) == row)
+            #expect(table.delegate?.tableView?(table, shouldSelectRow: row) ?? true)
+
+            if !alreadySelected {
+                // Drive AppKit's real NSTableView selection + make table first responder just like mouseDown
+                window.makeFirstResponder(table)
+                table.selectRowIndexes(IndexSet(integer: row), byExtendingSelection: false)
+            }
+            // Deliver leftMouseUp through NSApp so passive local monitors execute
+            NSApp.sendEvent(up)
+        }
+
+        await pump(0.25)
+
+        let table = findSidebarTableView()
+        #expect(table != nil)
+        guard let table else { return }
+
+        let rows = clickableRows(in: table)
+        #expect(rows.count >= 3)
+        guard rows.count >= 3 else { return }
+
+        // Verify NO SwiftUI gesture recognizer on row cells interferes with NSTableView selection
+        for r in rows {
+            let cell = table.view(atColumn: 0, row: r, makeIfNecessary: false)
+            #expect(cell != nil)
+            let clickRecognizers = (cell?.gestureRecognizers ?? []).filter { $0 is NSClickGestureRecognizer }
+            #expect(clickRecognizers.isEmpty)
+        }
+
+        // 1. Click first conversation ("Wifey") — must select AND focus composer
+        clickRow(rows[0], in: table)
+        await pump(0.25)
+        #expect(state.selectedConversationId == "c-wifey")
+        let composer1 = findComposerTextView()
+        #expect(composer1 != nil)
+        #expect(window.firstResponder === composer1)
+
+        // Type directly into the focused composer without clicking it
+        composer1?.insertText("Hey love", replacementRange: NSRange(location: NSNotFound, length: 0))
+        await pump(0.05)
+        #expect(state.drafts["c-wifey"] == "Hey love")
+
+        // 2. Click second conversation ("Alex Chen") — must switch selection AND focus Alex's composer
+        clickRow(rows[1], in: table)
+        await pump(0.25)
+        #expect(state.selectedConversationId == "c-alex")
+        let composer2 = findComposerTextView()
+        #expect(composer2 != nil)
+        #expect(window.firstResponder === composer2)
+
+        composer2?.insertText("Sure, noon works", replacementRange: NSRange(location: NSNotFound, length: 0))
+        await pump(0.05)
+        #expect(state.drafts["c-alex"] == "Sure, noon works")
+        #expect(state.drafts["c-wifey"] == "Hey love")
+
+        // 3. Click third conversation ("Mom") — must switch selection AND focus Mom's composer
+        clickRow(rows[2], in: table)
+        await pump(0.25)
+        #expect(state.selectedConversationId == "c-mom")
+        let composer3 = findComposerTextView()
+        #expect(composer3 != nil)
+        #expect(window.firstResponder === composer3)
+
+        // 4. Move focus back to the sidebar table, then re-click the already-selected row ("Mom")
+        window.makeFirstResponder(table)
+        await pump(0.05)
+        #expect(window.firstResponder === table)
+        clickRow(rows[2], in: table, alreadySelected: true)
+        await pump(0.25)
+        #expect(state.selectedConversationId == "c-mom")
+        #expect(window.firstResponder === composer3)
+
+        // 5. Click back to first conversation ("Wifey") — draft preserved, composer focused, caret at end
+        clickRow(rows[0], in: table)
+        await pump(0.25)
+        #expect(state.selectedConversationId == "c-wifey")
+        let composer1Again = findComposerTextView()
+        #expect(composer1Again != nil)
+        #expect(window.firstResponder === composer1Again)
+        #expect(composer1Again?.string == "Hey love")
+        #expect(composer1Again?.selectedRange() == NSRange(location: 8, length: 0))
+
+        // 6. Clicking Reply on a message moves focus back into the composer
+        window.makeFirstResponder(table)
+        await pump(0.05)
+        #expect(window.firstResponder === table)
+        state.replyingTo = Message(
+            id: "m1", tmpId: nil, conversationId: "c-wifey",
+            senderId: "p-wifey", senderName: "Wifey", senderNumber: "+14155551234",
+            isFromMe: false, timestamp: 1_700_000_300_000, text: "See you soon",
+            subject: nil, status: "incoming", statusText: nil, isRcs: true,
+            isSystem: false, attachments: nil, reactions: nil, replyTo: nil,
+            linkPreview: nil, otpCode: nil
+        )
+        await pump(0.2)
+        #expect(window.firstResponder === composer1Again)
+        state.replyingTo = nil
+
+        // 7. When in-thread search or a modal sheet is open, composer must NOT steal focus
+        state.showInThreadSearch = true
+        await pump(0.15)
+        state.requestComposerFocus()
+        await pump(0.15)
+        #expect(window.firstResponder !== composer1Again)
+        state.showInThreadSearch = false
+
+        state.showNewConversationSheet = true
+        window.makeFirstResponder(table)
+        await pump(0.05)
+        state.requestComposerFocus()
+        await pump(0.15)
+        #expect(window.firstResponder !== composer1Again)
+        state.showNewConversationSheet = false
+
+        // 8. Sidebar filter switching (Unread -> All) keeps conversations intact and selectable
+        state.sidebarFilter = .unread
+        await pump(0.1)
+        #expect(state.filteredConversations.isEmpty)
+        state.sidebarFilter = .inbox
+        await pump(0.15)
+        #expect(state.filteredConversations.count == 3)
+        let refreshedRows = clickableRows(in: table)
+        #expect(refreshedRows.count >= 3)
+        clickRow(refreshedRows[1], in: table)
+        await pump(0.25)
+        #expect(state.selectedConversationId == "c-alex")
+        let composerAlexAfterFilter = findComposerTextView()
+        #expect(composerAlexAfterFilter != nil)
+        #expect(window.firstResponder === composerAlexAfterFilter)
+        #expect(composerAlexAfterFilter?.string == "Sure, noon works")
     }
 }

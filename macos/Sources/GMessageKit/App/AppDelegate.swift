@@ -8,7 +8,9 @@ public final class GMessageAppDelegate: NSObject, NSApplicationDelegate {
 
     public func applicationDidFinishLaunching(_ notification: Notification) {
         // Enforce single running instance — if another GMessage is already open, activate it and exit cleanly
-        if let bundleID = Bundle.main.bundleIdentifier {
+        // (Skipped when GMESSAGE_DATA_DIR is set for isolated local testing/demo runs.)
+        let isIsolatedDataDir = !(ProcessInfo.processInfo.environment["GMESSAGE_DATA_DIR"] ?? "").isEmpty
+        if !isIsolatedDataDir, let bundleID = Bundle.main.bundleIdentifier {
             let currentPID = ProcessInfo.processInfo.processIdentifier
             let others = NSRunningApplication.runningApplications(withBundleIdentifier: bundleID)
                 .filter { $0.processIdentifier != currentPID && !$0.isTerminated }

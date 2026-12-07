@@ -143,6 +143,12 @@ public struct ComposerView: View {
                             minHeight: minTextHeight,
                             maxHeight: maxTextHeight,
                             textViewBox: textViewBox,
+                            focusRequestId: state.composerFocusRequestId,
+                            shouldAllowAutoFocus: state.selectedConversationId == conversation.id
+                                && !state.showPairingSheet
+                                && !state.showNewConversationSheet
+                                && !state.showQuickSwitcher
+                                && !state.showInThreadSearch,
                             onSubmit: { sendCurrent() },
                             onPasteImage: { data, fileName, mimeType in
                                 state.addPendingImageData(data, fileName: fileName, mimeType: mimeType, to: conversation.id)
@@ -232,17 +238,9 @@ public struct ComposerView: View {
             .padding(.vertical, 10)
         }
         .background(Color(nsColor: .windowBackgroundColor).opacity(0.92))
-        .onAppear {
-            if state.composerFocusRequestId > 0 {
-                focusComposerIfAppropriate()
-            }
-        }
-        .onChange(of: state.composerFocusRequestId) { _, _ in
-            focusComposerIfAppropriate()
-        }
         .onChange(of: state.replyingTo?.id) { _, newId in
             if newId != nil, state.replyingTo?.conversationId == conversation.id {
-                focusComposerIfAppropriate()
+                state.requestComposerFocus()
             }
         }
         .onChange(of: conversation.id) { _, _ in
@@ -361,43 +359,6 @@ public struct ComposerView: View {
             || !stagedAttachments.isEmpty
     }
 
-    private func focusComposerIfAppropriate(attemptsRemaining: Int = 3) {
-        guard state.selectedConversationId == conversation.id,
-              !state.showPairingSheet,
-              !state.showNewConversationSheet,
-              !state.showQuickSwitcher,
-              !state.showInThreadSearch else { return }
-        DispatchQueue.main.async {
-            guard state.selectedConversationId == conversation.id,
-                  !state.showPairingSheet,
-                  !state.showNewConversationSheet,
-                  !state.showQuickSwitcher,
-                  !state.showInThreadSearch else { return }
-            guard let tv = textViewBox.textView, let win = tv.window else {
-                if attemptsRemaining > 0 {
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
-                        focusComposerIfAppropriate(attemptsRemaining: attemptsRemaining - 1)
-                    }
-                }
-                return
-            }
-            guard win.isVisible else { return }
-            if win.attachedSheet != nil || NSEvent.pressedMouseButtons != 0 {
-                if attemptsRemaining > 0 {
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.06) {
-                        focusComposerIfAppropriate(attemptsRemaining: attemptsRemaining - 1)
-                    }
-                }
-                return
-            }
-            if win.firstResponder !== tv {
-                win.makeFirstResponder(tv)
-                let len = (tv.string as NSString).length
-                tv.setSelectedRange(NSRange(location: len, length: 0))
-            }
-        }
-    }
-
     private func sendCurrent() {
         guard canSend else { return }
         textHeight = minTextHeight
@@ -417,6 +378,8 @@ private struct GrowingMessageTextView: NSViewRepresentable {
     let minHeight: CGFloat
     let maxHeight: CGFloat
     let textViewBox: ComposerTextViewBox
+    let focusRequestId: UInt64
+    let shouldAllowAutoFocus: Bool
     var onSubmit: () -> Void
     var onPasteImage: (Data, String, String) -> Void
     var onPasteFile: (URL) -> Void
@@ -445,6 +408,9 @@ private struct GrowingMessageTextView: NSViewRepresentable {
         tv.onLayoutWidthChange = { [weak coordinator = context.coordinator, weak tv] in
             if let tv { coordinator?.recalculateHeight(for: tv) }
         }
+        tv.onMovedToWindow = { [weak coordinator = context.coordinator, weak tv] in
+            if let tv { coordinator?.applyPendingFocusIfNeeded(for: tv) }
+        }
         textViewBox.textView = tv
 
         tv.isRichText = false
@@ -466,6 +432,7 @@ private struct GrowingMessageTextView: NSViewRepresentable {
         context.coordinator.scrollView = scroll
         DispatchQueue.main.async {
             context.coordinator.recalculateHeight(for: tv)
+            context.coordinator.applyPendingFocusIfNeeded(for: tv)
         }
         return scroll
     }
@@ -480,15 +447,57 @@ private struct GrowingMessageTextView: NSViewRepresentable {
             context.coordinator.isUpdatingFromSwiftUI = false
             context.coordinator.recalculateHeight(for: tv)
         }
+        context.coordinator.applyPendingFocusIfNeeded(for: tv)
     }
 
     final class Coordinator: NSObject, NSTextViewDelegate {
         var parent: GrowingMessageTextView
         weak var scrollView: NSScrollView?
         var isUpdatingFromSwiftUI = false
+        var lastHandledFocusRequestId: UInt64 = 0
 
         init(_ parent: GrowingMessageTextView) {
             self.parent = parent
+        }
+
+        func applyPendingFocusIfNeeded(for tv: NSTextView, attemptsRemaining: Int = 15) {
+            let reqId = parent.focusRequestId
+            guard reqId > 0, reqId != lastHandledFocusRequestId else { return }
+            guard parent.shouldAllowAutoFocus else {
+                // Consume the request so dismissing a sheet later doesn't unexpectedly yank focus
+                lastHandledFocusRequestId = reqId
+                return
+            }
+            guard let win = tv.window, win.isVisible else {
+                if attemptsRemaining > 0 {
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.04) { [weak self, weak tv] in
+                        guard let self, let tv else { return }
+                        self.applyPendingFocusIfNeeded(for: tv, attemptsRemaining: attemptsRemaining - 1)
+                    }
+                }
+                return
+            }
+            if win.attachedSheet != nil || NSEvent.pressedMouseButtons != 0 {
+                if attemptsRemaining > 0 {
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) { [weak self, weak tv] in
+                        guard let self, let tv else { return }
+                        self.applyPendingFocusIfNeeded(for: tv, attemptsRemaining: attemptsRemaining - 1)
+                    }
+                }
+                return
+            }
+            lastHandledFocusRequestId = reqId
+            DispatchQueue.main.async { [weak self, weak tv] in
+                guard let self, let tv, let win = tv.window, win.isVisible else { return }
+                guard self.parent.shouldAllowAutoFocus,
+                      win.attachedSheet == nil,
+                      NSEvent.pressedMouseButtons == 0 else { return }
+                if win.firstResponder !== tv {
+                    win.makeFirstResponder(tv)
+                    let len = (tv.string as NSString).length
+                    tv.setSelectedRange(NSRange(location: len, length: 0))
+                }
+            }
         }
 
         func textDidChange(_ notification: Notification) {
@@ -526,7 +535,15 @@ private final class PasteAwareTextView: NSTextView {
     var onPasteImage: ((Data, String, String) -> Void)?
     var onPasteFile: ((URL) -> Void)?
     var onLayoutWidthChange: (() -> Void)?
+    var onMovedToWindow: (() -> Void)?
     private var lastWidth: CGFloat = 0
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        if window != nil {
+            onMovedToWindow?()
+        }
+    }
 
     override func setFrameSize(_ newSize: NSSize) {
         super.setFrameSize(newSize)

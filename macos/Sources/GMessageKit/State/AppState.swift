@@ -175,7 +175,8 @@ public final class AppState {
     private var lastUnexpectedExitAt: Date?
 
     public init() {
-        self.coreManager = CoreProcessManager()
+        let envDataDir = ProcessInfo.processInfo.environment["GMESSAGE_DATA_DIR"]?.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.coreManager = CoreProcessManager(dataDir: (envDataDir?.isEmpty == false) ? envDataDir : nil)
         let ud = UserDefaults.standard
         self.notificationsEnabled = ud.object(forKey: "gmessage.notificationsEnabled") as? Bool ?? true
         self.sendTypingIndicators = ud.object(forKey: "gmessage.sendTypingIndicators") as? Bool ?? true
@@ -355,7 +356,8 @@ public final class AppState {
             PresenceMonitor.shared.start()
             PresenceMonitor.shared.reapply()
 
-            if status.state == .unpaired || status.state == .authExpired {
+            let isDemoMode = ProcessInfo.processInfo.environment["GMESSAGE_DEMO_MODE"] == "1"
+            if !isDemoMode && (status.state == .unpaired || status.state == .authExpired) {
                 showPairingSheet = true
             }
         } catch {
