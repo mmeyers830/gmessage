@@ -75,86 +75,95 @@ public struct ConversationRowView: View {
                             .foregroundStyle(.secondary)
                     }
 
-                    Text(Self.formatRelativeDate(conversation.lastMessageDate))
-                        .font(.system(size: 11))
-                        .foregroundStyle(.secondary)
+                    TimelineView(.periodic(from: .now, by: 60)) { context in
+                        Text(Self.formatRelativeDate(conversation.lastMessageDate, now: context.date))
+                            .font(.system(size: 11))
+                            .foregroundStyle(.secondary)
+                            .fixedSize()
+                    }
                 }
 
-                HStack(alignment: .center, spacing: 6) {
-                    if let typingLabel {
-                        Text("\(typingLabel) is typing…")
-                            .font(.system(size: 12, weight: .medium))
-                            .foregroundStyle(Color.accentColor)
-                            .lineLimit(1)
-                    } else if let draft, !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                        HStack(spacing: 4) {
-                            Text("Draft:")
-                                .font(.system(size: 12, weight: .semibold))
-                                .foregroundStyle(.red)
-                            Text(draft)
+                HStack(alignment: .top, spacing: 6) {
+                    Group {
+                        if let typingLabel {
+                            Text("\(typingLabel) is typing…")
+                                .font(.system(size: 12, weight: .medium))
+                                .foregroundStyle(Color.accentColor)
+                                .lineLimit(1)
+                        } else if let draft, !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                            HStack(spacing: 4) {
+                                Text("Draft:")
+                                    .font(.system(size: 12, weight: .semibold))
+                                    .foregroundStyle(.red)
+                                Text(draft)
+                                    .font(.system(size: 12))
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(1)
+                            }
+                        } else {
+                            Text(conversation.previewText.isEmpty ? "No messages yet" : conversation.previewText)
                                 .font(.system(size: 12))
                                 .foregroundStyle(.secondary)
-                                .lineLimit(1)
+                                .lineLimit(2)
                         }
-                    } else {
-                        Text(conversation.previewText.isEmpty ? "No messages yet" : conversation.previewText)
-                            .font(.system(size: 12))
-                            .foregroundStyle(.secondary)
-                            .lineLimit(2)
                     }
+                    .frame(maxWidth: .infinity, alignment: .leading)
 
-                    Spacer(minLength: 2)
-
-                    if isHovered, let onAction {
-                        Menu {
-                            Button {
-                                onAction(conversation.isMuted ? "unmute" : "mute")
+                    // Fixed-width trailing slot so hovering to reveal "..." never shifts or reflows preview text
+                    ZStack(alignment: .trailing) {
+                        if isHovered, let onAction {
+                            Menu {
+                                Button {
+                                    onAction(conversation.isMuted ? "unmute" : "mute")
+                                } label: {
+                                    Label(conversation.isMuted ? "Unmute Notifications" : "Mute Notifications",
+                                          systemImage: conversation.isMuted ? "bell" : "bell.slash")
+                                }
+                                Button {
+                                    onAction(conversation.isPinned ? "unpin" : "pin")
+                                } label: {
+                                    Label(conversation.isPinned ? "Unpin" : "Pin to Top",
+                                          systemImage: conversation.isPinned ? "pin.slash" : "pin")
+                                }
+                                Button {
+                                    onAction(conversation.unread ? "mark_read" : "mark_unread")
+                                } label: {
+                                    Label(conversation.unread ? "Mark as Read" : "Mark as Unread",
+                                          systemImage: conversation.unread ? "envelope.open" : "envelope.badge")
+                                }
+                                Button {
+                                    onAction(conversation.isArchived ? "unarchive" : "archive")
+                                } label: {
+                                    Label(conversation.isArchived ? "Move to Inbox" : "Archive",
+                                          systemImage: conversation.isArchived ? "tray.and.arrow.up" : "archivebox")
+                                }
+                                Divider()
+                                Button(role: .destructive) {
+                                    onAction("delete")
+                                } label: {
+                                    Label("Delete", systemImage: "trash")
+                                }
                             } label: {
-                                Label(conversation.isMuted ? "Unmute Notifications" : "Mute Notifications",
-                                      systemImage: conversation.isMuted ? "bell" : "bell.slash")
+                                Image(systemName: "ellipsis")
+                                    .font(.system(size: 12, weight: .semibold))
+                                    .foregroundStyle(.secondary)
+                                    .frame(width: 24, height: 18)
+                                    .contentShape(Rectangle())
                             }
-                            Button {
-                                onAction(conversation.isPinned ? "unpin" : "pin")
-                            } label: {
-                                Label(conversation.isPinned ? "Unpin" : "Pin to Top",
-                                      systemImage: conversation.isPinned ? "pin.slash" : "pin")
-                            }
-                            Button {
-                                onAction(conversation.unread ? "mark_read" : "mark_unread")
-                            } label: {
-                                Label(conversation.unread ? "Mark as Read" : "Mark as Unread",
-                                      systemImage: conversation.unread ? "envelope.open" : "envelope.badge")
-                            }
-                            Button {
-                                onAction(conversation.isArchived ? "unarchive" : "archive")
-                            } label: {
-                                Label(conversation.isArchived ? "Move to Inbox" : "Archive",
-                                      systemImage: conversation.isArchived ? "tray.and.arrow.up" : "archivebox")
-                            }
-                            Divider()
-                            Button(role: .destructive) {
-                                onAction("delete")
-                            } label: {
-                                Label("Delete", systemImage: "trash")
-                            }
-                        } label: {
-                            Image(systemName: "ellipsis")
-                                .font(.system(size: 12, weight: .semibold))
-                                .foregroundStyle(.secondary)
-                                .frame(width: 22, height: 18)
-                                .contentShape(Rectangle())
+                            .menuStyle(.borderlessButton)
+                            .menuIndicator(.hidden)
+                            .fixedSize()
+                        } else if conversation.unread && conversation.unreadCount > 1 {
+                            Text("\(conversation.unreadCount)")
+                                .font(.system(size: 10.5, weight: .bold))
+                                .foregroundStyle(.white)
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 1.5)
+                                .background(Color.accentColor, in: Capsule())
+                                .fixedSize()
                         }
-                        .menuStyle(.borderlessButton)
-                        .menuIndicator(.hidden)
-                        .fixedSize()
-                    } else if conversation.unread && conversation.unreadCount > 1 {
-                        Text("\(conversation.unreadCount)")
-                            .font(.system(size: 10.5, weight: .bold))
-                            .foregroundStyle(.white)
-                            .padding(.horizontal, 6)
-                            .padding(.vertical, 1.5)
-                            .background(Color.accentColor, in: Capsule())
                     }
+                    .frame(width: 26, height: 18, alignment: .trailing)
                 }
             }
         }
@@ -165,16 +174,25 @@ public struct ConversationRowView: View {
         }
     }
 
-    public static func formatRelativeDate(_ date: Date) -> String {
+    public static func formatRelativeDate(_ date: Date, now: Date = Date()) -> String {
+        let elapsed = now.timeIntervalSince(date)
+        if elapsed < 60 && elapsed > -60 {
+            return "Now"
+        }
+        if elapsed >= 60 && elapsed < 3600 {
+            return "\(Int(elapsed / 60)) min"
+        }
+
         let cal = Calendar.current
-        if cal.isDateInToday(date) {
+        if cal.isDate(date, inSameDayAs: now) {
             return date.formatted(date: .omitted, time: .shortened)
-        } else if cal.isDateInYesterday(date) {
-            return "Yesterday"
-        } else if let weekAgo = cal.date(byAdding: .day, value: -6, to: Date()), date > weekAgo {
+        }
+        if let sixDaysAgo = cal.date(byAdding: .day, value: -6, to: cal.startOfDay(for: now)), date >= sixDaysAgo {
             return date.formatted(.dateTime.weekday(.abbreviated))
-        } else {
+        }
+        if cal.component(.year, from: date) == cal.component(.year, from: now) {
             return date.formatted(.dateTime.month(.abbreviated).day())
         }
+        return date.formatted(.dateTime.month(.abbreviated).day().year())
     }
 }

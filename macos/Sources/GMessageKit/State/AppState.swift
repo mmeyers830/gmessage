@@ -377,6 +377,13 @@ public final class AppState {
         NSApp.activate(ignoringOtherApps: true)
         if let win = NSApp.windows.first(where: { $0.canBecomeMain && !$0.title.contains("Settings") }) {
             win.makeKeyAndOrderFront(nil)
+            if searchQuery.isEmpty {
+                DispatchQueue.main.async {
+                    if win.firstResponder is NSTextView {
+                        win.makeFirstResponder(nil)
+                    }
+                }
+            }
         }
     }
 

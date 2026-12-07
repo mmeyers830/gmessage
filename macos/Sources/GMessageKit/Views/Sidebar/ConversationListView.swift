@@ -1,7 +1,9 @@
+import AppKit
 import SwiftUI
 
 public struct ConversationListView: View {
     @Bindable public var state: AppState
+    @FocusState private var isSearchFocused: Bool
 
     public init(state: AppState) {
         self.state = state
@@ -17,6 +19,14 @@ public struct ConversationListView: View {
                 TextField("Search messages", text: $state.searchQuery)
                     .textFieldStyle(.plain)
                     .font(.system(size: 12.5))
+                    .focused($isSearchFocused)
+                    .focusEffectDisabled()
+                    .onKeyPress(.escape) {
+                        state.searchQuery = ""
+                        state.searchResults = nil
+                        isSearchFocused = false
+                        return .handled
+                    }
                 if state.isSearching {
                     ProgressView()
                         .controlSize(.mini)
@@ -24,6 +34,7 @@ public struct ConversationListView: View {
                     Button {
                         state.searchQuery = ""
                         state.searchResults = nil
+                        isSearchFocused = false
                     } label: {
                         Image(systemName: "xmark.circle.fill")
                             .font(.system(size: 12))
@@ -36,7 +47,10 @@ public struct ConversationListView: View {
             .padding(.horizontal, 9)
             .padding(.vertical, 6)
             .background(Color(nsColor: .controlBackgroundColor).opacity(0.85), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-            .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(Color.primary.opacity(0.09), lineWidth: 1))
+            .overlay(
+                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    .strokeBorder(isSearchFocused ? Color.accentColor.opacity(0.65) : Color.primary.opacity(0.09), lineWidth: 1)
+            )
             .padding(.horizontal, 12)
             .padding(.top, 8)
             .padding(.bottom, 6)
@@ -65,6 +79,14 @@ public struct ConversationListView: View {
         .onChange(of: state.searchQuery) { _, newValue in
             Task { await state.runSearch(newValue) }
         }
+        .onAppear {
+            // Prevent AppKit from auto-focusing the sidebar search box when the window opens
+            isSearchFocused = false
+            DispatchQueue.main.async {
+                isSearchFocused = false
+                NSApp.keyWindow?.makeFirstResponder(nil)
+            }
+        }
     }
 
     private var isSearchActive: Bool {
@@ -85,6 +107,7 @@ public struct ConversationListView: View {
                         ForEach(results.conversations) { conv in
                             let liveConv = state.conversations.first(where: { $0.id == conv.id }) ?? conv
                             Button {
+                                isSearchFocused = false
                                 state.selectConversation(liveConv)
                             } label: {
                                 ConversationRowView(

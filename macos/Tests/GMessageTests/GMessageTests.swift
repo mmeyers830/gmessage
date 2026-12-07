@@ -471,4 +471,22 @@ struct GMessageTests {
         // Most Recent picks the newest message by timestamp, ignoring pinned ordering
         #expect(AppState.resolveStartupConversationId(behavior: .mostRecent, lastSelectedId: "pinned-1", conversations: list) == "recent-2")
     }
+
+    @Test("Sidebar relative date shows Now, elapsed minutes even across midnight, today's time, and short weekday")
+    func sidebarRelativeDateFormatting() {
+        var cal = Calendar(identifier: .gregorian)
+        cal.timeZone = TimeZone(secondsFromGMT: 0)!
+        // Monday Dec 7, 2026 at 00:23:00 (23 minutes past midnight)
+        let now = cal.date(from: DateComponents(year: 2026, month: 12, day: 7, hour: 0, minute: 23, second: 0))!
+
+        // 20 seconds ago -> Now
+        #expect(ConversationRowView.formatRelativeDate(now.addingTimeInterval(-20), now: now) == "Now")
+        // 37 minutes ago (11:46 PM the previous calendar day!) -> "37 min", NOT "Yesterday"
+        #expect(ConversationRowView.formatRelativeDate(now.addingTimeInterval(-37 * 60), now: now) == "37 min")
+        // 50 minutes ago -> "50 min"
+        #expect(ConversationRowView.formatRelativeDate(now.addingTimeInterval(-50 * 60), now: now) == "50 min")
+        // 3 hours ago (previous day) -> short weekday ("Sun" / localized weekday, never "Yesterday")
+        let threeHoursAgo = ConversationRowView.formatRelativeDate(now.addingTimeInterval(-3 * 3600), now: now)
+        #expect(threeHoursAgo != "Yesterday" && !threeHoursAgo.isEmpty)
+    }
 }
