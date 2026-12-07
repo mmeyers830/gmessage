@@ -9,6 +9,7 @@ public struct ComposerView: View {
     @State private var showPlusMenu = false
     @State private var showGifPicker = false
     @State private var showFileImporter = false
+    @State private var showGooglePhotosSheet = false
     @State private var isLoadingGif = false
     @State private var textHeight: CGFloat = 20
 
@@ -224,6 +225,18 @@ public struct ComposerView: View {
                 }
             }
         }
+        .sheet(isPresented: $showGooglePhotosSheet) {
+            GooglePhotosPickerSheet(api: state.api) { photos in
+                for photo in photos {
+                    state.addPendingImageData(
+                        photo.data,
+                        fileName: photo.fileName,
+                        mimeType: photo.mimeType,
+                        to: conversation.id
+                    )
+                }
+            }
+        }
     }
 
     private func stagedAttachmentCard(_ att: PendingAttachment) -> some View {
@@ -310,11 +323,41 @@ public struct ComposerView: View {
                                 endPoint: .bottomTrailing
                             ))
                             .frame(width: 26, height: 26)
-                        Image(systemName: "photo.on.rectangle.angled")
-                            .font(.system(size: 12.5, weight: .semibold))
+                        Image(systemName: "arrow.up.doc.fill")
+                            .font(.system(size: 12, weight: .semibold))
                             .foregroundStyle(.white)
                     }
-                    Text("Photos")
+                    Text("Upload from Mac")
+                        .font(.system(size: 13.5, weight: .medium))
+                        .foregroundStyle(.primary)
+                    Spacer()
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 7)
+                .contentShape(RoundedRectangle(cornerRadius: 8))
+            }
+            .buttonStyle(.plain)
+
+            Button {
+                showPlusMenu = false
+                DispatchQueue.main.async {
+                    showGooglePhotosSheet = true
+                }
+            } label: {
+                HStack(spacing: 11) {
+                    ZStack {
+                        Circle()
+                            .fill(LinearGradient(
+                                colors: [Color(red: 0.26, green: 0.52, blue: 0.96), Color(red: 0.20, green: 0.66, blue: 0.33), Color(red: 0.98, green: 0.74, blue: 0.02)],
+                                startPoint: .topLeading,
+                                endPoint: .bottomTrailing
+                            ))
+                            .frame(width: 26, height: 26)
+                        Image(systemName: "photo.stack.fill")
+                            .font(.system(size: 12, weight: .semibold))
+                            .foregroundStyle(.white)
+                    }
+                    Text("Google Photos")
                         .font(.system(size: 13.5, weight: .medium))
                         .foregroundStyle(.primary)
                     Spacer()
@@ -356,7 +399,7 @@ public struct ComposerView: View {
             .buttonStyle(.plain)
         }
         .padding(6)
-        .frame(width: 170)
+        .frame(width: 196)
     }
 
     private func stageSelectedGIF(_ gif: GIFItem) {

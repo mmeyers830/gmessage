@@ -93,6 +93,7 @@ func (s *Server) registerRoutes() {
 	// Search & Contacts
 	s.mux.HandleFunc("GET /api/search", s.handleSearch)
 	s.mux.HandleFunc("GET /api/contacts", s.handleListContacts)
+	s.mux.HandleFunc("GET /api/google-cookies", s.handleGoogleCookies)
 }
 
 func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
@@ -485,6 +486,12 @@ func (s *Server) handleListContacts(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, contacts)
+}
+
+func (s *Server) handleGoogleCookies(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, http.StatusOK, map[string]any{
+		"cookies": s.engine.GoogleCookies(),
+	})
 }
 
 func writeJSON(w http.ResponseWriter, code int, v any) {

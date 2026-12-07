@@ -409,4 +409,19 @@ struct GMessageTests {
         #expect(state.selectedConversation?.id == "old-conv-999")
         #expect(state.selectedConversation?.name == "Jordan Lee")
     }
+
+    @Test("Photo bubble sizing preserves portrait and landscape aspect ratios and Google Photos URLs upgrade to high-res")
+    func photoSizingAndGooglePhotosURLUpgrade() {
+        let portrait = MessageBubbleView.fittedMediaSize(width: 900, height: 1200, maxWidth: 300, maxHeight: 340)
+        #expect(portrait.height == 340)
+        #expect(portrait.width == 255)
+
+        let landscape = MessageBubbleView.fittedMediaSize(width: 1600, height: 900, maxWidth: 300, maxHeight: 340)
+        #expect(landscape.width == 300)
+        #expect(landscape.height == 169)
+
+        let thumb = "https://lh3.googleusercontent.com/pw/AP1GczTest123=w240-h240-no"
+        #expect(GooglePhotosWebController.upgradeGooglePhotoURL(thumb) == "https://lh3.googleusercontent.com/pw/AP1GczTest123=s2048-no")
+        #expect(GooglePhotosWebController.upgradeGooglePhotoURL("https://example.com/photo.jpg") == "https://example.com/photo.jpg")
+    }
 }

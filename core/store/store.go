@@ -426,6 +426,100 @@ func (s *Store) DeleteMessage(id string) error {
 	return err
 }
 
+// DeleteMessagesNotInWindow deletes cached messages in a conversation at or after minTimestamp
+// that are no longer present in keepIDs (skipping queued/sending outgoing messages).
+func (s *Store) DeleteMessagesNotInWindow(conversationID string, minTimestamp int64, keepIDs map[string]bool) ([]string, error) {
+	rows, err := s.db.Query(`
+		SELECT id FROM messages
+		WHERE conversation_id = ? AND timestamp >= ? AND status NOT IN ('queued', 'sending')
+	`, conversationID, minTimestamp)
+	if err != nil {
+		return nil, err
+	}
+	var toDelete []string
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err == nil && !keepIDs[id] {
+			toDelete = append(toDelete, id)
+		}
+	}
+	rows.Close()
+
+	for _, id := range toDelete {
+		_ = s.DeleteMessage(id)
+	}
+	return toDelete, nil
+}
+
+// DeleteInboxConversationsNotInWindow removes local non-archived, non-spam conversations
+// at or after minTimestamp that disappeared from the phone's inbox/archive lists.
+func (s *Store) DeleteInboxConversationsNotInWindow(minTimestamp int64, keepIDs map[string]bool) ([]string, error) {
+	rows, err := s.db.Query(`
+		SELECT id FROM conversations
+		WHERE is_archived = 0 AND is_spam = 0 AND last_message_timestamp >= ?
+		  AND id NOT IN (SELECT DISTINCT conversation_id FROM outbox)
+	`, minTimestamp)
+	if err != nil {
+		return nil, err
+	}
+	var toDelete []string
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err == nil && !keepIDs[id] {
+			toDelete = append(toDelete, id)
+		}
+	}
+	rows.Close()
+
+	for _, id := range toDelete {
+		_ = s.DeleteConversation(id)
+	}
+	return toDelete, nil
+}
+
+func (s *Store) LatestNonSystemMessage(conversationID string) (*protocol.Message, error) {
+	row := s.db.QueryRow(`
+		SELECT id, tmp_id, conversation_id, sender_id, sender_name, sender_number,
+			is_from_me, timestamp, text, subject, status, status_text,
+			is_rcs, is_system, attachments_json, reactions_json, reply_json,
+			link_preview_json, otp_code
+		FROM messages
+		WHERE conversation_id = ? AND is_system = 0
+		ORDER BY timestamp DESC
+		LIMIT 1
+	`, conversationID)
+	m, err := scanMessage(row)
+	if err == sql.ErrNoRows {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	return &m, nil
+}
+
+func (s *Store) ListSystemMessages() ([]protocol.Message, error) {
+	rows, err := s.db.Query(`
+		SELECT id, tmp_id, conversation_id, sender_id, sender_name, sender_number,
+			is_from_me, timestamp, text, subject, status, status_text,
+			is_rcs, is_system, attachments_json, reactions_json, reply_json,
+			link_preview_json, otp_code
+		FROM messages
+		WHERE is_system = 1
+	`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []protocol.Message
+	for rows.Next() {
+		if m, err := scanMessage(rows); err == nil {
+			out = append(out, m)
+		}
+	}
+	return out, rows.Err()
+}
+
 func (s *Store) ListMessages(conversationID string, limit int, beforeTimestamp int64) ([]protocol.Message, error) {
 	if limit <= 0 {
 		limit = 100

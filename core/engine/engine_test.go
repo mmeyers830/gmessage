@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	"github.com/rs/zerolog"
+	"go.mau.fi/mautrix-gmessages/pkg/libgm"
 	"go.mau.fi/mautrix-gmessages/pkg/libgm/gmproto"
 
 	"gmessage-core/protocol"
@@ -285,5 +286,111 @@ func TestPausePreservesPairedStateAndIgnoresUnpaired(t *testing.T) {
 	}
 	if !strings.Contains(status.StatusMessage, "phone alerts active") {
 		t.Fatalf("expected phone alerts status message, got %q", status.StatusMessage)
+	}
+}
+
+func TestDeletedMessagesConversationsAndPicturePreviews(t *testing.T) {
+	st, err := store.Open(t.TempDir())
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer st.Close()
+	eng := New(st, zerolog.New(io.Discard))
+	defer eng.Close()
+
+	// Deleted statuses must NOT be classified as system messages
+	for _, deletedStatus := range []gmproto.MessageStatusType{
+		gmproto.MessageStatusType_MESSAGE_DELETED,
+		gmproto.MessageStatusType_INCOMING_DELETED,
+		gmproto.MessageStatusType_OUTGOING_DELETED,
+	} {
+		status, _, isSystem := mapMessageStatus(deletedStatus)
+		if status != "deleted" || isSystem {
+			t.Fatalf("expected deleted/non-system for %v, got status=%q isSystem=%v", deletedStatus, status, isSystem)
+		}
+	}
+
+	// Real tombstone remains a system message
+	if status, _, isSystem := mapMessageStatus(gmproto.MessageStatusType_TOMBSTONE_ONE_ON_ONE_SMS_CREATED); status != "system" || !isSystem {
+		t.Fatalf("expected tombstone to remain system, got status=%q isSystem=%v", status, isSystem)
+	}
+
+	// Seed a conversation with an OTP message + normal message + misclassified system OTP
+	_ = st.UpsertConversation(protocol.Conversation{
+		ID:                   "conv-otp",
+		Name:                 "26096",
+		LastMessageID:        "m-otp",
+		LastMessageTimestamp: 1700000002000,
+	})
+	_, _ = st.UpsertMessage(protocol.Message{
+		ID:             "m-tomb",
+		ConversationID: "conv-otp",
+		Text:           "Texting with 26096 (SMS/MMS)",
+		Status:         "system",
+		IsSystem:       true,
+		Timestamp:      1700000000000,
+	})
+	_, _ = st.UpsertMessage(protocol.Message{
+		ID:             "m-otp",
+		ConversationID: "conv-otp",
+		Text:           "Use verification code 855681 for my.orem.org authentication.",
+		Status:         "incoming",
+		Timestamp:      1700000002000,
+	})
+	_, _ = st.UpsertMessage(protocol.Message{
+		ID:             "m-corrupt-otp",
+		ConversationID: "conv-otp",
+		Text:           "Use verification code 999111 for login.",
+		Status:         "system",
+		IsSystem:       true,
+		Timestamp:      1700000001000,
+	})
+
+	// Cleanup removes misclassified system OTP while preserving real tombstone
+	eng.cleanupMisclassifiedDeletedOTPs()
+	if m, _ := st.GetMessage("m-corrupt-otp"); m != nil {
+		t.Fatalf("expected misclassified system OTP to be deleted")
+	}
+	if m, _ := st.GetMessage("m-tomb"); m == nil {
+		t.Fatalf("expected real system tombstone to be preserved")
+	}
+
+	// Receiving a MESSAGE_DELETED event removes the message from SQLite
+	eng.handleEvent(&libgm.WrappedMessage{
+		Message: &gmproto.Message{
+			MessageID:      "m-otp",
+			ConversationID: "conv-otp",
+			MessageStatus:  &gmproto.MessageStatus{Status: gmproto.MessageStatusType_MESSAGE_DELETED},
+		},
+	})
+	if m, _ := st.GetMessage("m-otp"); m != nil {
+		t.Fatalf("expected MESSAGE_DELETED event to delete message locally")
+	}
+
+	// Receiving a ConversationStatus_DELETED event removes the conversation from SQLite
+	eng.handleEvent(&gmproto.Conversation{
+		ConversationID: "conv-otp",
+		Status:         gmproto.ConversationStatus_DELETED,
+	})
+	if c, _ := st.GetConversation("conv-otp"); c != nil {
+		t.Fatalf("expected ConversationStatus_DELETED event to delete conversation locally")
+	}
+
+	// Picture preview must never fall back to sender's phone number in DisplayName
+	outgoingPic := formatLatestMessagePreview(&gmproto.LatestMessage{
+		DisplayContent: "",
+		FromMe:         1,
+		DisplayName:    "(385) 555-0199",
+	}, true)
+	if outgoingPic != "You: Picture" {
+		t.Fatalf("expected 'You: Picture', got %q", outgoingPic)
+	}
+	incomingPic := formatLatestMessagePreview(&gmproto.LatestMessage{
+		DisplayContent: "",
+		FromMe:         0,
+		DisplayName:    "(385) 555-0199",
+	}, true)
+	if incomingPic != "Picture" {
+		t.Fatalf("expected 'Picture', got %q", incomingPic)
 	}
 }

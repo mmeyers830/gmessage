@@ -315,6 +315,12 @@ public actor APIClient {
         return try await request("api/contacts", query: q)
     }
 
+    public func googleCookies() async throws -> [String: String] {
+        struct Resp: Decodable { let cookies: [String: String] }
+        let resp: Resp = try await request("api/google-cookies")
+        return resp.cookies
+    }
+
     public func downloadMediaToTempFile(attachment: MediaAttachment) async throws -> URL {
         if let localPath = attachment.localPath, FileManager.default.fileExists(atPath: localPath) {
             return URL(fileURLWithPath: localPath)

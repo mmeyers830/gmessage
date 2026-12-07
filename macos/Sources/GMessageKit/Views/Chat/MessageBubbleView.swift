@@ -116,8 +116,12 @@ public struct MessageBubbleView: View {
                         bubbleContent
                     }
                     .overlay(
-                        bubbleShape
-                            .stroke(Color.accentColor, lineWidth: isHighlighted ? 2.5 : 0)
+                        Group {
+                            if isHighlighted {
+                                RoundedRectangle(cornerRadius: 16, style: .continuous)
+                                    .stroke(Color.accentColor, lineWidth: 2.5)
+                            }
+                        }
                     )
                     .scaleEffect(isHighlighted ? 1.02 : 1.0)
                     // Google Messages-style reactions sitting cleanly on the bottom-trailing edge without covering text
@@ -223,7 +227,44 @@ public struct MessageBubbleView: View {
         .padding(.top, 1)
     }
 
+    private var visualMediaAttachments: [MediaAttachment] {
+        renderableAttachments.filter { $0.isImage }
+    }
+
+    private var nonVisualAttachments: [MediaAttachment] {
+        renderableAttachments.filter { !$0.isImage }
+    }
+
+    private var hasTextBubbleContent: Bool {
+        message.replyTo != nil
+            || !nonVisualAttachments.isEmpty
+            || !(message.subject?.isEmpty ?? true)
+            || !message.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            || detectedURL != nil
+            || message.linkPreview != nil
+    }
+
     private var bubbleContent: some View {
+        VStack(alignment: message.isFromMe ? .trailing : .leading, spacing: 5) {
+            if !visualMediaAttachments.isEmpty {
+                ForEach(visualMediaAttachments) { att in
+                    attachmentView(att)
+                }
+            }
+
+            if hasTextBubbleContent {
+                textBubbleCard
+            }
+        }
+        .task(id: "\(detectedURL?.absoluteString ?? "")-\(linkPreviewService.mode)") {
+            guard let url = detectedURL else { return }
+            let known = state.isKnownContact(for: message, in: conversation)
+            await linkPreviewService.fetchIfAllowed(url: url, isFromMe: message.isFromMe, isKnownContact: known)
+        }
+        .help("\(message.isRcs ? "RCS" : "SMS") • \(message.deliveryLabel ?? "Received") • \(message.date.formatted(date: .abbreviated, time: .shortened))")
+    }
+
+    private var textBubbleCard: some View {
         VStack(alignment: .leading, spacing: 6) {
             if let reply = message.replyTo {
                 let referenced = state.messagesByConversation[conversation.id]?.first(where: { $0.id == reply.messageId })
@@ -274,8 +315,8 @@ public struct MessageBubbleView: View {
                 .help("Jump to original message")
             }
 
-            if !renderableAttachments.isEmpty {
-                ForEach(renderableAttachments) { att in
+            if !nonVisualAttachments.isEmpty {
+                ForEach(nonVisualAttachments) { att in
                     attachmentView(att)
                 }
             }
@@ -318,12 +359,6 @@ public struct MessageBubbleView: View {
         .padding(.vertical, 7.5)
         .background(bubbleBackground)
         .clipShape(bubbleShape)
-        .task(id: "\(detectedURL?.absoluteString ?? "")-\(linkPreviewService.mode)") {
-            guard let url = detectedURL else { return }
-            let known = state.isKnownContact(for: message, in: conversation)
-            await linkPreviewService.fetchIfAllowed(url: url, isFromMe: message.isFromMe, isKnownContact: known)
-        }
-        .help("\(message.isRcs ? "RCS" : "SMS") • \(message.deliveryLabel ?? "Received") • \(message.date.formatted(date: .abbreviated, time: .shortened))")
     }
 
     @ViewBuilder
@@ -360,12 +395,23 @@ public struct MessageBubbleView: View {
     @ViewBuilder
     private func attachmentView(_ att: MediaAttachment) -> some View {
         if att.mimeType.lowercased() == "image/gif" {
+            let gifSize = Self.fittedMediaSize(
+                width: att.width.map(CGFloat.init),
+                height: att.height.map(CGFloat.init),
+                maxWidth: 280,
+                maxHeight: 240,
+                fallback: CGSize(width: 240, height: 180)
+            )
             AnimatedGIFView(
                 url: state.api?.mediaURL(for: att, thumbnail: false),
                 localPath: att.localPath
             )
-            .frame(width: 240, height: 180)
-            .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+            .frame(width: gifSize.width, height: gifSize.height)
+            .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 16, style: .continuous)
+                    .strokeBorder(Color.primary.opacity(0.08), lineWidth: 0.5)
+            )
             .onTapGesture {
                 state.openQuickLook(for: att)
             }
@@ -373,12 +419,25 @@ public struct MessageBubbleView: View {
         } else if att.isImage {
             Group {
                 if let local = att.localPath, let img = NSImage(contentsOfFile: local) {
+                    let fitted = Self.fittedMediaSize(
+                        width: img.size.width,
+                        height: img.size.height,
+                        maxWidth: 300,
+                        maxHeight: 340
+                    )
                     Image(nsImage: img)
                         .resizable()
-                        .scaledToFit()
+                        .scaledToFill()
+                        .frame(width: fitted.width, height: fitted.height)
+                        .clipped()
                 } else if state.api?.mediaURL(for: att, thumbnail: false) != nil {
-                    RemoteMediaImageView(attachment: att, api: state.api) {
-                        mediaFileRow(att, icon: "photo")
+                    RemoteMediaImageView(
+                        attachment: att,
+                        api: state.api,
+                        contentMode: .fill,
+                        maxFittedSize: CGSize(width: 300, height: 340)
+                    ) {
+                        mediaFileRow(att, icon: "photo", onBubble: false)
                     }
                 } else if let actionId = att.actionMessageId, !actionId.isEmpty {
                     Button {
@@ -390,18 +449,21 @@ public struct MessageBubbleView: View {
                             Text("Load photo from phone")
                                 .font(.system(size: 12.5, weight: .medium))
                         }
-                        .foregroundStyle(message.isFromMe ? .white : Color.accentColor)
-                        .padding(.horizontal, 12)
+                        .foregroundStyle(Color.accentColor)
+                        .padding(.horizontal, 14)
                         .padding(.vertical, 10)
-                        .background((message.isFromMe ? Color.black.opacity(0.14) : Color.primary.opacity(0.06)), in: RoundedRectangle(cornerRadius: 10))
+                        .background(Color.primary.opacity(0.07), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
                     }
                     .buttonStyle(.plain)
                 } else {
-                    mediaFileRow(att, icon: "photo")
+                    mediaFileRow(att, icon: "photo", onBubble: false)
                 }
             }
-            .frame(maxWidth: 280, maxHeight: 260)
-            .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+            .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 16, style: .continuous)
+                    .strokeBorder(Color.primary.opacity(0.09), lineWidth: 0.5)
+            )
             .onTapGesture {
                 state.openQuickLook(for: att)
             }
@@ -415,33 +477,34 @@ public struct MessageBubbleView: View {
         }
     }
 
-    private func mediaFileRow(_ att: MediaAttachment, icon: String) -> some View {
-        HStack(spacing: 10) {
+    private func mediaFileRow(_ att: MediaAttachment, icon: String, onBubble: Bool = true) -> some View {
+        let onColoredBubble = onBubble && message.isFromMe
+        return HStack(spacing: 10) {
             Image(systemName: icon)
                 .font(.system(size: 18))
-                .foregroundStyle(message.isFromMe ? .white : Color.accentColor)
+                .foregroundStyle(onColoredBubble ? .white : Color.accentColor)
                 .frame(width: 32, height: 32)
-                .background((message.isFromMe ? Color.white.opacity(0.18) : Color.accentColor.opacity(0.12)), in: RoundedRectangle(cornerRadius: 8))
+                .background((onColoredBubble ? Color.white.opacity(0.18) : Color.accentColor.opacity(0.12)), in: RoundedRectangle(cornerRadius: 8))
 
             VStack(alignment: .leading, spacing: 2) {
                 Text(att.fileName?.isEmpty == false ? att.fileName! : att.mimeType)
                     .font(.system(size: 12.5, weight: .medium))
-                    .foregroundStyle(message.isFromMe ? .white : .primary)
+                    .foregroundStyle(onColoredBubble ? .white : .primary)
                     .lineLimit(1)
                 if att.size > 0 {
                     Text(ByteCountFormatter.string(fromByteCount: att.size, countStyle: .file))
                         .font(.system(size: 10.5))
-                        .foregroundStyle(message.isFromMe ? .white.opacity(0.75) : .secondary)
+                        .foregroundStyle(onColoredBubble ? .white.opacity(0.75) : .secondary)
                 }
             }
             Spacer(minLength: 4)
             Image(systemName: "eye")
                 .font(.system(size: 12))
-                .foregroundStyle(message.isFromMe ? .white.opacity(0.8) : .secondary)
+                .foregroundStyle(onColoredBubble ? .white.opacity(0.8) : .secondary)
         }
         .padding(8)
         .frame(maxWidth: 260)
-        .background((message.isFromMe ? Color.black.opacity(0.12) : Color.primary.opacity(0.05)), in: RoundedRectangle(cornerRadius: 10))
+        .background((onColoredBubble ? Color.black.opacity(0.12) : Color.primary.opacity(0.06)), in: RoundedRectangle(cornerRadius: 10))
     }
 
     private func richLinkPreviewCard(
@@ -679,6 +742,25 @@ private enum RemoteMediaImageCache {
     }()
 }
 
+extension MessageBubbleView {
+    static func fittedMediaSize(
+        width: CGFloat?,
+        height: CGFloat?,
+        maxWidth: CGFloat = 300,
+        maxHeight: CGFloat = 340,
+        fallback: CGSize = CGSize(width: 240, height: 180)
+    ) -> CGSize {
+        guard let w = width, let h = height, w > 0, h > 0 else {
+            return fallback
+        }
+        let scale = min(maxWidth / w, maxHeight / h, 1.0)
+        return CGSize(
+            width: max(84, round(w * scale)),
+            height: max(84, round(h * scale))
+        )
+    }
+}
+
 /// Loads remote image attachments (including HEIC/HEIF/JPEG/PNG/WebP) natively via AppKit NSImage,
 /// with automatic fallback to thumbnailMediaId and in-memory caching.
 struct RemoteMediaImageView<Fallback: View>: View {
@@ -686,23 +768,52 @@ struct RemoteMediaImageView<Fallback: View>: View {
     let api: APIClient?
     var contentMode: ContentMode = .fit
     var placeholderSize: CGSize? = CGSize(width: 220, height: 150)
+    var maxFittedSize: CGSize? = nil
     @ViewBuilder let fallback: () -> Fallback
 
     @State private var loadedImage: NSImage?
     @State private var failed = false
 
+    private var loadingFrameSize: CGSize? {
+        if let maxFittedSize {
+            return MessageBubbleView.fittedMediaSize(
+                width: attachment.width.map(CGFloat.init),
+                height: attachment.height.map(CGFloat.init),
+                maxWidth: maxFittedSize.width,
+                maxHeight: maxFittedSize.height,
+                fallback: CGSize(width: 220, height: 165)
+            )
+        }
+        return placeholderSize
+    }
+
     var body: some View {
         Group {
             if let img = loadedImage {
-                Image(nsImage: img)
-                    .resizable()
-                    .aspectRatio(contentMode: contentMode)
+                if let maxFittedSize {
+                    let fitted = MessageBubbleView.fittedMediaSize(
+                        width: img.size.width,
+                        height: img.size.height,
+                        maxWidth: maxFittedSize.width,
+                        maxHeight: maxFittedSize.height
+                    )
+                    Image(nsImage: img)
+                        .resizable()
+                        .aspectRatio(contentMode: contentMode)
+                        .frame(width: fitted.width, height: fitted.height)
+                        .clipped()
+                } else {
+                    Image(nsImage: img)
+                        .resizable()
+                        .aspectRatio(contentMode: contentMode)
+                }
             } else if failed {
                 fallback()
             } else {
-                RoundedRectangle(cornerRadius: 10)
-                    .fill(Color.secondary.opacity(0.15))
-                    .frame(width: placeholderSize?.width, height: placeholderSize?.height)
+                let sz = loadingFrameSize
+                RoundedRectangle(cornerRadius: 14, style: .continuous)
+                    .fill(Color.secondary.opacity(0.14))
+                    .frame(width: sz?.width, height: sz?.height)
                     .overlay(ProgressView().controlSize(.small))
             }
         }

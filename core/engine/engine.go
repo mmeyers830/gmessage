@@ -831,6 +831,19 @@ func (e *Engine) handleEvent(rawEvt any) {
 		e.handleSettings(evt)
 
 	case *gmproto.Conversation:
+		if evt.GetStatus() == gmproto.ConversationStatus_DELETED {
+			convID := evt.GetConversationID()
+			if convID != "" {
+				_ = e.store.DeleteConversation(convID)
+				e.broadcast(protocol.Event{
+					Type:           "conversation_deleted",
+					Timestamp:      protocol.NowMs(),
+					ConversationID: convID,
+				})
+				e.broadcastStatus()
+			}
+			return
+		}
 		conv := e.mergeExistingConversation(convertConversation(evt))
 		_ = e.store.UpsertConversation(conv)
 		e.broadcast(protocol.Event{
@@ -845,6 +858,24 @@ func (e *Engine) handleEvent(rawEvt any) {
 		if evt.Message == nil {
 			return
 		}
+		rawStatus := evt.Message.GetMessageStatus().GetStatus()
+		if isDeletedMessageStatus(rawStatus) {
+			msgID := evt.Message.GetMessageID()
+			convID := evt.Message.GetConversationID()
+			if msgID != "" {
+				_ = e.store.DeleteMessage(msgID)
+				e.broadcast(protocol.Event{
+					Type:           "message_deleted",
+					Timestamp:      protocol.NowMs(),
+					ConversationID: convID,
+					MessageID:      msgID,
+				})
+				if convID != "" {
+					e.refreshConversationPreviewAfterDelete(convID, msgID)
+				}
+			}
+			return
+		}
 		conv, _ := e.store.GetConversation(evt.Message.GetConversationID())
 		msg := e.convertMessage(evt.Message, conv)
 		isNew, err := e.store.UpsertMessage(msg)
@@ -853,15 +884,13 @@ func (e *Engine) handleEvent(rawEvt any) {
 			return
 		}
 		// Keep conversation preview & timestamp up-to-date immediately
-		if conv != nil && msg.Timestamp >= conv.LastMessageTimestamp {
+		if conv != nil && !msg.IsSystem && msg.Timestamp >= conv.LastMessageTimestamp {
 			conv.LastMessageID = msg.ID
 			conv.LastMessageTimestamp = msg.Timestamp
-			if msg.Text != "" {
-				conv.PreviewText = msg.Text
-			} else if len(msg.Attachments) > 0 {
-				conv.PreviewText = attachmentPreviewLabel(msg.Attachments[0])
+			if preview := formatMessagePreview(msg); preview != "" {
+				conv.PreviewText = preview
 			}
-			if isNew && !msg.IsFromMe && !evt.IsOld && !msg.IsSystem {
+			if isNew && !msg.IsFromMe && !evt.IsOld {
 				conv.Unread = true
 				conv.UnreadCount++
 			}
@@ -1076,10 +1105,23 @@ func (e *Engine) FullSync(ctx context.Context) error {
 		return err
 	}
 	var topConvIDs []string
+	seenConvIDs := make(map[string]bool)
+	var minInboxTS int64
 	for _, rc := range inboxResp.GetConversations() {
+		if rc.GetStatus() == gmproto.ConversationStatus_DELETED {
+			if id := rc.GetConversationID(); id != "" {
+				_ = e.store.DeleteConversation(id)
+				e.broadcast(protocol.Event{Type: "conversation_deleted", Timestamp: protocol.NowMs(), ConversationID: id})
+			}
+			continue
+		}
 		conv := e.mergeExistingConversation(convertConversation(rc))
 		_ = e.store.UpsertConversation(conv)
+		seenConvIDs[conv.ID] = true
 		topConvIDs = append(topConvIDs, conv.ID)
+		if conv.LastMessageTimestamp > 0 && (minInboxTS == 0 || conv.LastMessageTimestamp < minInboxTS) {
+			minInboxTS = conv.LastMessageTimestamp
+		}
 	}
 
 	// 2. Sync Archived conversations
@@ -1088,12 +1130,36 @@ func (e *Engine) FullSync(ctx context.Context) error {
 		Folder: gmproto.ListConversationsRequest_ARCHIVE,
 	}); err == nil {
 		for _, rc := range archResp.GetConversations() {
+			if rc.GetStatus() == gmproto.ConversationStatus_DELETED {
+				if id := rc.GetConversationID(); id != "" {
+					_ = e.store.DeleteConversation(id)
+					e.broadcast(protocol.Event{Type: "conversation_deleted", Timestamp: protocol.NowMs(), ConversationID: id})
+				}
+				continue
+			}
 			conv := convertConversation(rc)
 			conv.IsArchived = true
 			conv = e.mergeExistingConversation(conv)
 			_ = e.store.UpsertConversation(conv)
+			seenConvIDs[conv.ID] = true
 		}
 	}
+
+	// Prune local inbox threads within the synced window that Android deleted (e.g. auto-deleted OTPs)
+	if minInboxTS > 0 && len(topConvIDs) > 0 {
+		if pruned, err := e.store.DeleteInboxConversationsNotInWindow(minInboxTS, seenConvIDs); err == nil {
+			for _, id := range pruned {
+				e.broadcast(protocol.Event{
+					Type:           "conversation_deleted",
+					Timestamp:      protocol.NowMs(),
+					ConversationID: id,
+				})
+			}
+		}
+	}
+
+	// Clean up any previously misclassified MESSAGE_DELETED OTP rows stored as system messages
+	e.cleanupMisclassifiedDeletedOTPs()
 
 	// 3. Sync Google Contacts for fast autocomplete
 	go e.syncContacts(ctx)
@@ -1179,9 +1245,31 @@ func (e *Engine) FetchMessagesPageFromPhone(ctx context.Context, convID string, 
 	conv, _ := e.store.GetConversation(convID)
 	// Insert oldest-first so quoted replies can resolve earlier parent messages in the same batch
 	rawMsgs := resp.GetMessages()
+	fetchedIDs := make(map[string]bool, len(rawMsgs))
+	var minFetchedTS int64
 	for i := len(rawMsgs) - 1; i >= 0; i-- {
-		msg := e.convertMessage(rawMsgs[i], conv)
+		rm := rawMsgs[i]
+		if isDeletedMessageStatus(rm.GetMessageStatus().GetStatus()) {
+			if id := rm.GetMessageID(); id != "" {
+				_ = e.store.DeleteMessage(id)
+				e.broadcast(protocol.Event{Type: "message_deleted", Timestamp: protocol.NowMs(), ConversationID: convID, MessageID: id})
+			}
+			continue
+		}
+		msg := e.convertMessage(rm, conv)
 		_, _ = e.store.UpsertMessage(msg)
+		fetchedIDs[msg.ID] = true
+		if msg.Timestamp > 0 && (minFetchedTS == 0 || msg.Timestamp < minFetchedTS) {
+			minFetchedTS = msg.Timestamp
+		}
+	}
+	// When fetching the latest page, prune cached messages in the fetched window that Android deleted
+	if beforeID == "" && beforeTS == 0 && minFetchedTS > 0 {
+		if pruned, err := e.store.DeleteMessagesNotInWindow(convID, minFetchedTS, fetchedIDs); err == nil {
+			for _, id := range pruned {
+				e.broadcast(protocol.Event{Type: "message_deleted", Timestamp: protocol.NowMs(), ConversationID: convID, MessageID: id})
+			}
+		}
 	}
 	return e.store.ListMessages(convID, int(count), beforeTS)
 }
@@ -1397,6 +1485,13 @@ func (e *Engine) SendMedia(ctx context.Context, convID, caption, replyToID, file
 	}
 	_, _ = e.store.UpsertMessage(msg)
 	e.broadcast(protocol.Event{Type: "message", Timestamp: now, ConversationID: convID, Message: &msg})
+	if conv != nil {
+		conv.LastMessageID = tmpID
+		conv.LastMessageTimestamp = now
+		conv.PreviewText = formatMessagePreview(msg)
+		_ = e.store.UpsertConversation(*conv)
+		e.broadcast(protocol.Event{Type: "conversation", Timestamp: now, ConversationID: convID, Conversation: conv})
+	}
 
 	e.mu.RLock()
 	c := e.client
@@ -2105,7 +2200,87 @@ func (e *Engine) mergeExistingConversation(conv protocol.Conversation) protocol.
 	if conv.Unread && existing.Unread && existing.UnreadCount > conv.UnreadCount {
 		conv.UnreadCount = existing.UnreadCount
 	}
+	// Refine generic attachment preview (e.g. "You: Picture") using the exact cached latest message if available
+	if (conv.PreviewText == "" || conv.PreviewText == "Picture" || conv.PreviewText == "You: Picture") && conv.LastMessageID != "" {
+		if latest, _ := e.store.GetMessage(conv.LastMessageID); latest != nil {
+			if better := formatMessagePreview(*latest); better != "" {
+				conv.PreviewText = better
+			}
+		}
+	}
 	return conv
+}
+
+func (e *Engine) refreshConversationPreviewAfterDelete(convID, deletedMsgID string) {
+	conv, _ := e.store.GetConversation(convID)
+	if conv == nil {
+		return
+	}
+	if conv.LastMessageID != deletedMsgID && conv.LastMessageID != "" {
+		return
+	}
+	if latest, _ := e.store.LatestNonSystemMessage(convID); latest != nil {
+		conv.LastMessageID = latest.ID
+		conv.LastMessageTimestamp = latest.Timestamp
+		conv.PreviewText = formatMessagePreview(*latest)
+		_ = e.store.UpsertConversation(*conv)
+		e.broadcast(protocol.Event{
+			Type:           "conversation",
+			Timestamp:      protocol.NowMs(),
+			ConversationID: conv.ID,
+			Conversation:   conv,
+		})
+	}
+}
+
+func (e *Engine) cleanupMisclassifiedDeletedOTPs() {
+	sysMsgs, err := e.store.ListSystemMessages()
+	if err != nil {
+		return
+	}
+	for _, m := range sysMsgs {
+		if ExtractOTPCode(m.Text) != "" {
+			_ = e.store.DeleteMessage(m.ID)
+			e.broadcast(protocol.Event{
+				Type:           "message_deleted",
+				Timestamp:      protocol.NowMs(),
+				ConversationID: m.ConversationID,
+				MessageID:      m.ID,
+			})
+		}
+	}
+}
+
+// GoogleCookies returns general .google.com session cookies (excluding messages-specific OSID)
+// for authenticating embedded Google Photos picker requests on localhost.
+func (e *Engine) GoogleCookies() map[string]string {
+	var src map[string]string
+	e.mu.RLock()
+	c := e.client
+	e.mu.RUnlock()
+	if c != nil && c.AuthData != nil {
+		c.AuthData.CookiesLock.RLock()
+		if len(c.AuthData.Cookies) > 0 {
+			src = make(map[string]string, len(c.AuthData.Cookies))
+			for k, v := range c.AuthData.Cookies {
+				src[k] = v
+			}
+		}
+		c.AuthData.CookiesLock.RUnlock()
+	}
+	if len(src) == 0 {
+		if auth, err := e.loadSession(); err == nil && auth != nil {
+			src = auth.Cookies
+		}
+	}
+	out := make(map[string]string)
+	for k, v := range src {
+		if v == "" || k == "OSID" || k == "__Secure-OSID" {
+			continue
+		}
+		out[k] = v
+	}
+	return out
 }
 
 func convertConversation(rc *gmproto.Conversation) protocol.Conversation {
@@ -2127,10 +2302,7 @@ func convertConversation(rc *gmproto.Conversation) protocol.Conversation {
 		})
 	}
 
-	preview := rc.GetLatestMessage().GetDisplayContent()
-	if preview == "" {
-		preview = rc.GetLatestMessage().GetDisplayName()
-	}
+	preview := formatLatestMessagePreview(rc.GetLatestMessage(), rc.GetLatestMessageID() != "")
 
 	status := rc.GetStatus()
 	isArchived := status == gmproto.ConversationStatus_ARCHIVED || status == gmproto.ConversationStatus_KEEP_ARCHIVED
@@ -2384,9 +2556,17 @@ func normalizeTimestampMs(raw int64) int64 {
 	return raw
 }
 
+func isDeletedMessageStatus(st gmproto.MessageStatusType) bool {
+	return st == gmproto.MessageStatusType_MESSAGE_DELETED ||
+		st == gmproto.MessageStatusType_INCOMING_DELETED ||
+		st == gmproto.MessageStatusType_OUTGOING_DELETED
+}
+
 func mapMessageStatus(st gmproto.MessageStatusType) (status string, isFromMe bool, isSystem bool) {
 	switch {
-	case st >= 200:
+	case isDeletedMessageStatus(st):
+		return "deleted", false, false
+	case st >= 200 && st < 300:
 		return "system", false, true
 	case st == gmproto.MessageStatusType_OUTGOING_DISPLAYED:
 		return "read", true, false
@@ -2455,21 +2635,58 @@ func mediaFormatToMime(f gmproto.MediaFormats) string {
 	}
 }
 
+func formatLatestMessagePreview(latest *gmproto.LatestMessage, hasLatestID bool) string {
+	if latest == nil {
+		return ""
+	}
+	content := strings.TrimSpace(latest.GetDisplayContent())
+	fromMe := latest.GetFromMe() != 0
+	if content != "" {
+		if fromMe && !strings.HasPrefix(content, "You:") {
+			return content
+		}
+		return content
+	}
+	// Never fall back to latest.GetDisplayName() — that holds the sender's phone number/name!
+	if hasLatestID || fromMe || latest.GetLatestMessageStatus() != nil {
+		if fromMe {
+			return "You: Picture"
+		}
+		return "Picture"
+	}
+	return ""
+}
+
+func formatMessagePreview(msg protocol.Message) string {
+	text := strings.TrimSpace(msg.Text)
+	if text != "" {
+		return text
+	}
+	if len(msg.Attachments) > 0 {
+		label := attachmentPreviewLabel(msg.Attachments[0])
+		if msg.IsFromMe {
+			return "You: " + label
+		}
+		return label
+	}
+	return ""
+}
+
 func attachmentPreviewLabel(att protocol.MediaAttachment) string {
 	switch {
 	case strings.HasPrefix(att.MimeType, "image/gif"):
 		return "GIF"
 	case strings.HasPrefix(att.MimeType, "image/"):
-		return "📷 Photo"
+		return "Picture"
 	case strings.HasPrefix(att.MimeType, "video/"):
-		return "🎥 Video"
+		return "Video"
 	case strings.HasPrefix(att.MimeType, "audio/"):
-		return "🎤 Voice message"
+		return "Voice message"
 	default:
 		if att.FileName != "" {
-			return "📎 " + att.FileName
+			return att.FileName
 		}
-		return "📎 Attachment"
+		return "Attachment"
 	}
 }
 
