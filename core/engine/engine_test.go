@@ -246,6 +246,16 @@ func TestSafeMediaCacheKeyHandlesSlashesAndHEIC(t *testing.T) {
 	if extForMimeType("image/heic") != ".heic" {
 		t.Fatalf("expected .heic extension, got %q", extForMimeType("image/heic"))
 	}
+
+	// Base64 keys whose '+' was turned into space by URL query decoding must still decode
+	decoded, err := decodeMediaKey(" //4AQID") // simulates "+//4AQID" after query '+' -> ' '
+	if err != nil || len(decoded) != 6 || decoded[0] != 0xfb {
+		t.Fatalf("expected leading space restored to '+', got decoded=%x err=%v", decoded, err)
+	}
+	keyWithSpace, err := decodeMediaKey("+/8 BA==")
+	if err != nil || len(keyWithSpace) == 0 {
+		t.Fatalf("expected decodeMediaKey to restore interior spaces to '+': %v", err)
+	}
 }
 
 func TestPausePreservesPairedStateAndIgnoresUnpaired(t *testing.T) {

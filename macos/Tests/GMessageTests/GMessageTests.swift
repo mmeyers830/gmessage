@@ -126,6 +126,23 @@ struct GMessageTests {
         #expect(slashURL?.path == "/api/media")
         let comps = slashURL.flatMap { URLComponents(url: $0, resolvingAgainstBaseURL: false) }
         #expect(comps?.queryItems?.first(where: { $0.name == "id" })?.value == "0cb666a6-910d-46ab-9999/abc_123")
+
+        // Base64 decryption keys containing '+' must percent-encode '+' as '%2B' so Go doesn't turn it into a space
+        let plusKeyMedia = MediaAttachment(
+            mediaId: "abc/def",
+            thumbnailMediaId: nil,
+            fileName: "photo.jpg",
+            mimeType: "image/jpeg",
+            size: 1000,
+            width: 100,
+            height: 100,
+            decryptionKeyB64: "abc+def+ghi=",
+            thumbKeyB64: nil,
+            localPath: nil,
+            actionMessageId: nil
+        )
+        let plusURL = client.mediaURL(for: plusKeyMedia, thumbnail: false)
+        #expect(plusURL?.absoluteString.contains("key=abc%2Bdef%2Bghi") == true)
     }
 
     @Test("Self participant ID resolution includes defaultOutgoingId and isMe participants")

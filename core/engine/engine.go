@@ -1983,6 +1983,28 @@ func (e *Engine) requestFullSizeImageOnce(messageID, actionMessageID string) {
 
 // Media & Avatars
 
+func decodeMediaKey(keyB64 string) ([]byte, error) {
+	// Go's r.URL.Query().Get decodes unescaped '+' as space per x-www-form-urlencoded.
+	normalized := strings.ReplaceAll(strings.Trim(keyB64, "\r\n\t"), " ", "+")
+	var lastErr error
+	for _, enc := range []*base64.Encoding{
+		base64.StdEncoding,
+		base64.RawStdEncoding,
+		base64.URLEncoding,
+		base64.RawURLEncoding,
+	} {
+		key, err := enc.DecodeString(normalized)
+		if err == nil {
+			return key, nil
+		}
+		lastErr = err
+	}
+	if lastErr == nil {
+		lastErr = errors.New("empty key")
+	}
+	return nil, lastErr
+}
+
 func safeMediaCacheKey(mediaID string) string {
 	if !strings.ContainsAny(mediaID, `/\:*?"<>|`) && (strings.HasPrefix(mediaID, "inline_") || strings.HasPrefix(mediaID, "local_")) {
 		return mediaID
@@ -2042,12 +2064,9 @@ func (e *Engine) GetMediaFile(ctx context.Context, mediaID, keyB64, mimeType str
 		return "", "", errors.New("not connected")
 	}
 
-	key, err := base64.StdEncoding.DecodeString(keyB64)
+	key, err := decodeMediaKey(keyB64)
 	if err != nil {
-		key, err = base64.URLEncoding.DecodeString(keyB64)
-		if err != nil {
-			return "", "", fmt.Errorf("invalid decryption key: %w", err)
-		}
+		return "", "", fmt.Errorf("invalid decryption key: %w", err)
 	}
 
 	reader, err := c.DownloadMedia(ctx, mediaID, key)

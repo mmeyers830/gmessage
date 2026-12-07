@@ -56,6 +56,9 @@ public actor APIClient {
             items.append(URLQueryItem(name: "mime", value: attachment.mimeType))
         }
         comps?.queryItems = items
+        if let encoded = comps?.percentEncodedQuery {
+            comps?.percentEncodedQuery = encoded.replacingOccurrences(of: "+", with: "%2B")
+        }
         return comps?.url
     }
 
@@ -325,11 +328,48 @@ public actor APIClient {
         if let localPath = attachment.localPath, FileManager.default.fileExists(atPath: localPath) {
             return URL(fileURLWithPath: localPath)
         }
-        guard let url = mediaURL(for: attachment, thumbnail: false) else {
+        let candidates = [
+            mediaURL(for: attachment, thumbnail: false),
+            mediaURL(for: attachment, thumbnail: true),
+        ].compactMap { $0 }
+        guard !candidates.isEmpty else {
             throw APIError(statusCode: 400, message: "Missing media URL")
         }
-        let (data, _) = try await session.data(from: url)
-        let ext = Self.fileExtension(for: attachment.mimeType, fallbackName: attachment.fileName)
+
+        var seen = Set<String>()
+        var lastError: Error = APIError(statusCode: 502, message: "Could not download attachment")
+        var downloadedData: Data?
+        var responseMime: String?
+
+        for url in candidates {
+            guard seen.insert(url.absoluteString).inserted else { continue }
+            do {
+                let (data, resp) = try await session.data(from: url)
+                guard let http = resp as? HTTPURLResponse else { continue }
+                let contentType = (http.value(forHTTPHeaderField: "Content-Type") ?? "").lowercased()
+                if (200..<300).contains(http.statusCode), !data.isEmpty, !contentType.contains("application/json") {
+                    downloadedData = data
+                    responseMime = contentType.split(separator: ";").first.map(String.init)
+                    break
+                }
+                if let errObj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                   let msg = errObj["error"] as? String {
+                    lastError = APIError(statusCode: http.statusCode, message: msg)
+                } else {
+                    lastError = APIError(statusCode: http.statusCode, message: "HTTP \(http.statusCode)")
+                }
+            } catch {
+                lastError = error
+            }
+        }
+
+        guard let data = downloadedData else {
+            throw lastError
+        }
+        let effectiveMime = (responseMime?.isEmpty == false && responseMime != "application/octet-stream")
+            ? responseMime!
+            : attachment.mimeType
+        let ext = Self.fileExtension(for: effectiveMime, fallbackName: attachment.fileName)
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent("GMessagePreview", isDirectory: true)
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         let safeBase = attachment.mediaId
