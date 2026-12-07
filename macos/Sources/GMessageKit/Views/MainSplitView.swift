@@ -13,40 +13,16 @@ public struct MainSplitView: View {
             ConversationListView(state: state)
                 .navigationSplitViewColumnWidth(min: 260, ideal: 300, max: 380)
         } detail: {
-            Group {
-                if state.isStartingCore {
-                    VStack(spacing: 12) {
-                        ProgressView().controlSize(.large)
-                        Text("Starting GMessage Sync Engine…")
-                            .font(.headline)
-                            .foregroundStyle(.secondary)
-                    }
-                } else if let err = state.startupError {
-                    VStack(spacing: 14) {
-                        Image(systemName: "exclamationmark.triangle.fill")
-                            .font(.system(size: 36))
-                            .foregroundStyle(.orange)
-                        Text("Sync Engine Failed to Start")
-                            .font(.title3.weight(.semibold))
-                        Text(err)
-                            .font(.callout)
-                            .foregroundStyle(.secondary)
-                            .multilineTextAlignment(.center)
-                            .frame(maxWidth: 420)
-                        Button("Retry") {
-                            Task { await state.boot() }
-                        }
-                        .buttonStyle(.borderedProminent)
-                    }
-                } else if let conv = state.selectedConversation {
-                    ChatDetailView(state: state, conversation: conv)
-                } else {
-                    welcomeEmptyState
-                }
-            }
-            .inspector(isPresented: $state.showInspector) {
-                if let conv = state.selectedConversation {
+            HStack(spacing: 0) {
+                detailContent
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+
+                if state.showInspector, let conv = state.selectedConversation {
+                    Divider()
                     ConversationInfoView(state: state, conversation: conv)
+                        .id(conv.id)
+                        .frame(width: 280)
+                        .background(Color(nsColor: .windowBackgroundColor))
                 }
             }
         }
@@ -219,6 +195,39 @@ public struct MainSplitView: View {
         }
         .sheet(isPresented: $updater.showUpdateSheet) {
             UpdateSheetView(updater: updater)
+        }
+    }
+
+    @ViewBuilder
+    private var detailContent: some View {
+        if state.isStartingCore {
+            VStack(spacing: 12) {
+                ProgressView().controlSize(.large)
+                Text("Starting GMessage Sync Engine…")
+                    .font(.headline)
+                    .foregroundStyle(.secondary)
+            }
+        } else if let err = state.startupError {
+            VStack(spacing: 14) {
+                Image(systemName: "exclamationmark.triangle.fill")
+                    .font(.system(size: 36))
+                    .foregroundStyle(.orange)
+                Text("Sync Engine Failed to Start")
+                    .font(.title3.weight(.semibold))
+                Text(err)
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+                    .multilineTextAlignment(.center)
+                    .frame(maxWidth: 420)
+                Button("Retry") {
+                    Task { await state.boot() }
+                }
+                .buttonStyle(.borderedProminent)
+            }
+        } else if let conv = state.selectedConversation {
+            ChatDetailView(state: state, conversation: conv)
+        } else {
+            welcomeEmptyState
         }
     }
 

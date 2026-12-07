@@ -681,9 +681,11 @@ private enum RemoteMediaImageCache {
 
 /// Loads remote image attachments (including HEIC/HEIF/JPEG/PNG/WebP) natively via AppKit NSImage,
 /// with automatic fallback to thumbnailMediaId and in-memory caching.
-private struct RemoteMediaImageView<Fallback: View>: View {
+struct RemoteMediaImageView<Fallback: View>: View {
     let attachment: MediaAttachment
     let api: APIClient?
+    var contentMode: ContentMode = .fit
+    var placeholderSize: CGSize? = CGSize(width: 220, height: 150)
     @ViewBuilder let fallback: () -> Fallback
 
     @State private var loadedImage: NSImage?
@@ -694,14 +696,14 @@ private struct RemoteMediaImageView<Fallback: View>: View {
             if let img = loadedImage {
                 Image(nsImage: img)
                     .resizable()
-                    .scaledToFit()
+                    .aspectRatio(contentMode: contentMode)
             } else if failed {
                 fallback()
             } else {
                 RoundedRectangle(cornerRadius: 10)
                     .fill(Color.secondary.opacity(0.15))
-                    .frame(width: 220, height: 150)
-                    .overlay(ProgressView())
+                    .frame(width: placeholderSize?.width, height: placeholderSize?.height)
+                    .overlay(ProgressView().controlSize(.small))
             }
         }
         .task(id: attachment.id) {

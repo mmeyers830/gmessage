@@ -208,7 +208,8 @@ public final class NotificationService: NSObject, UNUserNotificationCenterDelega
     }
 
     private func applyDockBadge(_ count: Int) {
-        let dockTile = NSApp.dockTile
+        guard let app = NSApp else { return }
+        let dockTile = app.dockTile
         let systemBadgeAuthorized = isAvailable && authorizationStatus == .authorized && badgeSetting == .enabled
 
         if systemBadgeAuthorized {
@@ -230,7 +231,7 @@ public final class NotificationService: NSObject, UNUserNotificationCenterDelega
                 let label = count > 99 ? "99+" : "\(count)"
                 dockTile.contentView = DockBadgeIconView(
                     frame: NSRect(origin: .zero, size: tileSize),
-                    icon: NSApp.applicationIconImage,
+                    icon: app.applicationIconImage,
                     badgeText: label
                 )
             } else {

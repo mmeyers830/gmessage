@@ -138,7 +138,10 @@ public final class AppState {
 
     public var selectedConversation: Conversation? {
         guard let id = selectedConversationId else { return nil }
-        return conversations.first(where: { $0.id == id })
+        if let found = conversations.first(where: { $0.id == id }) {
+            return found
+        }
+        return searchResults?.conversations.first(where: { $0.id == id })
     }
 
     public var currentMessages: [Message] {
@@ -534,6 +537,13 @@ public final class AppState {
         }
     }
 
+    public func selectConversation(_ conversation: Conversation) {
+        if !conversations.contains(where: { $0.id == conversation.id }) {
+            upsertLocalConversation(conversation)
+        }
+        selectConversation(conversation.id)
+    }
+
     public func selectConversation(_ id: String?) {
         let changed = selectedConversationId != id
         selectedConversationId = id
@@ -902,7 +912,85 @@ public final class AppState {
 
     public func performConversationAction(_ action: String, conversationId: String, name: String? = nil) async {
         guard let api else { return }
-        try? await api.conversationAction(conversationId: conversationId, action: action, name: name)
+
+        // Apply optimistic local state update immediately so sidebar & details pane respond instantaneously
+        applyLocalConversationAction(action, conversationId: conversationId, name: name)
+
+        do {
+            try await api.conversationAction(conversationId: conversationId, action: action, name: name)
+            switch action {
+            case "mute": showToast("Notifications muted")
+            case "unmute": showToast("Notifications unmuted")
+            case "pin": showToast("Conversation pinned")
+            case "unpin": showToast("Conversation unpinned")
+            case "archive": showToast("Conversation archived")
+            case "unarchive": showToast("Moved to Inbox")
+            case "mark_unread": showToast("Marked as unread")
+            case "rename": showToast("Group renamed")
+            case "delete": showToast("Conversation deleted")
+            default: break
+            }
+        } catch {
+            showToast("Action failed: \(error.localizedDescription)")
+            await refreshConversationsAndContacts()
+        }
+    }
+
+    public func leaveGroup(conversationId: String) async {
+        guard let api else { return }
+        if status.state == .paused {
+            await resumeSync(clearManual: true)
+        }
+        do {
+            try await api.leaveGroup(conversationId: conversationId)
+            showToast("Left RCS group")
+            await refreshConversationsAndContacts()
+        } catch {
+            showToast("Could not leave group: \(error.localizedDescription)")
+        }
+    }
+
+    private func applyLocalConversationAction(_ action: String, conversationId: String, name: String?) {
+        if action == "delete" {
+            conversations.removeAll(where: { $0.id == conversationId })
+            searchResults?.conversations.removeAll(where: { $0.id == conversationId })
+            messagesByConversation.removeValue(forKey: conversationId)
+            if selectedConversationId == conversationId {
+                showInspector = false
+                selectedConversationId = filteredConversations.first?.id
+            }
+            updateDockBadge(unreadMessageCount)
+            return
+        }
+
+        func mutate(_ conv: inout Conversation) {
+            switch action {
+            case "mute": conv.isMuted = true
+            case "unmute": conv.isMuted = false
+            case "pin": conv.isPinned = true
+            case "unpin": conv.isPinned = false
+            case "archive": conv.isArchived = true
+            case "unarchive": conv.isArchived = false
+            case "mark_unread":
+                conv.unread = true
+                conv.unreadCount = max(conv.unreadCount, 1)
+            case "rename":
+                if let name, !name.isEmpty {
+                    conv.name = name
+                }
+            default:
+                break
+            }
+        }
+
+        if let idx = conversations.firstIndex(where: { $0.id == conversationId }) {
+            mutate(&conversations[idx])
+            conversations.sort(by: conversationSort)
+        }
+        if let sIdx = searchResults?.conversations.firstIndex(where: { $0.id == conversationId }) {
+            mutate(&searchResults!.conversations[sIdx])
+        }
+        updateDockBadge(unreadMessageCount)
     }
 
     public func createConversation(numbers: [String], groupName: String? = nil) async {
@@ -1068,6 +1156,10 @@ public final class AppState {
     public func openQuickLook(for attachment: MediaAttachment) {
         guard let api else { return }
         Task {
+            let hasLocalFile = attachment.localPath.map { FileManager.default.fileExists(atPath: $0) } ?? false
+            if !hasLocalFile && status.state == .paused {
+                await resumeSync(clearManual: true)
+            }
             do {
                 let fileURL = try await api.downloadMediaToTempFile(attachment: attachment)
                 QuickLookController.shared.preview(url: fileURL)
@@ -1121,6 +1213,9 @@ public final class AppState {
             conversations[idx] = conv
         } else {
             conversations.append(conv)
+        }
+        if let sIdx = searchResults?.conversations.firstIndex(where: { $0.id == conv.id }) {
+            searchResults?.conversations[sIdx] = conv
         }
         conversations.sort(by: conversationSort)
         updateDockBadge(unreadMessageCount)

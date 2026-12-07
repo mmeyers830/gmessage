@@ -242,8 +242,8 @@ public struct Contact: Codable, Sendable, Identifiable, Hashable {
 }
 
 public struct SearchResult: Codable, Sendable {
-    public let conversations: [Conversation]
-    public let messages: [Message]
+    public var conversations: [Conversation]
+    public var messages: [Message]
 }
 
 public struct TypingEventPayload: Codable, Sendable {

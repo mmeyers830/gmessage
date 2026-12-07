@@ -83,17 +83,19 @@ public struct ConversationListView: View {
                 if !results.conversations.isEmpty {
                     Section("Conversations") {
                         ForEach(results.conversations) { conv in
+                            let liveConv = state.conversations.first(where: { $0.id == conv.id }) ?? conv
                             Button {
-                                state.selectConversation(conv.id)
+                                state.selectConversation(liveConv)
                             } label: {
                                 ConversationRowView(
-                                    conversation: conv,
-                                    isSelected: state.selectedConversationId == conv.id,
-                                    displayName: state.resolvedConversationName(conv),
-                                    draft: state.drafts[conv.id],
+                                    conversation: liveConv,
+                                    isSelected: state.selectedConversationId == liveConv.id,
+                                    displayName: state.resolvedConversationName(liveConv),
+                                    draft: state.drafts[liveConv.id],
                                     typingLabel: nil,
                                     api: state.api
                                 )
+                                .contentShape(Rectangle())
                             }
                             .buttonStyle(.plain)
                         }

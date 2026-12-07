@@ -376,4 +376,37 @@ struct GMessageTests {
             backgroundDisconnectSeconds: 15
         ) == .paused(reason: "background"))
     }
+
+    @Test("Selecting a searched conversation upserts it so detail and right sidebar resolve it")
+    @MainActor
+    func selectingSearchedConversationResolvesSelectedConversation() {
+        let state = AppState()
+        let searched = Conversation(
+            id: "old-conv-999",
+            name: "Jordan Lee",
+            previewText: "See you soon",
+            lastMessageId: "m-1",
+            lastMessageTimestamp: 1_700_000_000_000,
+            unread: false,
+            unreadCount: 0,
+            isGroupChat: false,
+            isRcs: true,
+            isArchived: true,
+            isSpam: false,
+            isPinned: false,
+            isMuted: false,
+            readOnly: false,
+            avatarHexColor: nil,
+            groupAvatarUrl: nil,
+            defaultOutgoingId: nil,
+            simNumber: nil,
+            participants: [],
+            draft: nil
+        )
+        #expect(state.selectedConversation == nil)
+        state.selectConversation(searched)
+        #expect(state.selectedConversationId == "old-conv-999")
+        #expect(state.selectedConversation?.id == "old-conv-999")
+        #expect(state.selectedConversation?.name == "Jordan Lee")
+    }
 }
