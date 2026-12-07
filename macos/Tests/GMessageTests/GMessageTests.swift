@@ -441,4 +441,34 @@ struct GMessageTests {
         #expect(GooglePhotosWebController.upgradeGooglePhotoURL(thumb) == "https://lh3.googleusercontent.com/pw/AP1GczTest123=s2048-no")
         #expect(GooglePhotosWebController.upgradeGooglePhotoURL("https://example.com/photo.jpg") == "https://example.com/photo.jpg")
     }
+
+    @Test("Startup conversation selection remembers last chat, respects none, and picks newest ignoring pins")
+    func startupSelectionBehaviorRules() {
+        let pinnedOld = Conversation(
+            id: "pinned-1", name: "Pinned Group", previewText: "Old", lastMessageId: nil,
+            lastMessageTimestamp: 1_700_000_000_000, unread: false, unreadCount: 0,
+            isGroupChat: true, isRcs: true, isArchived: false, isSpam: false,
+            isPinned: true, isMuted: false, readOnly: false, avatarHexColor: nil,
+            groupAvatarUrl: nil, defaultOutgoingId: nil, simNumber: nil, participants: [], draft: nil
+        )
+        let recentUnpinned = Conversation(
+            id: "recent-2", name: "Alex", previewText: "Just now", lastMessageId: nil,
+            lastMessageTimestamp: 1_700_000_500_000, unread: true, unreadCount: 1,
+            isGroupChat: false, isRcs: true, isArchived: false, isSpam: false,
+            isPinned: false, isMuted: false, readOnly: false, avatarHexColor: nil,
+            groupAvatarUrl: nil, defaultOutgoingId: nil, simNumber: nil, participants: [], draft: nil
+        )
+        let list = [pinnedOld, recentUnpinned]
+
+        // Remember Last restores the saved conversation if it still exists, otherwise nil (never falls back to pinned!)
+        #expect(AppState.resolveStartupConversationId(behavior: .rememberLast, lastSelectedId: "recent-2", conversations: list) == "recent-2")
+        #expect(AppState.resolveStartupConversationId(behavior: .rememberLast, lastSelectedId: "deleted-id", conversations: list) == nil)
+        #expect(AppState.resolveStartupConversationId(behavior: .rememberLast, lastSelectedId: nil, conversations: list) == nil)
+
+        // None always starts unselected
+        #expect(AppState.resolveStartupConversationId(behavior: .none, lastSelectedId: "recent-2", conversations: list) == nil)
+
+        // Most Recent picks the newest message by timestamp, ignoring pinned ordering
+        #expect(AppState.resolveStartupConversationId(behavior: .mostRecent, lastSelectedId: "pinned-1", conversations: list) == "recent-2")
+    }
 }

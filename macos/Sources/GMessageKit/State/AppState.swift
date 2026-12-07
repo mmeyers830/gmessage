@@ -3,6 +3,22 @@ import Foundation
 import Network
 import Observation
 
+public enum StartupSelectionBehavior: String, CaseIterable, Identifiable, Sendable {
+    case rememberLast = "remember_last"
+    case none = "none"
+    case mostRecent = "most_recent"
+
+    public var id: String { rawValue }
+
+    public var title: String {
+        switch self {
+        case .rememberLast: return "Remember Last Conversation"
+        case .none: return "No Conversation Selected"
+        case .mostRecent: return "Most Recent Conversation"
+        }
+    }
+}
+
 public struct MessageJumpTarget: Equatable, Sendable {
     public let id: UUID
     public let conversationId: String
@@ -109,6 +125,9 @@ public final class AppState {
     public var bubbleColorStyle: String {
         didSet { UserDefaults.standard.set(bubbleColorStyle, forKey: "gmessage.bubbleColorStyle") }
     }
+    public var startupBehavior: StartupSelectionBehavior {
+        didSet { UserDefaults.standard.set(startupBehavior.rawValue, forKey: "gmessage.startupBehavior") }
+    }
 
     public private(set) var api: APIClient?
     private let coreManager: CoreProcessManager
@@ -131,6 +150,12 @@ public final class AppState {
         self.keepRunningInMenuBar = ud.object(forKey: "gmessage.keepRunningInMenuBar") as? Bool ?? true
         self.spotlightIndexingEnabled = ud.object(forKey: "gmessage.spotlightIndexingEnabled") as? Bool ?? true
         self.bubbleColorStyle = ud.string(forKey: "gmessage.bubbleColorStyle") ?? "apple"
+        if let rawStartup = ud.string(forKey: "gmessage.startupBehavior"),
+           let parsedStartup = StartupSelectionBehavior(rawValue: rawStartup) {
+            self.startupBehavior = parsedStartup
+        } else {
+            self.startupBehavior = .rememberLast
+        }
 
         setupNotificationCallbacks()
         setupSystemObservers()
@@ -418,7 +443,11 @@ public final class AppState {
                 conversations.removeAll(where: { $0.id == id })
                 messagesByConversation.removeValue(forKey: id)
                 if selectedConversationId == id {
-                    selectedConversationId = filteredConversations.first?.id
+                    showInspector = false
+                    selectedConversationId = nil
+                }
+                if UserDefaults.standard.string(forKey: "gmessage.lastSelectedConversationId") == id {
+                    UserDefaults.standard.removeObject(forKey: "gmessage.lastSelectedConversationId")
                 }
                 updateDockBadge(unreadMessageCount)
             }
@@ -497,14 +526,40 @@ public final class AppState {
             updateDockBadge(st.unreadTotal)
         }
         await refreshConversationsAndContacts()
-        if selectedConversationId == nil, let first = filteredConversations.first {
-            // Display the top conversation without silently clearing unread badges on launch
-            selectedConversationId = first.id
-            await loadMessages(for: first.id, refresh: false)
+        if selectedConversationId == nil {
+            let lastId = UserDefaults.standard.string(forKey: "gmessage.lastSelectedConversationId")
+            if let restored = Self.resolveStartupConversationId(
+                behavior: startupBehavior,
+                lastSelectedId: lastId,
+                conversations: conversations
+            ) {
+                // Restore conversation without silently clearing unread badges on launch
+                selectedConversationId = restored
+                await loadMessages(for: restored, refresh: false)
+            }
         } else if let sel = selectedConversationId {
             await loadMessages(for: sel, refresh: false)
         }
         updateDockBadge(unreadMessageCount)
+    }
+
+    public nonisolated static func resolveStartupConversationId(
+        behavior: StartupSelectionBehavior,
+        lastSelectedId: String?,
+        conversations: [Conversation]
+    ) -> String? {
+        switch behavior {
+        case .none:
+            return nil
+        case .rememberLast:
+            guard let lastSelectedId, !lastSelectedId.isEmpty else { return nil }
+            return conversations.first(where: { $0.id == lastSelectedId && !$0.isSpam })?.id
+        case .mostRecent:
+            // Pick the genuinely newest inbox thread by timestamp — never force the first pinned chat
+            return conversations
+                .filter { !$0.isArchived && !$0.isSpam }
+                .max(by: { $0.lastMessageTimestamp < $1.lastMessageTimestamp })?.id
+        }
     }
 
     public func refreshConversationsAndContacts() async {
@@ -547,6 +602,11 @@ public final class AppState {
     public func selectConversation(_ id: String?) {
         let changed = selectedConversationId != id
         selectedConversationId = id
+        if let id, !id.isEmpty {
+            UserDefaults.standard.set(id, forKey: "gmessage.lastSelectedConversationId")
+        } else {
+            UserDefaults.standard.removeObject(forKey: "gmessage.lastSelectedConversationId")
+        }
         replyingTo = nil
         if changed {
             showInThreadSearch = false
@@ -957,7 +1017,10 @@ public final class AppState {
             messagesByConversation.removeValue(forKey: conversationId)
             if selectedConversationId == conversationId {
                 showInspector = false
-                selectedConversationId = filteredConversations.first?.id
+                selectedConversationId = nil
+            }
+            if UserDefaults.standard.string(forKey: "gmessage.lastSelectedConversationId") == conversationId {
+                UserDefaults.standard.removeObject(forKey: "gmessage.lastSelectedConversationId")
             }
             updateDockBadge(unreadMessageCount)
             return
@@ -1086,6 +1149,7 @@ public final class AppState {
             conversations = []
             messagesByConversation = [:]
             selectedConversationId = nil
+            UserDefaults.standard.removeObject(forKey: "gmessage.lastSelectedConversationId")
             updateDockBadge(0)
             SpotlightService.shared.clearAll()
             showPairingSheet = true

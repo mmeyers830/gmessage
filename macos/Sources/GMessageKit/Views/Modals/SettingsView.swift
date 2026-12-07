@@ -58,6 +58,12 @@ public struct SettingsView: View {
                     .foregroundStyle(.secondary)
             }
 
+            Picker("On Launch", selection: $state.startupBehavior) {
+                ForEach(StartupSelectionBehavior.allCases) { behavior in
+                    Text(behavior.title).tag(behavior)
+                }
+            }
+
             Toggle("Send RCS typing indicators", isOn: $state.sendTypingIndicators)
 
             Picker("Outgoing Bubble Colors", selection: $state.bubbleColorStyle) {

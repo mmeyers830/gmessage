@@ -232,37 +232,79 @@ public struct MainSplitView: View {
     }
 
     private var welcomeEmptyState: some View {
-        VStack(spacing: 16) {
-            ZStack {
-                RoundedRectangle(cornerRadius: 22, style: .continuous)
-                    .fill(LinearGradient(colors: [.blue, .indigo], startPoint: .topLeading, endPoint: .bottomTrailing))
-                    .frame(width: 72, height: 72)
-                Image(systemName: "message.fill")
-                    .font(.system(size: 34))
-                    .foregroundStyle(.white)
-            }
-            Text("GMessage for macOS")
-                .font(.title2.weight(.semibold))
-            Text("Select a conversation or pair your Android phone to sync SMS & RCS natively on your Mac.")
-                .font(.callout)
-                .foregroundStyle(.secondary)
-                .multilineTextAlignment(.center)
-                .frame(maxWidth: 360)
+        let needsPairing = state.status.state == .unpaired || state.status.state == .authExpired
+        let unreadCount = state.unreadConversations.count
 
-            HStack(spacing: 12) {
-                if state.status.state == .unpaired || state.status.state == .authExpired {
-                    Button("Pair Google Messages") {
-                        state.showPairingSheet = true
+        return VStack(spacing: 16) {
+            ZStack {
+                RoundedRectangle(cornerRadius: 20, style: .continuous)
+                    .fill(
+                        needsPairing
+                            ? LinearGradient(colors: [.blue, .indigo], startPoint: .topLeading, endPoint: .bottomTrailing)
+                            : LinearGradient(colors: [Color.secondary.opacity(0.16), Color.secondary.opacity(0.08)], startPoint: .topLeading, endPoint: .bottomTrailing)
+                    )
+                    .frame(width: 68, height: 68)
+                Image(systemName: needsPairing ? "message.fill" : "bubble.left.and.bubble.right")
+                    .font(.system(size: 30))
+                    .foregroundStyle(needsPairing ? Color.white : Color.secondary)
+            }
+
+            if needsPairing {
+                Text("GMessage for macOS")
+                    .font(.title2.weight(.semibold))
+                Text("Pair your Android phone to sync SMS, MMS & RCS natively on your Mac.")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+                    .multilineTextAlignment(.center)
+                    .frame(maxWidth: 360)
+
+                Button("Pair Google Messages") {
+                    state.showPairingSheet = true
+                }
+                .buttonStyle(.borderedProminent)
+                .controlSize(.large)
+            } else {
+                Text(unreadCount > 0 ? "\(unreadCount) Unread \(unreadCount == 1 ? "Conversation" : "Conversations")" : "No Conversation Selected")
+                    .font(.title3.weight(.semibold))
+
+                Text("Choose a conversation from the sidebar, or jump straight in with a shortcut.")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+                    .multilineTextAlignment(.center)
+                    .frame(maxWidth: 360)
+
+                HStack(spacing: 10) {
+                    if unreadCount > 0 {
+                        Button {
+                            state.selectNextUnreadConversation()
+                        } label: {
+                            Label("Next Unread", systemImage: "envelope.badge")
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.large)
                     }
-                    .buttonStyle(.borderedProminent)
+
+                    Button {
+                        state.showQuickSwitcher = true
+                    } label: {
+                        Label("Quick Switcher", systemImage: "magnifyingglass")
+                    }
+                    .buttonStyle(.bordered)
                     .controlSize(.large)
-                } else {
-                    Button("New Message") {
+
+                    Button {
                         state.showNewConversationSheet = true
+                    } label: {
+                        Label("New Message", systemImage: "square.and.pencil")
                     }
-                    .buttonStyle(.borderedProminent)
+                    .buttonStyle(.bordered)
                     .controlSize(.large)
                 }
+
+                Text("⌘P Quick Switcher  ·  ⌘N New Message  ·  ⌥⌘U Next Unread")
+                    .font(.caption)
+                    .foregroundStyle(.tertiary)
+                    .padding(.top, 4)
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
