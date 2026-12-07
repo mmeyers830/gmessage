@@ -210,7 +210,7 @@ public actor APIClient {
         try await requestVoid(["api", "media", "request-full"], method: "POST", body: data)
     }
 
-    public func sendMessage(conversationId: String, text: String, replyToId: String? = nil, forceRcs: Bool = false, simNumber: Int32 = 0, preserveDraft: Bool = false) async throws -> Message {
+    public func sendMessage(conversationId: String, text: String, replyToId: String? = nil, forceRcs: Bool = false, simNumber: Int32 = 0, preserveDraft: Bool = false, draftSeq: UInt64? = nil) async throws -> Message {
         struct Body: Encodable {
             let conversationId: String
             let text: String
@@ -218,12 +218,13 @@ public actor APIClient {
             let forceRcs: Bool
             let simNumber: Int32
             let preserveDraft: Bool
+            let draftSeq: UInt64?
         }
-        let data = try encoder.encode(Body(conversationId: conversationId, text: text, replyToId: replyToId, forceRcs: forceRcs, simNumber: simNumber, preserveDraft: preserveDraft))
+        let data = try encoder.encode(Body(conversationId: conversationId, text: text, replyToId: replyToId, forceRcs: forceRcs, simNumber: simNumber, preserveDraft: preserveDraft, draftSeq: draftSeq))
         return try await request("api/messages/send", method: "POST", body: data)
     }
 
-    public func sendMedia(conversationId: String, fileURL: URL, caption: String = "", replyToId: String? = nil, preserveDraft: Bool = false) async throws -> Message {
+    public func sendMedia(conversationId: String, fileURL: URL, caption: String = "", replyToId: String? = nil, preserveDraft: Bool = false, draftSeq: UInt64? = nil) async throws -> Message {
         let fileData = try Data(contentsOf: fileURL)
         return try await sendMediaData(
             conversationId: conversationId,
@@ -232,11 +233,12 @@ public actor APIClient {
             mimeType: Self.mimeType(for: fileURL.pathExtension),
             caption: caption,
             replyToId: replyToId,
-            preserveDraft: preserveDraft
+            preserveDraft: preserveDraft,
+            draftSeq: draftSeq
         )
     }
 
-    public func sendMediaData(conversationId: String, data: Data, fileName: String, mimeType: String, caption: String = "", replyToId: String? = nil, preserveDraft: Bool = false) async throws -> Message {
+    public func sendMediaData(conversationId: String, data: Data, fileName: String, mimeType: String, caption: String = "", replyToId: String? = nil, preserveDraft: Bool = false, draftSeq: UInt64? = nil) async throws -> Message {
         let boundary = "Boundary-\(UUID().uuidString)"
         var body = Data()
         func appendField(_ name: String, _ value: String) {
@@ -249,6 +251,7 @@ public actor APIClient {
         if !caption.isEmpty { appendField("caption", caption) }
         if let replyToId, !replyToId.isEmpty { appendField("replyToId", replyToId) }
         if preserveDraft { appendField("preserveDraft", "1") }
+        if let draftSeq, draftSeq > 0 { appendField("draftSeq", "\(draftSeq)") }
 
         let safeFileName = Self.sanitizeMultipartFilename(fileName)
         let safeMimeType = Self.sanitizeHeaderValue(mimeType)
@@ -302,10 +305,49 @@ public actor APIClient {
         try await requestVoid(["api", "conversations", conversationId, "action"], method: "POST", body: data)
     }
 
-    public func saveDraft(conversationId: String, text: String) async throws {
-        struct Body: Encodable { let text: String }
-        let data = try encoder.encode(Body(text: text))
+    public func saveDraft(conversationId: String, text: String, seq: UInt64? = nil) async throws {
+        struct Body: Encodable {
+            let text: String
+            let seq: UInt64?
+        }
+        let data = try encoder.encode(Body(text: text, seq: seq))
         try await requestVoid(["api", "conversations", conversationId, "draft"], method: "POST", body: data)
+    }
+
+    public nonisolated func flushDraftsSync(_ items: [(conversationId: String, text: String, seq: UInt64)], totalTimeout: TimeInterval = 0.5) {
+        guard !items.isEmpty else { return }
+        let config = URLSessionConfiguration.ephemeral
+        config.timeoutIntervalForRequest = totalTimeout
+        config.timeoutIntervalForResource = totalTimeout
+        let flushSession = URLSession(configuration: config)
+        defer { flushSession.invalidateAndCancel() }
+
+        let group = DispatchGroup()
+        let enc = JSONEncoder()
+        struct Body: Encodable {
+            let text: String
+            let seq: UInt64
+        }
+        for item in items {
+            guard !item.conversationId.isEmpty,
+                  let body = try? enc.encode(Body(text: item.text, seq: item.seq)) else { continue }
+            var url = endpoint.baseURL
+            url.appendPathComponent("api")
+            url.appendPathComponent("conversations")
+            url.appendPathComponent(item.conversationId)
+            url.appendPathComponent("draft")
+            var req = URLRequest(url: url)
+            req.httpMethod = "POST"
+            req.setValue("Bearer \(endpoint.token)", forHTTPHeaderField: "Authorization")
+            req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            req.httpBody = body
+            group.enter()
+            let task = flushSession.dataTask(with: req) { _, _, _ in
+                group.leave()
+            }
+            task.resume()
+        }
+        _ = group.wait(timeout: .now() + totalTimeout)
     }
 
     public func leaveGroup(conversationId: String) async throws {

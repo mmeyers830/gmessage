@@ -1,6 +1,7 @@
 package store
 
 import (
+	"fmt"
 	"testing"
 
 	"gmessage-core/protocol"
@@ -352,5 +353,37 @@ func TestPaginationTieBreakAndSafeSearch(t *testing.T) {
 	}
 	if c, _ := st.GetConversation("conv-prunable"); c != nil {
 		t.Fatalf("expected conv-prunable without local optimistic rows to be pruned")
+	}
+
+	// Regression: ListContacts("") must not truncate past 500 contacts alphabetically (e.g., "Wifey")
+	bulkContacts := make([]protocol.Contact, 0, 551)
+	for i := 0; i < 550; i++ {
+		bulkContacts = append(bulkContacts, protocol.Contact{
+			ParticipantID: fmt.Sprintf("p-%04d", i),
+			Name:          fmt.Sprintf("Aaa Contact %04d", i),
+			PhoneNumber:   fmt.Sprintf("+1555000%04d", i),
+		})
+	}
+	bulkContacts = append(bulkContacts, protocol.Contact{
+		ParticipantID: "p-wifey",
+		Name:          "Wifey",
+		PhoneNumber:   "+15559990001",
+	})
+	if err := st.UpsertContacts(bulkContacts); err != nil {
+		t.Fatalf("UpsertContacts: %v", err)
+	}
+	allContacts, err := st.ListContacts("")
+	if err != nil {
+		t.Fatalf("ListContacts: %v", err)
+	}
+	foundWifey := false
+	for _, c := range allContacts {
+		if c.Name == "Wifey" && c.PhoneNumber == "+15559990001" {
+			foundWifey = true
+			break
+		}
+	}
+	if !foundWifey {
+		t.Fatalf("expected ListContacts(\"\") to include Wifey beyond 500 contacts, got %d contacts", len(allContacts))
 	}
 }

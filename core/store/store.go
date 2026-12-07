@@ -908,10 +908,10 @@ func (s *Store) ListContacts(query string) ([]protocol.Contact, error) {
 	var rows *sql.Rows
 	var err error
 	if strings.TrimSpace(query) == "" {
-		rows, err = s.db.Query(`SELECT participant_id, contact_id, name, phone_number, formatted_number, avatar_hex_color FROM contacts ORDER BY name ASC LIMIT 500`)
+		rows, err = s.db.Query(`SELECT participant_id, contact_id, name, phone_number, formatted_number, avatar_hex_color FROM contacts ORDER BY name COLLATE NOCASE ASC LIMIT 10000`)
 	} else {
 		like := "%" + strings.TrimSpace(query) + "%"
-		rows, err = s.db.Query(`SELECT participant_id, contact_id, name, phone_number, formatted_number, avatar_hex_color FROM contacts WHERE name LIKE ? OR phone_number LIKE ? OR formatted_number LIKE ? ORDER BY name ASC LIMIT 100`, like, like, like)
+		rows, err = s.db.Query(`SELECT participant_id, contact_id, name, phone_number, formatted_number, avatar_hex_color FROM contacts WHERE name LIKE ? OR phone_number LIKE ? OR formatted_number LIKE ? ORDER BY name COLLATE NOCASE ASC LIMIT 200`, like, like, like)
 	}
 	if err != nil {
 		return nil, err

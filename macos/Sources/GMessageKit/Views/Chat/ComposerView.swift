@@ -232,6 +232,19 @@ public struct ComposerView: View {
             .padding(.vertical, 10)
         }
         .background(Color(nsColor: .windowBackgroundColor).opacity(0.92))
+        .onAppear {
+            if state.composerFocusRequestId > 0 {
+                focusComposerIfAppropriate()
+            }
+        }
+        .onChange(of: state.composerFocusRequestId) { _, _ in
+            focusComposerIfAppropriate()
+        }
+        .onChange(of: state.replyingTo?.id) { _, newId in
+            if newId != nil, state.replyingTo?.conversationId == conversation.id {
+                focusComposerIfAppropriate()
+            }
+        }
         .onChange(of: conversation.id) { _, _ in
             if (state.drafts[conversation.id] ?? "").isEmpty {
                 textHeight = minTextHeight
@@ -348,6 +361,43 @@ public struct ComposerView: View {
             || !stagedAttachments.isEmpty
     }
 
+    private func focusComposerIfAppropriate(attemptsRemaining: Int = 3) {
+        guard state.selectedConversationId == conversation.id,
+              !state.showPairingSheet,
+              !state.showNewConversationSheet,
+              !state.showQuickSwitcher,
+              !state.showInThreadSearch else { return }
+        DispatchQueue.main.async {
+            guard state.selectedConversationId == conversation.id,
+                  !state.showPairingSheet,
+                  !state.showNewConversationSheet,
+                  !state.showQuickSwitcher,
+                  !state.showInThreadSearch else { return }
+            guard let tv = textViewBox.textView, let win = tv.window else {
+                if attemptsRemaining > 0 {
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
+                        focusComposerIfAppropriate(attemptsRemaining: attemptsRemaining - 1)
+                    }
+                }
+                return
+            }
+            guard win.isVisible else { return }
+            if win.attachedSheet != nil || NSEvent.pressedMouseButtons != 0 {
+                if attemptsRemaining > 0 {
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.06) {
+                        focusComposerIfAppropriate(attemptsRemaining: attemptsRemaining - 1)
+                    }
+                }
+                return
+            }
+            if win.firstResponder !== tv {
+                win.makeFirstResponder(tv)
+                let len = (tv.string as NSString).length
+                tv.setSelectedRange(NSRange(location: len, length: 0))
+            }
+        }
+    }
+
     private func sendCurrent() {
         guard canSend else { return }
         textHeight = minTextHeight
@@ -425,7 +475,9 @@ private struct GrowingMessageTextView: NSViewRepresentable {
         guard let tv = nsView.documentView as? PasteAwareTextView else { return }
         textViewBox.textView = tv
         if tv.string != text {
+            context.coordinator.isUpdatingFromSwiftUI = true
             tv.string = text
+            context.coordinator.isUpdatingFromSwiftUI = false
             context.coordinator.recalculateHeight(for: tv)
         }
     }
@@ -433,13 +485,14 @@ private struct GrowingMessageTextView: NSViewRepresentable {
     final class Coordinator: NSObject, NSTextViewDelegate {
         var parent: GrowingMessageTextView
         weak var scrollView: NSScrollView?
+        var isUpdatingFromSwiftUI = false
 
         init(_ parent: GrowingMessageTextView) {
             self.parent = parent
         }
 
         func textDidChange(_ notification: Notification) {
-            guard let tv = notification.object as? NSTextView else { return }
+            guard !isUpdatingFromSwiftUI, let tv = notification.object as? NSTextView else { return }
             parent.text = tv.string
             recalculateHeight(for: tv)
         }

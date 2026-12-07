@@ -14,10 +14,15 @@ public struct MacContactRecord: Sendable {
 public final class ContactsService {
     public static let shared = ContactsService()
 
+    private struct IndexedMacContact: Sendable {
+        let contact: Contact
+        let nickname: String
+    }
+
     @ObservationIgnored private let store = CNContactStore()
     @ObservationIgnored private var byDigits: [String: MacContactRecord] = [:]
     public private(set) var contactsVersion: Int = 0
-    private var allContacts: [Contact] = []
+    private var allContacts: [IndexedMacContact] = []
     @ObservationIgnored private var imageCache: [String: NSImage] = [:]
     public private(set) var authorizationStatus: CNAuthorizationStatus = CNContactStore.authorizationStatus(for: .contacts)
 
@@ -60,20 +65,29 @@ public final class ContactsService {
             let keys: [CNKeyDescriptor] = [
                 CNContactGivenNameKey as CNKeyDescriptor,
                 CNContactFamilyNameKey as CNKeyDescriptor,
+                CNContactNicknameKey as CNKeyDescriptor,
                 CNContactOrganizationNameKey as CNKeyDescriptor,
                 CNContactPhoneNumbersKey as CNKeyDescriptor,
                 CNContactThumbnailImageDataKey as CNKeyDescriptor
             ]
             let request = CNContactFetchRequest(keysToFetch: keys)
             var map: [String: MacContactRecord] = [:]
-            var list: [Contact] = []
+            var list: [IndexedMacContact] = []
 
             try? contactStore.enumerateContacts(with: request) { cn, _ in
                 let fullName = [cn.givenName, cn.familyName]
                     .filter { !$0.isEmpty }
                     .joined(separator: " ")
                     .trimmingCharacters(in: .whitespaces)
-                let resolvedName = fullName.isEmpty ? cn.organizationName : fullName
+                let nickname = cn.nickname.trimmingCharacters(in: .whitespacesAndNewlines)
+                let resolvedName: String
+                if !fullName.isEmpty {
+                    resolvedName = fullName
+                } else if !nickname.isEmpty {
+                    resolvedName = nickname
+                } else {
+                    resolvedName = cn.organizationName
+                }
                 guard !resolvedName.isEmpty else { return }
 
                 for phone in cn.phoneNumbers {
@@ -86,20 +100,23 @@ public final class ContactsService {
                         thumbnailData: cn.thumbnailImageData
                     )
                     map[digits] = rec
-                    list.append(Contact(
-                        participantId: nil,
-                        contactId: cn.identifier,
-                        name: resolvedName,
-                        phoneNumber: raw,
-                        formattedNumber: raw,
-                        avatarHexColor: nil,
-                        fromMacContacts: true
+                    list.append(IndexedMacContact(
+                        contact: Contact(
+                            participantId: nil,
+                            contactId: cn.identifier,
+                            name: resolvedName,
+                            phoneNumber: raw,
+                            formattedNumber: raw,
+                            avatarHexColor: nil,
+                            fromMacContacts: true
+                        ),
+                        nickname: nickname
                     ))
                 }
             }
 
             let finalMap = map
-            let finalList = list.sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
+            let finalList = list.sorted { $0.contact.name.localizedCaseInsensitiveCompare($1.contact.name) == .orderedAscending }
             await MainActor.run {
                 self.byDigits = finalMap
                 self.allContacts = finalList
@@ -143,12 +160,13 @@ public final class ContactsService {
 
     public func macContacts(matching query: String) -> [Contact] {
         let q = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        if q.isEmpty { return Array(allContacts.prefix(50)) }
+        if q.isEmpty { return allContacts.prefix(50).map(\.contact) }
         let digits = PhoneNormalizer.digitsOnly(q)
-        return allContacts.filter { c in
-            c.name.lowercased().contains(q)
-                || c.phoneNumber.lowercased().contains(q)
-                || (!digits.isEmpty && PhoneNormalizer.digitsOnly(c.phoneNumber).contains(digits))
-        }.prefix(50).map { $0 }
+        return allContacts.filter { entry in
+            entry.contact.name.lowercased().contains(q)
+                || (!entry.nickname.isEmpty && entry.nickname.lowercased().contains(q))
+                || entry.contact.phoneNumber.lowercased().contains(q)
+                || (!digits.isEmpty && PhoneNormalizer.digitsOnly(entry.contact.phoneNumber).contains(digits))
+        }.prefix(50).map(\.contact)
     }
 }

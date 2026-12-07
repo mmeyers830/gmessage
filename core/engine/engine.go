@@ -74,6 +74,7 @@ type Engine struct {
 
 	outboxMu      sync.Mutex
 	outboxClaimMu sync.Mutex
+	draftSeq      map[string]uint64 // guarded by outboxClaimMu
 	sessionSaveMu sync.Mutex
 
 	// Event fan-out for SSE subscribers
@@ -95,6 +96,7 @@ func New(st *store.Store, logger zerolog.Logger) *Engine {
 		inFlightSends:      make(map[string]string),
 		liveRecentMsgs:     make(map[string]time.Time),
 		liveRecentConvs:    make(map[string]time.Time),
+		draftSeq:           make(map[string]uint64),
 		subscribers:        make(map[chan protocol.Event]struct{}),
 		ctx:                ctx,
 		cancel:             cancel,
@@ -351,6 +353,7 @@ func (e *Engine) resetAccountStateLocked() {
 	e.inFlightSends = make(map[string]string)
 	e.liveRecentMsgs = make(map[string]time.Time)
 	e.liveRecentConvs = make(map[string]time.Time)
+	e.draftSeq = make(map[string]uint64)
 }
 
 // restoreOrFailPairingLocked transitions out of StatePairing after a failed, timed-out, or cancelled
@@ -2323,8 +2326,9 @@ func (e *Engine) syncContacts(ctx context.Context, c *libgm.Client) {
 		return
 	}
 	var all []protocol.Contact
+	seenTokens := make(map[string]struct{})
 	pageToken := ""
-	for page := 0; page < 10; page++ {
+	for page := 0; page < 100; page++ {
 		if !e.isClientActive(c, ctx) {
 			return
 		}
@@ -2347,15 +2351,26 @@ func (e *Engine) syncContacts(ctx context.Context, c *libgm.Client) {
 				AvatarHexColor:  gc.GetAvatarHexColor(),
 			})
 		}
-		if resp.GetNextPageToken() == "" {
+		nextToken := resp.GetNextPageToken()
+		if nextToken == "" {
 			break
 		}
-		pageToken = resp.GetNextPageToken()
+		if _, dup := seenTokens[nextToken]; dup {
+			break
+		}
+		seenTokens[nextToken] = struct{}{}
+		pageToken = nextToken
 	}
 	if len(all) > 0 && e.isClientActive(c, ctx) {
+		wrote := false
 		e.store.RunIfEpoch(contactEpoch, func() {
-			_ = e.store.UpsertContacts(all)
+			if err := e.store.UpsertContacts(all); err == nil {
+				wrote = true
+			}
 		})
+		if wrote && e.isClientActive(c, ctx) {
+			e.broadcast(protocol.Event{Type: "contacts_updated", Timestamp: protocol.NowMs()})
+		}
 	}
 }
 
@@ -2510,6 +2525,46 @@ func (e *Engine) periodicSyncWorker() {
 	}
 }
 
+// SetDraft saves a conversation draft serialized under outboxClaimMu so stale/out-of-order
+// HTTP draft requests (e.g., an in-flight debounce arriving after SendMessage or a newer edit)
+// can never resurrect a sent or cleared draft in SQLite.
+func (e *Engine) SetDraft(conversationID, text string, seq uint64) error {
+	if conversationID == "" {
+		return errors.New("conversationId is required")
+	}
+	e.outboxClaimMu.Lock()
+	defer e.outboxClaimMu.Unlock()
+
+	e.mu.RLock()
+	st := e.state
+	e.mu.RUnlock()
+	if st == protocol.StateUnpaired || st == protocol.StatePairing || st == protocol.StateAuthExpired {
+		return nil
+	}
+	if seq > 0 {
+		if last := e.draftSeq[conversationID]; seq < last {
+			return nil
+		}
+		e.draftSeq[conversationID] = seq
+	}
+	return e.store.SetDraft(conversationID, text)
+}
+
+// clearDraftForSendLocked clears a conversation's stored draft unless a strictly newer draft
+// (higher seq) was already recorded after the send began. Caller must hold e.outboxClaimMu.
+func (e *Engine) clearDraftForSendLocked(conversationID string, draftSeq uint64) bool {
+	if draftSeq > 0 {
+		if last := e.draftSeq[conversationID]; draftSeq < last {
+			return false
+		}
+		e.draftSeq[conversationID] = draftSeq
+	} else if cur := e.draftSeq[conversationID]; cur > 0 {
+		e.draftSeq[conversationID] = cur + 1
+	}
+	_ = e.store.SetDraft(conversationID, "")
+	return true
+}
+
 // Messaging Actions
 
 func (e *Engine) SendMessage(ctx context.Context, req protocol.SendMessageRequest) (*protocol.Message, error) {
@@ -2567,8 +2622,9 @@ func (e *Engine) SendMessage(ctx context.Context, req protocol.SendMessageReques
 		return nil, errors.New("not paired with Google Messages")
 	}
 	_, _ = e.store.UpsertMessage(optimistic)
+	draftCleared := false
 	if !req.PreserveDraft {
-		_ = e.store.SetDraft(req.ConversationID, "")
+		draftCleared = e.clearDraftForSendLocked(req.ConversationID, req.DraftSeq)
 	}
 	if conv != nil {
 		conv.PreviewText = "You: " + req.Text
@@ -2576,8 +2632,10 @@ func (e *Engine) SendMessage(ctx context.Context, req protocol.SendMessageReques
 		conv.LastMessageTimestamp = now
 		conv.Unread = false
 		conv.UnreadCount = 0
-		if !req.PreserveDraft {
+		if draftCleared {
 			conv.Draft = ""
+		} else if latest, _ := e.store.GetConversation(req.ConversationID); latest != nil {
+			conv.Draft = latest.Draft
 		}
 		_ = e.store.UpsertConversation(*conv)
 	}
@@ -2713,11 +2771,11 @@ func (e *Engine) sendLiveText(ctx context.Context, req protocol.SendMessageReque
 	return c.SendMessage(ctx, payload)
 }
 
-func (e *Engine) SendMedia(ctx context.Context, convID, caption, replyToID, fileName, mimeType string, data []byte, preserveDraft ...bool) (*protocol.Message, error) {
+func (e *Engine) SendMedia(ctx context.Context, convID, caption, replyToID, fileName, mimeType string, data []byte, preserveDraft bool, draftSeq uint64) (*protocol.Message, error) {
 	if convID == "" || len(data) == 0 {
 		return nil, errors.New("conversationId and media data are required")
 	}
-	keepDraft := len(preserveDraft) > 0 && preserveDraft[0]
+	keepDraft := preserveDraft
 	if mimeType == "" {
 		mimeType = http.DetectContentType(data)
 	}
@@ -2805,15 +2863,18 @@ func (e *Engine) SendMedia(ctx context.Context, convID, caption, replyToID, file
 		return nil, errors.New("not paired with Google Messages")
 	}
 	_, _ = e.store.UpsertMessage(msg)
+	draftCleared := false
 	if !keepDraft {
-		_ = e.store.SetDraft(convID, "")
+		draftCleared = e.clearDraftForSendLocked(convID, draftSeq)
 	}
 	if conv != nil {
 		conv.LastMessageID = tmpID
 		conv.LastMessageTimestamp = now
 		conv.PreviewText = formatMessagePreview(msg)
-		if !keepDraft {
+		if draftCleared {
 			conv.Draft = ""
+		} else if latest, _ := e.store.GetConversation(convID); latest != nil {
+			conv.Draft = latest.Draft
 		}
 		_ = e.store.UpsertConversation(*conv)
 	}

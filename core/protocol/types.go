@@ -187,6 +187,7 @@ type SendMessageRequest struct {
 	ForceRCS       bool   `json:"forceRcs,omitempty"`
 	SIMNumber      int32  `json:"simNumber,omitempty"`
 	PreserveDraft  bool   `json:"preserveDraft,omitempty"`
+	DraftSeq       uint64 `json:"draftSeq,omitempty"`
 }
 
 type ReactionRequest struct {
@@ -223,6 +224,7 @@ type GroupParticipantRequest struct {
 
 type DraftRequest struct {
 	Text string `json:"text"`
+	Seq  uint64 `json:"seq,omitempty"`
 }
 
 // SSE Event Envelope

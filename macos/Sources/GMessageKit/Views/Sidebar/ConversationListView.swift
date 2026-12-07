@@ -85,7 +85,9 @@ public struct ConversationListView: View {
             isSearchFocused = false
             DispatchQueue.main.async {
                 isSearchFocused = false
-                NSApp.keyWindow?.makeFirstResponder(nil)
+                if let tv = NSApp.keyWindow?.firstResponder as? NSTextView, tv.isFieldEditor {
+                    NSApp.keyWindow?.makeFirstResponder(nil)
+                }
             }
         }
         .alert(
@@ -117,6 +119,7 @@ public struct ConversationListView: View {
             get: { isSearchActive ? nil : state.selectedConversationId },
             set: { newId in
                 guard !isSearchActive, let newId else { return }
+                isSearchFocused = false
                 state.selectConversation(newId)
             }
         )) {
@@ -252,6 +255,12 @@ public struct ConversationListView: View {
             }
         )
         .tag(conv.id)
+        .simultaneousGesture(TapGesture().onEnded {
+            isSearchFocused = false
+            if state.selectedConversationId == conv.id {
+                state.requestComposerFocus()
+            }
+        })
         .swipeActions(edge: .leading, allowsFullSwipe: true) {
             Button {
                 Task {

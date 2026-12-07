@@ -540,7 +540,7 @@ func TestSecurityCacheKeysOfflineGuardsAndDeletePreview(t *testing.T) {
 	}
 
 	// Offline SendMedia must fail without inserting phantom failed message rows
-	if _, err := eng.SendMedia(context.Background(), "conv-1", "", "", "test.jpg", "image/jpeg", []byte{1, 2, 3}); err == nil {
+	if _, err := eng.SendMedia(context.Background(), "conv-1", "", "", "test.jpg", "image/jpeg", []byte{1, 2, 3}, false, 0); err == nil {
 		t.Fatalf("expected offline SendMedia to return error")
 	}
 	if msgs, _ := st.ListMessages("conv-1", 20, 0); len(msgs) != 1 {
@@ -774,5 +774,59 @@ func TestSecurityCacheKeysOfflineGuardsAndDeletePreview(t *testing.T) {
 	}
 	if c, _ := st.GetConversation("conv-1"); c == nil || c.Draft != "unsent draft" {
 		t.Fatalf("expected draft preserved when PreserveDraft=true, got %+v", c)
+	}
+
+	// Regression: Draft sequence ordering prevents stale in-flight saveDraft from resurrecting a sent or cleared draft
+	if err := eng.SetDraft("conv-1", "hello world", 10); err != nil {
+		t.Fatalf("SetDraft seq 10: %v", err)
+	}
+	if _, err := eng.SendMessage(context.Background(), protocol.SendMessageRequest{
+		ConversationID: "conv-1",
+		Text:           "hello world",
+		DraftSeq:       11,
+	}); err != nil {
+		t.Fatalf("SendMessage DraftSeq 11: %v", err)
+	}
+	if c, _ := st.GetConversation("conv-1"); c == nil || c.Draft != "" {
+		t.Fatalf("expected draft cleared after SendMessage DraftSeq 11, got %+v", c)
+	}
+	// Stale seq 10 arriving late after SendMessage seq 11 must be ignored
+	if err := eng.SetDraft("conv-1", "hello world", 10); err != nil {
+		t.Fatalf("stale SetDraft seq 10: %v", err)
+	}
+	if c, _ := st.GetConversation("conv-1"); c == nil || c.Draft != "" {
+		t.Fatalf("stale SetDraft seq 10 resurrected sent draft: %+v", c)
+	}
+	// Newer follow-up draft seq 12 saved BEFORE an older SendMessage seq 11 lands must NOT be wiped
+	if err := eng.SetDraft("conv-1", "follow up", 12); err != nil {
+		t.Fatalf("SetDraft seq 12: %v", err)
+	}
+	if _, err := eng.SendMessage(context.Background(), protocol.SendMessageRequest{
+		ConversationID: "conv-1",
+		Text:           "earlier message",
+		DraftSeq:       11,
+	}); err != nil {
+		t.Fatalf("SendMessage older DraftSeq 11: %v", err)
+	}
+	if c, _ := st.GetConversation("conv-1"); c == nil || c.Draft != "follow up" {
+		t.Fatalf("older SendMessage DraftSeq 11 clobbered newer draft seq 12: %+v", c)
+	}
+	// Clearing with seq 13 wins over stale seq 12
+	if err := eng.SetDraft("conv-1", "", 13); err != nil {
+		t.Fatalf("SetDraft clear seq 13: %v", err)
+	}
+	if err := eng.SetDraft("conv-1", "follow up", 12); err != nil {
+		t.Fatalf("stale SetDraft seq 12: %v", err)
+	}
+	if c, _ := st.GetConversation("conv-1"); c == nil || c.Draft != "" {
+		t.Fatalf("stale SetDraft seq 12 resurrected cleared draft: %+v", c)
+	}
+	// Unpaired state ignores SetDraft writes
+	eng.setState(protocol.StateUnpaired, "Unpaired")
+	if err := eng.SetDraft("conv-1", "should not write", 99); err != nil {
+		t.Fatalf("SetDraft while unpaired: %v", err)
+	}
+	if c, _ := st.GetConversation("conv-1"); c == nil || c.Draft != "" {
+		t.Fatalf("SetDraft while unpaired mutated SQLite: %+v", c)
 	}
 }

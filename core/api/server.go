@@ -326,7 +326,7 @@ func (s *Server) handleSaveDraft(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	if err := s.engine.Store().SetDraft(id, req.Text); err != nil {
+	if err := s.engine.SetDraft(id, req.Text, req.Seq); err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
@@ -380,7 +380,13 @@ func (s *Server) handleSendMedia(w http.ResponseWriter, r *http.Request) {
 		mimeType = header.Header.Get("Content-Type")
 	}
 	preserveDraft := r.FormValue("preserveDraft") == "1" || r.FormValue("preserveDraft") == "true"
-	msg, err := s.engine.SendMedia(r.Context(), convID, caption, replyToID, header.Filename, mimeType, data, preserveDraft)
+	var draftSeq uint64
+	if rawSeq := strings.TrimSpace(r.FormValue("draftSeq")); rawSeq != "" {
+		if parsed, err := strconv.ParseUint(rawSeq, 10, 64); err == nil {
+			draftSeq = parsed
+		}
+	}
+	msg, err := s.engine.SendMedia(r.Context(), convID, caption, replyToID, header.Filename, mimeType, data, preserveDraft, draftSeq)
 	if err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return

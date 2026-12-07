@@ -26,12 +26,15 @@ public struct NewConversationSheet: View {
 
     private var mergedContacts: [Contact] {
         _ = contactsService.contactsVersion
+        let convContacts = state.searchableConversationContacts(matching: query)
         let mac = contactsService.macContacts(matching: query)
         let q = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         let qDigits = PhoneNormalizer.digitsOnly(q)
         let google = state.googleContacts.filter { c in
             if q.isEmpty { return true }
-            if c.name.lowercased().contains(q) || c.phoneNumber.lowercased().contains(q) {
+            if c.name.lowercased().contains(q)
+                || c.phoneNumber.lowercased().contains(q)
+                || (c.formattedNumber?.lowercased().contains(q) == true) {
                 return true
             }
             if !qDigits.isEmpty && PhoneNormalizer.digitsOnly(c.phoneNumber).contains(qDigits) {
@@ -41,7 +44,7 @@ public struct NewConversationSheet: View {
         }
         var seen = selectedDigitsSet
         var combined: [Contact] = []
-        for c in mac + google {
+        for c in convContacts + mac + google {
             let key = PhoneNormalizer.digitsOnly(c.phoneNumber)
             guard !key.isEmpty, !seen.contains(key) else { continue }
             seen.insert(key)
@@ -309,6 +312,7 @@ public struct NewConversationSheet: View {
         .onAppear {
             highlightedIndex = 0
             isQueryFocused = true
+            Task { await state.refreshContacts() }
         }
         .onChange(of: query) { _, _ in
             highlightedIndex = 0

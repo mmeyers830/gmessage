@@ -551,4 +551,56 @@ struct GMessageTests {
         #expect(state.selectedConversationId == "c-sms")
         #expect(state.drafts["c-sms"] == "Hello World")
     }
+
+    @Test("New Message contact search includes active conversation contacts and group participants")
+    @MainActor
+    func conversationContactsSearchableInNewMessage() {
+        let state = AppState()
+        state.conversations = [
+            Conversation(
+                id: "c-wifey", name: "Wifey", previewText: "See you soon", lastMessageId: "m1",
+                lastMessageTimestamp: 1_700_000_200_000, unread: false, unreadCount: 0,
+                isGroupChat: false, isRcs: true, isArchived: false, isSpam: false,
+                isPinned: true, isMuted: false, readOnly: false, avatarHexColor: nil,
+                groupAvatarUrl: nil, defaultOutgoingId: nil, simNumber: nil,
+                participants: [
+                    Participant(id: "p-me", firstName: "Me", fullName: "Me", phoneNumber: "+14155550000", formattedNumber: nil, avatarHexColor: nil, contactId: nil, isMe: true),
+                    Participant(id: "p-wifey", firstName: "Wifey", fullName: "Wifey", phoneNumber: "+14155551234", formattedNumber: "(415) 555-1234", avatarHexColor: nil, contactId: nil, isMe: false)
+                ],
+                draft: nil
+            ),
+            Conversation(
+                id: "c-group", name: "Family", previewText: "Dinner?", lastMessageId: "m2",
+                lastMessageTimestamp: 1_700_000_100_000, unread: false, unreadCount: 0,
+                isGroupChat: true, isRcs: true, isArchived: false, isSpam: false,
+                isPinned: false, isMuted: false, readOnly: false, avatarHexColor: nil,
+                groupAvatarUrl: nil, defaultOutgoingId: nil, simNumber: nil,
+                participants: [
+                    Participant(id: "p-me", firstName: "Me", fullName: "Me", phoneNumber: "+14155550000", formattedNumber: nil, avatarHexColor: nil, contactId: nil, isMe: true),
+                    Participant(id: "p-mom", firstName: "Mom", fullName: "Mom", phoneNumber: "+14155559876", formattedNumber: "(415) 555-9876", avatarHexColor: nil, contactId: nil, isMe: false)
+                ],
+                draft: nil
+            ),
+            Conversation(
+                id: "c-spam", name: "Wifey Spam", previewText: "Buy now", lastMessageId: "m3",
+                lastMessageTimestamp: 1_700_000_050_000, unread: false, unreadCount: 0,
+                isGroupChat: false, isRcs: false, isArchived: false, isSpam: true,
+                isPinned: false, isMuted: false, readOnly: false, avatarHexColor: nil,
+                groupAvatarUrl: nil, defaultOutgoingId: nil, simNumber: nil,
+                participants: [
+                    Participant(id: "p-spam", firstName: "Wifey Spam", fullName: "Wifey Spam", phoneNumber: "+14155559999", formattedNumber: nil, avatarHexColor: nil, contactId: nil, isMe: false)
+                ],
+                draft: nil
+            )
+        ]
+
+        let wifeyHits = state.searchableConversationContacts(matching: "wifey")
+        #expect(wifeyHits.count == 1)
+        #expect(wifeyHits.first?.name == "Wifey")
+        #expect(wifeyHits.first?.phoneNumber == "+14155551234")
+
+        let momHits = state.searchableConversationContacts(matching: "mom")
+        #expect(momHits.count == 1)
+        #expect(momHits.first?.name == "Mom")
+    }
 }

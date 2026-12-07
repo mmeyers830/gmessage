@@ -96,6 +96,7 @@ public final class AppState {
     public var showInThreadSearch: Bool = false
     public var pendingJumpTarget: MessageJumpTarget?
     public var highlightedMessageId: String?
+    public private(set) var composerFocusRequestId: UInt64 = 0
 
     public var isStartingCore: Bool = true
     public var loadingConversationIds: Set<String> = []
@@ -159,6 +160,8 @@ public final class AppState {
     private var outgoingTypingTasks: [String: Task<Void, Never>] = [:]
     private var lastTypingSentAt: [String: Date] = [:]
     private var draftSaveTasks: [String: Task<Void, Never>] = [:]
+    private var draftSeqByConversation: [String: UInt64] = [:]
+    private var pendingDraftSaves: [String: (text: String, seq: UInt64)] = [:]
     private var pendingConversationActions: [String: [PendingConvAction]] = [:]
     private var prewarmTask: Task<Void, Never>?
     private var networkReconnectTask: Task<Void, Never>?
@@ -362,6 +365,13 @@ public final class AppState {
     }
 
     public func shutdown() {
+        for (_, t) in draftSaveTasks { t.cancel() }
+        draftSaveTasks.removeAll()
+        let toFlush = pendingDraftSaves.map { (conversationId: $0.key, text: $0.value.text, seq: $0.value.seq) }
+        pendingDraftSaves.removeAll()
+        if !toFlush.isEmpty {
+            api?.flushDraftsSync(toFlush)
+        }
         PresenceMonitor.shared.stop()
         sseTask?.cancel()
         prewarmTask?.cancel()
@@ -509,6 +519,8 @@ public final class AppState {
         jumpLoadTask?.cancel()
         for (_, t) in draftSaveTasks { t.cancel() }
         draftSaveTasks.removeAll()
+        pendingDraftSaves.removeAll()
+        draftSeqByConversation.removeAll()
         for (_, t) in outgoingTypingTasks { t.cancel() }
         outgoingTypingTasks.removeAll()
         for (_, t) in typingStopTasks { t.cancel() }
@@ -651,6 +663,11 @@ public final class AppState {
             if let id = event.conversationId {
                 conversations.removeAll(where: { $0.id == id })
                 messagesByConversation.removeValue(forKey: id)
+                draftSaveTasks[id]?.cancel()
+                draftSaveTasks.removeValue(forKey: id)
+                pendingDraftSaves.removeValue(forKey: id)
+                draftSeqByConversation.removeValue(forKey: id)
+                drafts.removeValue(forKey: id)
                 if selectedConversationId == id {
                     showInspector = false
                     selectedConversationId = nil
@@ -725,6 +742,12 @@ public final class AppState {
                 if let sel = selectedConversationId {
                     await loadMessages(for: sel, refresh: false)
                 }
+            }
+
+        case "contacts_updated":
+            guard !isUnpairing, status.state != .unpaired, status.state != .pairing else { break }
+            Task {
+                await refreshContacts()
             }
 
         default:
@@ -831,10 +854,111 @@ public final class AppState {
                 }
             }
         }
+        await refreshContacts()
+    }
+
+    public func refreshContacts() async {
+        guard let api else { return }
+        let gen = accountGeneration
         if let contacts = try? await api.listContacts() {
             guard gen == accountGeneration else { return }
             googleContacts = contacts
         }
+    }
+
+    /// Derives searchable contacts from existing non-spam conversations and their participants so
+    /// anyone you already message is always findable in New Message even if Google/macOS contact
+    /// syncing hasn't included them or stores them under a different display name.
+    public func searchableConversationContacts(matching query: String) -> [Contact] {
+        let q = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let qDigits = PhoneNormalizer.digitsOnly(q)
+        var seen: Set<String> = []
+        var results: [Contact] = []
+
+        func matches(_ names: [String], phone: String, formatted: String?) -> Bool {
+            if q.isEmpty { return true }
+            if names.contains(where: { $0.lowercased().contains(q) }) {
+                return true
+            }
+            if phone.lowercased().contains(q) || (formatted?.lowercased().contains(q) == true) {
+                return true
+            }
+            if !qDigits.isEmpty && PhoneNormalizer.digitsOnly(phone).contains(qDigits) {
+                return true
+            }
+            return false
+        }
+
+        for conv in conversations where !conv.isSpam {
+            if !conv.isGroupChat {
+                guard let phone = conv.primaryPhoneNumber?.trimmingCharacters(in: .whitespacesAndNewlines),
+                      !phone.isEmpty else { continue }
+                let key = PhoneNormalizer.digitsOnly(phone)
+                guard !key.isEmpty, !seen.contains(key) else { continue }
+                let other = conv.primaryOtherParticipant
+                let resolved = resolvedConversationName(conv)
+                let nameCandidates = [
+                    conv.name,
+                    resolved,
+                    other?.fullName ?? "",
+                    other?.firstName ?? ""
+                ].map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
+                let formatted = other?.formattedNumber ?? phone
+                guard matches(nameCandidates, phone: phone, formatted: formatted) else { continue }
+                let displayName: String = {
+                    if !q.isEmpty, let matchedName = nameCandidates.first(where: { $0.lowercased().contains(q) }) {
+                        return matchedName
+                    }
+                    return resolved.isEmpty ? (nameCandidates.first ?? phone) : resolved
+                }()
+                seen.insert(key)
+                results.append(Contact(
+                    participantId: other?.id,
+                    contactId: other?.contactId,
+                    name: displayName,
+                    phoneNumber: phone,
+                    formattedNumber: formatted,
+                    avatarHexColor: other?.avatarHexColor ?? conv.avatarHexColor,
+                    fromMacContacts: false
+                ))
+            } else {
+                for p in conv.participants where !p.isMe {
+                    guard let phone = (p.phoneNumber ?? p.formattedNumber)?.trimmingCharacters(in: .whitespacesAndNewlines),
+                          !phone.isEmpty else { continue }
+                    let key = PhoneNormalizer.digitsOnly(phone)
+                    guard !key.isEmpty, !seen.contains(key) else { continue }
+                    let macName = ContactsService.shared.resolvedName(forPhone: phone, fallback: "")
+                    let nameCandidates = [
+                        macName,
+                        p.fullName ?? "",
+                        p.firstName ?? ""
+                    ].map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
+                    let formatted = p.formattedNumber ?? phone
+                    guard matches(nameCandidates, phone: phone, formatted: formatted) else { continue }
+                    let displayName: String = {
+                        if !q.isEmpty, let matchedName = nameCandidates.first(where: { $0.lowercased().contains(q) }) {
+                            return matchedName
+                        }
+                        return nameCandidates.first ?? formatted
+                    }()
+                    seen.insert(key)
+                    results.append(Contact(
+                        participantId: p.id,
+                        contactId: p.contactId,
+                        name: displayName,
+                        phoneNumber: phone,
+                        formattedNumber: formatted,
+                        avatarHexColor: p.avatarHexColor,
+                        fromMacContacts: false
+                    ))
+                }
+            }
+        }
+        return results
+    }
+
+    public func requestComposerFocus() {
+        composerFocusRequestId &+= 1
     }
 
     public func selectConversation(_ conversation: Conversation) {
@@ -861,6 +985,7 @@ public final class AppState {
             showInThreadSearch = false
         }
         guard let id else { return }
+        requestComposerFocus()
         NotificationService.shared.clearNotifications(forConversation: id)
         Task {
             await loadMessages(for: id, refresh: false)
@@ -1122,14 +1247,12 @@ public final class AppState {
         if replyingTo?.conversationId == conversationId {
             replyingTo = nil
         }
-        draftSaveTasks[conversationId]?.cancel()
-        draftSaveTasks.removeValue(forKey: conversationId)
-        drafts[conversationId] = ""
+        let clearDraftSeq = clearComposerDraft(for: conversationId)
         pendingAttachments[conversationId] = []
         stopOutgoingTyping(conversationId)
 
         if attachments.isEmpty {
-            await sendText(caption, in: conversationId, overrideReplyId: replyId, alreadyClearedDraft: true)
+            await sendText(caption, in: conversationId, overrideReplyId: replyId, alreadyClearedDraft: true, clearedDraftSeq: clearDraftSeq)
             return
         }
 
@@ -1140,7 +1263,7 @@ public final class AppState {
             guard canSendMessages else {
                 pendingAttachments[conversationId, default: []].insert(contentsOf: attachments, at: 0)
                 if !caption.isEmpty && (drafts[conversationId] ?? "").isEmpty {
-                    drafts[conversationId] = caption
+                    updateDraft(caption, for: conversationId)
                 }
                 showToast("Pair Google Messages to send")
                 return
@@ -1154,6 +1277,7 @@ public final class AppState {
             let itemCaption = isLast ? caption : ""
             let itemReply = idx == 0 ? replyId : nil
             let keepFollowUpDraft = !(drafts[conversationId] ?? "").isEmpty
+            let itemDraftSeq: UInt64? = keepFollowUpDraft ? nil : clearDraftSeq
             do {
                 if let data = att.data {
                     let msg = try await api.sendMediaData(
@@ -1163,7 +1287,8 @@ public final class AppState {
                         mimeType: att.mimeType,
                         caption: itemCaption,
                         replyToId: itemReply,
-                        preserveDraft: keepFollowUpDraft
+                        preserveDraft: keepFollowUpDraft,
+                        draftSeq: itemDraftSeq
                     )
                     guard gen == accountGeneration else { return }
                     upsertLocalMessage(msg)
@@ -1173,7 +1298,8 @@ public final class AppState {
                         fileURL: url,
                         caption: itemCaption,
                         replyToId: itemReply,
-                        preserveDraft: keepFollowUpDraft
+                        preserveDraft: keepFollowUpDraft,
+                        draftSeq: itemDraftSeq
                     )
                     guard gen == accountGeneration else { return }
                     upsertLocalMessage(msg)
@@ -1201,7 +1327,8 @@ public final class AppState {
         in conversationId: String? = nil,
         overrideReplyId: String? = nil,
         fromQuickReply: Bool = false,
-        alreadyClearedDraft: Bool = false
+        alreadyClearedDraft: Bool = false,
+        clearedDraftSeq: UInt64? = nil
     ) async {
         guard let api, let convId = conversationId ?? selectedConversationId else { return }
         guard canSendMessages else {
@@ -1217,17 +1344,17 @@ public final class AppState {
         // Resolve reply target and clear composer draft BEFORE awaiting resumeSync so any follow-up draft
         // or reply typed while resuming is never wiped when resumeSync completes.
         let replyId: String?
+        let clearDraftSeq: UInt64?
         if fromQuickReply || alreadyClearedDraft {
             replyId = overrideReplyId
+            clearDraftSeq = fromQuickReply ? nil : clearedDraftSeq
         } else {
             let matchingReply = (replyingTo?.conversationId == convId) ? replyingTo?.id : nil
             replyId = overrideReplyId ?? matchingReply
             if replyingTo?.conversationId == convId {
                 replyingTo = nil
             }
-            draftSaveTasks[convId]?.cancel()
-            draftSaveTasks.removeValue(forKey: convId)
-            drafts[convId] = ""
+            clearDraftSeq = clearComposerDraft(for: convId)
             stopOutgoingTyping(convId)
         }
 
@@ -1237,7 +1364,7 @@ public final class AppState {
             guard canSendMessages else {
                 if !fromQuickReply {
                     if (drafts[convId] ?? "").isEmpty {
-                        drafts[convId] = trimmed
+                        updateDraft(trimmed, for: convId)
                     }
                     showToast("Pair Google Messages to send")
                 }
@@ -1251,14 +1378,15 @@ public final class AppState {
                 conversationId: convId,
                 text: trimmed,
                 replyToId: replyId,
-                preserveDraft: keepDraft
+                preserveDraft: keepDraft,
+                draftSeq: keepDraft ? nil : clearDraftSeq
             )
             guard gen == accountGeneration else { return }
             upsertLocalMessage(msg)
         } catch {
             guard gen == accountGeneration else { return }
             if !fromQuickReply && (drafts[convId] ?? "").isEmpty {
-                drafts[convId] = trimmed
+                updateDraft(trimmed, for: convId)
             }
             showToast("Send failed: \(error.localizedDescription)")
         }
@@ -1590,10 +1718,10 @@ public final class AppState {
             guard gen == accountGeneration else { return nil }
             upsertLocalConversation(conv)
             if let initialDraft, !initialDraft.isEmpty {
-                drafts[conv.id] = initialDraft
+                updateDraft(initialDraft, for: conv.id)
             }
-            selectConversation(conv.id)
             showNewConversationSheet = false
+            selectConversation(conv.id)
             return nil
         } catch {
             guard gen == accountGeneration else { return nil }
@@ -1603,17 +1731,48 @@ public final class AppState {
         }
     }
 
-    public func updateDraft(_ text: String, for conversationId: String) {
-        drafts[conversationId] = text
+    private func nextDraftSeq(for conversationId: String) -> UInt64 {
+        let next = (draftSeqByConversation[conversationId] ?? 0) &+ 1
+        let safeNext: UInt64 = next == 0 ? 1 : next
+        draftSeqByConversation[conversationId] = safeNext
+        return safeNext
+    }
+
+    private func scheduleDraftPersistence(_ text: String, for conversationId: String, seq: UInt64, immediate: Bool) {
         draftSaveTasks[conversationId]?.cancel()
-        draftSaveTasks[conversationId] = Task {
-            try? await Task.sleep(for: .milliseconds(450))
-            if !Task.isCancelled {
-                try? await api?.saveDraft(conversationId: conversationId, text: text)
+        pendingDraftSaves[conversationId] = (text: text, seq: seq)
+        let gen = accountGeneration
+        draftSaveTasks[conversationId] = Task { [weak self] in
+            if !immediate {
+                try? await Task.sleep(for: .milliseconds(450))
+            }
+            guard !Task.isCancelled else { return }
+            guard let self, self.accountGeneration == gen, let client = self.api else { return }
+            do {
+                try await client.saveDraft(conversationId: conversationId, text: text, seq: seq)
+                if self.accountGeneration == gen, self.pendingDraftSaves[conversationId]?.seq == seq {
+                    self.pendingDraftSaves.removeValue(forKey: conversationId)
+                }
+            } catch {
+                // Keep pendingDraftSaves entry so shutdown() or a subsequent edit/send retries cleanly
             }
         }
+    }
+
+    private func clearComposerDraft(for conversationId: String) -> UInt64 {
+        let seq = nextDraftSeq(for: conversationId)
+        drafts[conversationId] = ""
+        scheduleDraftPersistence("", for: conversationId, seq: seq, immediate: true)
+        return seq
+    }
+
+    public func updateDraft(_ text: String, for conversationId: String) {
+        let seq = nextDraftSeq(for: conversationId)
+        drafts[conversationId] = text
+        let isEmpty = text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        scheduleDraftPersistence(isEmpty ? "" : text, for: conversationId, seq: seq, immediate: isEmpty)
         if sendTypingIndicators {
-            if !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            if !isEmpty {
                 sendOutgoingTyping(conversationId)
             } else {
                 stopOutgoingTyping(conversationId)
@@ -1923,7 +2082,7 @@ public final class AppState {
                 if !targetDigits.isEmpty,
                    let existing = conversations.first(where: { !$0.isGroupChat && PhoneNormalizer.digitsOnly($0.primaryPhoneNumber ?? "") == targetDigits }) {
                     if let bodyText, !bodyText.isEmpty {
-                        drafts[existing.id] = bodyText
+                        updateDraft(bodyText, for: existing.id)
                     }
                     selectConversation(existing.id)
                 } else {
