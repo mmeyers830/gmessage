@@ -15,6 +15,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/google/uuid"
@@ -35,9 +36,14 @@ type Engine struct {
 
 	mu                 sync.RWMutex
 	client             *libgm.Client
+	clientConnectMu    *sync.Mutex
+	clientCtx          context.Context
 	clientCancel       context.CancelFunc
 	state              protocol.ConnectionState
-	syncing            bool
+	fullSyncRunning    bool
+	fullSyncClient     *libgm.Client
+	fullSyncSessionCtx context.Context
+	phoneSyncing       bool
 	phoneBatteryLow    bool
 	phoneConnection    string
 	rcsEnabled         bool
@@ -46,15 +52,29 @@ type Engine struct {
 	simCards           []protocol.SIMInfo
 	rawSIMCards        []*gmproto.SIMCard
 	fullMediaRequested map[string]struct{}
+	inFlightSends      map[string]string
+	liveRecentMsgs     map[string]time.Time
+	liveRecentConvs    map[string]time.Time
 	activePairing      *protocol.PairingStatus
 	pairingCancel      context.CancelFunc
 	pairingSession     *libgm.PairingSession
+	pairingGen         uint64
+	sessionGen         uint64
+	accountGen         uint64
+	reconnectGen       uint64
+	prePairingState    protocol.ConnectionState
 	takeoverCount      int
 	lastTakeover       time.Time
 	autoReactivate     bool
 	reconnectScheduled bool
+	reconnectAttempts  int
 	paused             bool
 	pauseReason        string
+	readyCh            chan struct{}
+
+	outboxMu      sync.Mutex
+	outboxClaimMu sync.Mutex
+	sessionSaveMu sync.Mutex
 
 	// Event fan-out for SSE subscribers
 	subMu       sync.RWMutex
@@ -67,15 +87,19 @@ type Engine struct {
 func New(st *store.Store, logger zerolog.Logger) *Engine {
 	ctx, cancel := context.WithCancel(context.Background())
 	e := &Engine{
-		store:          st,
-		logger:         logger,
-		state:          protocol.StateUnpaired,
+		store:              st,
+		logger:             logger,
+		state:              protocol.StateUnpaired,
 		autoReactivate:     true,
 		fullMediaRequested: make(map[string]struct{}),
+		inFlightSends:      make(map[string]string),
+		liveRecentMsgs:     make(map[string]time.Time),
+		liveRecentConvs:    make(map[string]time.Time),
 		subscribers:        make(map[chan protocol.Event]struct{}),
-		ctx:            ctx,
-		cancel:         cancel,
+		ctx:                ctx,
+		cancel:             cancel,
 	}
+	_ = st.MarkInterruptedSendingAsFailed()
 	go e.outboxWorker()
 	go e.periodicSyncWorker()
 	return e
@@ -84,9 +108,12 @@ func New(st *store.Store, logger zerolog.Logger) *Engine {
 func (e *Engine) Close() {
 	e.mu.RLock()
 	c := e.client
+	canSave := c != nil && c.AuthData != nil && c.IsLoggedIn() &&
+		e.state != protocol.StateUnpaired && e.state != protocol.StatePairing &&
+		e.state != protocol.StateAuthExpired && e.state != protocol.StatePaused
 	e.mu.RUnlock()
-	if c != nil && c.AuthData != nil && c.IsLoggedIn() {
-		_ = e.saveSession(c.AuthData)
+	if canSave {
+		_ = e.saveSessionForClient(c)
 	}
 	e.cancel()
 	e.mu.Lock()
@@ -114,8 +141,31 @@ func (e *Engine) newClientContextLocked() context.Context {
 		e.clientCancel()
 	}
 	cCtx, cCancel := context.WithCancel(e.logger.WithContext(e.ctx))
+	e.clientCtx = cCtx
 	e.clientCancel = cCancel
 	return cCtx
+}
+
+func (e *Engine) isClientActive(c *libgm.Client, ctx context.Context) bool {
+	if c == nil || ctx.Err() != nil {
+		return false
+	}
+	e.mu.RLock()
+	active := e.client == c && !e.paused
+	e.mu.RUnlock()
+	return active
+}
+
+// isClientRetired reports whether c is no longer the active client (replaced, unpaired, or paused).
+// Unlike isClientActive, this stays false when c is still active and only an older clientCtx was superseded.
+func (e *Engine) isClientRetired(c *libgm.Client) bool {
+	if c == nil {
+		return true
+	}
+	e.mu.RLock()
+	retired := e.client != c || e.paused
+	e.mu.RUnlock()
+	return retired
 }
 
 func (e *Engine) Store() *store.Store {
@@ -171,17 +221,21 @@ func (e *Engine) hasSavedSession() bool {
 func (e *Engine) Status() protocol.StatusResponse {
 	e.mu.RLock()
 	paired := (e.client != nil && e.client.IsLoggedIn()) || (e.paused && e.hasSavedSession())
+	if e.state == protocol.StateAuthExpired || e.state == protocol.StateUnpaired || e.state == protocol.StatePairing {
+		paired = false
+	}
 	connected := !e.paused && (e.state == protocol.StateConnected || (e.client != nil && e.client.IsConnected()))
 	st := protocol.StatusResponse{
 		State:           e.state,
 		Paired:          paired,
 		Connected:       connected,
-		Syncing:         e.syncing,
+		Syncing:         e.fullSyncRunning || e.phoneSyncing,
 		PhoneBatteryLow: e.phoneBatteryLow,
 		PhoneConnection: e.phoneConnection,
 		RCSEnabled:      e.rcsEnabled,
 		StatusMessage:   e.statusMessage,
 		LastSyncAt:      e.lastSyncAt,
+		AccountGen:      e.accountGen,
 		SIMCards:        append([]protocol.SIMInfo(nil), e.simCards...),
 	}
 	if e.activePairing != nil {
@@ -205,22 +259,326 @@ func (e *Engine) saveSession(auth *libgm.AuthData) error {
 	if auth == nil {
 		return nil
 	}
+	// AuthData.MarshalJSON acquires auth.CookiesLock.RLock() internally; do NOT take it here (recursive RLock deadlocks in Go).
 	data, err := json.MarshalIndent(auth, "", "  ")
 	if err != nil {
 		return err
 	}
-	// Keep a backup of the previous valid session file before atomic replacement
+	e.sessionSaveMu.Lock()
+	defer e.sessionSaveMu.Unlock()
+	// Keep an atomic backup of the previous valid session file before atomic replacement
 	if existing, err := os.ReadFile(e.sessionPath()); err == nil && len(existing) > 0 {
-		_ = os.WriteFile(e.sessionPath()+".bak", existing, 0o600)
+		_ = atomicWriteFile(e.sessionPath()+".bak", existing, 0o600)
 	}
-	tmp := e.sessionPath() + ".tmp"
-	if err := os.WriteFile(tmp, data, 0o600); err != nil {
+	return atomicWriteFile(e.sessionPath(), data, 0o600)
+}
+
+// saveSessionForClient serializes session persistence against Unpair/CancelPairing file deletion
+// and refuses to write if c is no longer the active client (preventing session resurrection).
+func (e *Engine) saveSessionForClient(c *libgm.Client) error {
+	if c == nil || c.AuthData == nil {
+		return nil
+	}
+	data, err := json.MarshalIndent(c.AuthData, "", "  ")
+	if err != nil {
 		return err
 	}
-	return os.Rename(tmp, e.sessionPath())
+	e.sessionSaveMu.Lock()
+	defer e.sessionSaveMu.Unlock()
+	e.mu.RLock()
+	active := e.client == c && e.state != protocol.StateUnpaired && e.state != protocol.StatePairing && e.state != protocol.StateAuthExpired
+	e.mu.RUnlock()
+	if !active {
+		return nil
+	}
+	if existing, err := os.ReadFile(e.sessionPath()); err == nil && len(existing) > 0 {
+		_ = atomicWriteFile(e.sessionPath()+".bak", existing, 0o600)
+	}
+	return atomicWriteFile(e.sessionPath(), data, 0o600)
+}
+
+// replaceSessionBytesLocked writes a newly paired account's session while the caller holds e.sessionSaveMu,
+// removing any stale backup file from a previous account without copying it into session.json.bak.
+func (e *Engine) replaceSessionBytesLocked(data []byte) error {
+	if len(data) == 0 {
+		return nil
+	}
+	_ = os.Remove(e.sessionPath() + ".bak")
+	_ = os.Remove(e.sessionPath() + ".tmp")
+	return atomicWriteFile(e.sessionPath(), data, 0o600)
+}
+
+func (e *Engine) saveSessionIfGen(auth *libgm.AuthData, gen uint64, expectedState protocol.ConnectionState) error {
+	if auth == nil {
+		return nil
+	}
+	data, err := json.MarshalIndent(auth, "", "  ")
+	if err != nil {
+		return err
+	}
+	e.sessionSaveMu.Lock()
+	defer e.sessionSaveMu.Unlock()
+	e.mu.RLock()
+	ok := e.sessionGen == gen && e.state == expectedState
+	e.mu.RUnlock()
+	if !ok {
+		return nil
+	}
+	if existing, err := os.ReadFile(e.sessionPath()); err == nil && len(existing) > 0 {
+		_ = atomicWriteFile(e.sessionPath()+".bak", existing, 0o600)
+	}
+	return atomicWriteFile(e.sessionPath(), data, 0o600)
+}
+
+func (e *Engine) resetAccountStateLocked() {
+	e.accountGen++
+	e.phoneSyncing = false
+	e.fullSyncRunning = false
+	e.fullSyncClient = nil
+	e.fullSyncSessionCtx = nil
+	e.phoneBatteryLow = false
+	e.phoneConnection = ""
+	e.rcsEnabled = false
+	e.lastSyncAt = 0
+	e.simCards = nil
+	e.rawSIMCards = nil
+	e.takeoverCount = 0
+	e.reconnectGen++
+	e.reconnectScheduled = false
+	e.reconnectAttempts = 0
+	e.prePairingState = ""
+	e.fullMediaRequested = make(map[string]struct{})
+	e.inFlightSends = make(map[string]string)
+	e.liveRecentMsgs = make(map[string]time.Time)
+	e.liveRecentConvs = make(map[string]time.Time)
+}
+
+// restoreOrFailPairingLocked transitions out of StatePairing after a failed, timed-out, or cancelled
+// pairing attempt without bouncing StateAuthExpired or desyncing from a valid saved session on disk.
+func (e *Engine) restoreOrFailPairingLocked(fallbackMsg string) (uint64, bool) {
+	prev := e.prePairingState
+	e.prePairingState = ""
+	if prev == protocol.StateAuthExpired {
+		e.state = protocol.StateAuthExpired
+		e.statusMessage = fallbackMsg
+		return 0, false
+	}
+	if prev != "" && prev != protocol.StateUnpaired && e.hasSavedSession() {
+		e.sessionGen++
+		e.state = protocol.StateConnecting
+		e.statusMessage = "Restoring previous session…"
+		return e.sessionGen, true
+	}
+	e.state = protocol.StateUnpaired
+	e.statusMessage = fallbackMsg
+	return 0, false
+}
+
+func (e *Engine) closeReadyChLocked() {
+	if e.readyCh != nil {
+		select {
+		case <-e.readyCh:
+		default:
+			close(e.readyCh)
+		}
+	}
+}
+
+func (e *Engine) connectMutexForClient(c *libgm.Client) *sync.Mutex {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.client != c || e.paused {
+		return nil
+	}
+	if e.clientConnectMu == nil {
+		e.clientConnectMu = &sync.Mutex{}
+	}
+	return e.clientConnectMu
+}
+
+// connectClient and reconnectClient serialize libgm's Connect/Reconnect calls per client so a
+// superseded caller never overwrites a newer attempt's long-poll on the same client, a stalled old
+// client never blocks a new client, and c.Disconnect() only runs when c was retired (not superseded ctx).
+func (e *Engine) connectClient(c *libgm.Client, clientCtx context.Context) error {
+	mu := e.connectMutexForClient(c)
+	if mu == nil {
+		if e.isClientRetired(c) {
+			c.Disconnect()
+		}
+		return context.Canceled
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if !e.isClientActive(c, clientCtx) {
+		if e.isClientRetired(c) {
+			c.Disconnect()
+		}
+		return context.Canceled
+	}
+	err := c.Connect(clientCtx)
+	if !e.isClientActive(c, clientCtx) {
+		if e.isClientRetired(c) {
+			c.Disconnect()
+		}
+		return context.Canceled
+	}
+	return err
+}
+
+func (e *Engine) reconnectClient(c *libgm.Client, clientCtx context.Context) error {
+	mu := e.connectMutexForClient(c)
+	if mu == nil {
+		if e.isClientRetired(c) {
+			c.Disconnect()
+		}
+		return context.Canceled
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if !e.isClientActive(c, clientCtx) {
+		if e.isClientRetired(c) {
+			c.Disconnect()
+		}
+		return context.Canceled
+	}
+	err := c.Reconnect(clientCtx)
+	if !e.isClientActive(c, clientCtx) {
+		if e.isClientRetired(c) {
+			c.Disconnect()
+		}
+		return context.Canceled
+	}
+	return err
+}
+
+func (e *Engine) markSendInFlight(tmpID, convID string) {
+	if tmpID == "" {
+		return
+	}
+	e.mu.Lock()
+	e.inFlightSends[tmpID] = convID
+	e.mu.Unlock()
+}
+
+func (e *Engine) clearSendInFlight(tmpID string) {
+	if tmpID == "" {
+		return
+	}
+	e.mu.Lock()
+	delete(e.inFlightSends, tmpID)
+	e.mu.Unlock()
+}
+
+func (e *Engine) isSendInFlight(tmpID string) bool {
+	if tmpID == "" {
+		return false
+	}
+	e.mu.RLock()
+	_, ok := e.inFlightSends[tmpID]
+	e.mu.RUnlock()
+	return ok
+}
+
+func (e *Engine) currentAccountGen() uint64 {
+	e.mu.RLock()
+	g := e.accountGen
+	e.mu.RUnlock()
+	return g
+}
+
+func (e *Engine) recordLiveMessage(id string) {
+	if id == "" {
+		return
+	}
+	now := time.Now()
+	e.mu.Lock()
+	e.liveRecentMsgs[id] = now
+	if len(e.liveRecentMsgs) > 512 {
+		cutoff := now.Add(-5 * time.Minute)
+		for k, ts := range e.liveRecentMsgs {
+			if ts.Before(cutoff) {
+				delete(e.liveRecentMsgs, k)
+			}
+		}
+	}
+	e.mu.Unlock()
+}
+
+func (e *Engine) liveMessagesSince(since time.Time) []string {
+	e.mu.RLock()
+	var ids []string
+	for k, ts := range e.liveRecentMsgs {
+		if !ts.Before(since) {
+			ids = append(ids, k)
+		}
+	}
+	e.mu.RUnlock()
+	return ids
+}
+
+func (e *Engine) recordLiveConversation(id string) {
+	if id == "" {
+		return
+	}
+	now := time.Now()
+	e.mu.Lock()
+	e.liveRecentConvs[id] = now
+	if len(e.liveRecentConvs) > 256 {
+		cutoff := now.Add(-5 * time.Minute)
+		for k, ts := range e.liveRecentConvs {
+			if ts.Before(cutoff) {
+				delete(e.liveRecentConvs, k)
+			}
+		}
+	}
+	e.mu.Unlock()
+}
+
+func (e *Engine) liveConversationsSince(since time.Time) []string {
+	e.mu.RLock()
+	var ids []string
+	for k, ts := range e.liveRecentConvs {
+		if !ts.Before(since) {
+			ids = append(ids, k)
+		}
+	}
+	e.mu.RUnlock()
+	return ids
+}
+
+func (e *Engine) snapshotInFlightSends() map[string]struct{} {
+	e.mu.RLock()
+	cp := make(map[string]struct{}, len(e.inFlightSends))
+	for k := range e.inFlightSends {
+		cp[k] = struct{}{}
+	}
+	e.mu.RUnlock()
+	return cp
+}
+
+func (e *Engine) snapshotInFlightConversations() []string {
+	e.mu.RLock()
+	var convs []string
+	for _, convID := range e.inFlightSends {
+		if convID != "" {
+			convs = append(convs, convID)
+		}
+	}
+	e.mu.RUnlock()
+	return convs
+}
+
+func (e *Engine) removeSessionFiles() {
+	e.sessionSaveMu.Lock()
+	defer e.sessionSaveMu.Unlock()
+	_ = os.Remove(e.sessionPath())
+	_ = os.Remove(e.sessionPath() + ".bak")
+	_ = os.Remove(e.sessionPath() + ".tmp")
 }
 
 func (e *Engine) loadSession() (*libgm.AuthData, error) {
+	e.sessionSaveMu.Lock()
+	defer e.sessionSaveMu.Unlock()
 	data, err := os.ReadFile(e.sessionPath())
 	if err != nil {
 		if backup, bErr := os.ReadFile(e.sessionPath() + ".bak"); bErr == nil && len(backup) > 0 {
@@ -243,31 +601,71 @@ func (e *Engine) loadSession() (*libgm.AuthData, error) {
 
 // Start attempts to restore a saved Google Messages session on startup.
 func (e *Engine) Start() error {
+	return e.startGuarded(false, 0)
+}
+
+func (e *Engine) startIfSessionGen(expectedGen uint64) error {
+	return e.startGuarded(true, expectedGen)
+}
+
+func (e *Engine) startGuarded(checkGen bool, expectedGen uint64) error {
 	auth, err := e.loadSession()
 	if err != nil {
-		if os.IsNotExist(err) {
-			e.setState(protocol.StateUnpaired, "Not paired with Google Messages")
+		e.mu.Lock()
+		if checkGen && e.sessionGen != expectedGen {
+			e.mu.Unlock()
 			return nil
 		}
-		e.logger.Warn().Err(err).Msg("Failed to load saved session")
-		e.setState(protocol.StateUnpaired, "Saved session could not be loaded")
+		if os.IsNotExist(err) {
+			e.state = protocol.StateUnpaired
+			e.statusMessage = "Not paired with Google Messages"
+		} else {
+			e.logger.Warn().Err(err).Msg("Failed to load saved session")
+			e.state = protocol.StateUnpaired
+			e.statusMessage = "Saved session could not be loaded"
+		}
+		e.closeReadyChLocked()
+		e.mu.Unlock()
+		e.broadcastStatus()
 		return nil
 	}
-	return e.connectWithAuth(auth)
+	return e.connectWithAuthGuarded(auth, checkGen, expectedGen)
 }
 
 func (e *Engine) connectWithAuth(auth *libgm.AuthData) error {
+	return e.connectWithAuthGuarded(auth, false, 0)
+}
+
+func (e *Engine) connectWithAuthGuarded(auth *libgm.AuthData, checkGen bool, expectedGen uint64) error {
 	e.mu.Lock()
+	if checkGen && (e.sessionGen != expectedGen || e.paused || e.state == protocol.StateUnpaired || e.state == protocol.StatePairing || e.state == protocol.StateAuthExpired) {
+		e.mu.Unlock()
+		return nil
+	}
+	e.sessionGen++
+	e.reconnectGen++
+	e.reconnectScheduled = false
 	e.paused = false
 	e.pauseReason = ""
 	if e.client != nil {
 		e.client.Disconnect()
 	}
 	clientCtx := e.newClientContextLocked()
-	c := libgm.NewClient(auth, nil, e.logger, exhttp.ClientSettings{})
+	c := libgm.NewClient(auth, nil, e.logger, exhttp.SensibleClientSettings)
 	c.BrowserDetails = defaultBrowserDetails()
-	c.SetEventHandler(e.handleEvent)
+	var retiredDisconnectOnce sync.Once
+	c.SetEventHandler(func(rawEvt any) {
+		if e.isClientRetired(c) {
+			// Self-healing teardown if c.Disconnect() raced ahead of libgm's go c.doLongPoll() listenID++
+			retiredDisconnectOnce.Do(func() { go c.Disconnect() })
+			return
+		}
+		e.handleClientEvent(c, rawEvt)
+	})
 	e.client = c
+	e.clientConnectMu = &sync.Mutex{}
+	e.closeReadyChLocked()
+	e.readyCh = make(chan struct{})
 	e.state = protocol.StateConnecting
 	e.statusMessage = "Connecting to Google Messages…"
 	e.mu.Unlock()
@@ -276,38 +674,63 @@ func (e *Engine) connectWithAuth(auth *libgm.AuthData) error {
 	go func() {
 		// Refresh cookies/config best-effort without failing connection if temporarily offline
 		cfgCtx, cfgCancel := context.WithTimeout(clientCtx, 15*time.Second)
-		if err := c.FetchConfig(cfgCtx); err == nil {
-			_ = e.saveSession(c.AuthData)
+		if err := c.FetchConfig(cfgCtx); err == nil && e.isClientActive(c, clientCtx) {
+			_ = e.saveSessionForClient(c)
 		}
 		cfgCancel()
 
+		if !e.isClientActive(c, clientCtx) {
+			if e.isClientRetired(c) {
+				c.Disconnect()
+			}
+			return
+		}
+
 		// IMPORTANT: c.Connect retains the passed context for the lifetime of the long-polling loop.
 		// Never pass a short-lived timeout context here!
-		if err := c.Connect(clientCtx); err != nil {
-			e.mu.RLock()
-			isPaused := e.paused
-			e.mu.RUnlock()
-			if isPaused {
+		if err := e.connectClient(c, clientCtx); err != nil {
+			if !e.isClientActive(c, clientCtx) {
 				return
 			}
 			e.logger.Error().Err(err).Msg("Failed to connect libgm client")
-			if errors.Is(err, events.ErrInvalidCredentials) {
-				e.setState(protocol.StateAuthExpired, "Google session expired — please sign in again")
+			if isAuthExpiredError(err) {
+				e.setStateIfActiveClient(c, protocol.StateAuthExpired, "Google session expired — please sign in again")
 				return
 			}
-			e.setState(protocol.StateReconnecting, "Connection failed, retrying…")
-			e.scheduleReconnect(3 * time.Second)
-		} else {
-			_ = e.saveSession(c.AuthData)
+			if e.setStateIfActiveClient(c, protocol.StateReconnecting, "Connection failed, retrying…") {
+				e.scheduleReconnect(3 * time.Second)
+			}
+		} else if e.isClientActive(c, clientCtx) {
+			_ = e.saveSessionForClient(c)
 		}
 	}()
 	return nil
+}
+
+func isAuthExpiredError(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, events.ErrInvalidCredentials) || errors.Is(err, events.ErrRequestedEntityNotFound) {
+		return true
+	}
+	var httpErr events.HTTPError
+	if errors.As(err, &httpErr) && httpErr.Resp != nil {
+		code := httpErr.Resp.StatusCode
+		if code == http.StatusUnauthorized || code == http.StatusForbidden || code == http.StatusNotFound {
+			return true
+		}
+	}
+	return false
 }
 
 func (e *Engine) setState(state protocol.ConnectionState, msg string) {
 	e.mu.Lock()
 	e.state = state
 	e.statusMessage = msg
+	if state == protocol.StateConnected || isInactiveStateLocked(state) {
+		e.closeReadyChLocked()
+	}
 	e.mu.Unlock()
 	e.broadcastStatus()
 }
@@ -332,13 +755,25 @@ func (e *Engine) StartGaiaPairing(req protocol.GaiaPairRequest) (*protocol.Pairi
 		return nil, errors.New("Google session cookies are required")
 	}
 
-	e.CancelPairing()
-
 	e.mu.Lock()
-	if e.client != nil {
-		e.client.Disconnect()
-		e.client = nil
+	if e.state != protocol.StatePairing {
+		e.prePairingState = e.state
 	}
+	prevPairing := e.detachPairingLocked()
+	prevClient := e.client
+	e.client = nil
+	e.clientConnectMu = nil
+	prevClientCancel := e.clientCancel
+	e.clientCancel = nil
+	e.clientCtx = nil
+	e.sessionGen++
+	e.reconnectGen++
+	e.reconnectScheduled = false
+	e.paused = false
+	e.pauseReason = ""
+	e.closeReadyChLocked()
+	e.pairingGen++
+	myGen := e.pairingGen
 	pairCtx, pairCancel := context.WithTimeout(e.ctx, 3*time.Minute)
 	e.pairingCancel = pairCancel
 	e.state = protocol.StatePairing
@@ -350,10 +785,19 @@ func (e *Engine) StartGaiaPairing(req protocol.GaiaPairRequest) (*protocol.Pairi
 	}
 	e.activePairing = psStatus
 	e.mu.Unlock()
+	cleanupDetachedPairing(prevPairing)
+	if prevClientCancel != nil {
+		prevClientCancel()
+	}
+	if prevClient != nil && prevClient != prevPairing.client {
+		prevClient.Disconnect()
+	}
 	e.broadcastStatus()
 
 	auth := libgm.NewAuthData()
 	auth.SetCookies(cookies)
+	// Pass engine-lifetime bgCtx to libgm's StartGaiaPairing so cancelling pairCtx never causes libgm's
+	// doLongPoll retry loop to deadlock longPollConnectWait.Wait(); c.Disconnect() / c.Reconnect() close it cleanly.
 	bgCtx := e.logger.WithContext(e.ctx)
 	logPairCtx := e.logger.WithContext(pairCtx)
 
@@ -371,23 +815,36 @@ func (e *Engine) StartGaiaPairing(req protocol.GaiaPairRequest) (*protocol.Pairi
 			auth = libgm.NewAuthData()
 			auth.SetCookies(cookies)
 		}
-		c = libgm.NewClient(auth, nil, e.logger, exhttp.ClientSettings{})
-		c.BrowserDetails = defaultBrowserDetails()
-		c.GaiaHackyDeviceSwitcher = attempt
-		c.SetEventHandler(e.handleEvent)
+		attemptClient := libgm.NewClient(auth, nil, e.logger, exhttp.SensibleClientSettings)
+		attemptClient.BrowserDetails = defaultBrowserDetails()
+		attemptClient.GaiaHackyDeviceSwitcher = attempt
+		var retiredDisconnectOnce sync.Once
+		var abandoned atomic.Bool
+		attemptClient.SetEventHandler(func(rawEvt any) {
+			e.mu.RLock()
+			retired := abandoned.Load() || e.paused || (e.client != attemptClient && (e.state != protocol.StatePairing || e.pairingGen != myGen))
+			e.mu.RUnlock()
+			if retired {
+				retiredDisconnectOnce.Do(func() { go attemptClient.Disconnect() })
+				return
+			}
+			e.handleClientEvent(attemptClient, rawEvt)
+		})
+		c = attemptClient
 
-		if cfgErr := c.FetchConfig(logPairCtx); cfgErr != nil {
+		if cfgErr := attemptClient.FetchConfig(logPairCtx); cfgErr != nil {
 			e.logger.Warn().Err(cfgErr).Int("attempt", attempt).Msg("FetchConfig before gaia pairing failed")
 		} else {
-			e.logger.Info().Str("email", c.Config.GetDeviceInfo().GetEmail()).Msg("FetchConfig succeeded for gaia pairing")
+			e.logger.Info().Str("email", attemptClient.Config.GetDeviceInfo().GetEmail()).Msg("FetchConfig succeeded for gaia pairing")
 		}
 
-		emoji, ps, err = c.StartGaiaPairing(logPairCtx, bgCtx)
+		emoji, ps, err = attemptClient.StartGaiaPairing(logPairCtx, bgCtx)
 		if err == nil {
 			break
 		}
 		e.logger.Warn().Err(err).Int("attempt", attempt).Msg("StartGaiaPairing attempt failed")
-		c.Disconnect()
+		abandoned.Store(true)
+		attemptClient.Disconnect()
 		if !strings.Contains(err.Error(), "UNKNOWN_DO_NOT_USE") || pairCtx.Err() != nil {
 			break
 		}
@@ -397,22 +854,44 @@ func (e *Engine) StartGaiaPairing(req protocol.GaiaPairRequest) (*protocol.Pairi
 	if err != nil {
 		pairCancel()
 		friendly := friendlyPairingError(err)
+		var restoreGen uint64
+		shouldRestore := false
 		e.mu.Lock()
-		e.activePairing = &protocol.PairingStatus{
-			Mode:  "gaia",
-			Stage: "failed",
-			Error: friendly,
+		isCurrent := e.pairingGen == myGen
+		if isCurrent {
+			e.pairingCancel = nil
+			e.activePairing = &protocol.PairingStatus{
+				Mode:  "gaia",
+				Stage: "failed",
+				Error: friendly,
+			}
+			restoreGen, shouldRestore = e.restoreOrFailPairingLocked(friendly)
 		}
-		e.state = protocol.StateUnpaired
-		e.statusMessage = friendly
 		e.mu.Unlock()
-		e.broadcastStatus()
+		if isCurrent {
+			e.broadcastStatus()
+			if shouldRestore {
+				go func() { _ = e.startIfSessionGen(restoreGen) }()
+			}
+		}
 		return nil, errors.New(friendly)
 	}
 
 	emojiURL := libgm.GetEmojiSVG(emoji)
 	e.mu.Lock()
+	if e.pairingGen != myGen {
+		e.mu.Unlock()
+		pairCancel()
+		go func() {
+			ctx, cxl := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cxl()
+			_ = c.CancelGaiaPairing(ctx, ps)
+			c.Disconnect()
+		}()
+		return nil, context.Canceled
+	}
 	e.client = c
+	e.clientConnectMu = &sync.Mutex{}
 	e.pairingSession = ps
 	e.activePairing = &protocol.PairingStatus{
 		Mode:      "gaia",
@@ -435,55 +914,110 @@ func (e *Engine) StartGaiaPairing(req protocol.GaiaPairRequest) (*protocol.Pairi
 		if err != nil {
 			e.logger.Warn().Err(err).Msg("FinishGaiaPairing failed")
 			friendly := friendlyPairingError(err)
+			var restoreGen uint64
+			shouldRestore := false
 			e.mu.Lock()
-			stage := "failed"
-			if errors.Is(err, context.Canceled) {
-				stage = "cancelled"
+			isCurrent := e.pairingGen == myGen && e.client == c
+			var stCopy protocol.PairingStatus
+			if isCurrent {
+				stage := "failed"
+				if errors.Is(err, context.Canceled) {
+					stage = "cancelled"
+				}
+				e.activePairing = &protocol.PairingStatus{
+					Mode:  "gaia",
+					Stage: stage,
+					Error: friendly,
+				}
+				e.pairingSession = nil
+				e.client = nil
+				e.clientConnectMu = nil
+				restoreGen, shouldRestore = e.restoreOrFailPairingLocked(friendly)
+				stCopy = *e.activePairing
 			}
-			e.activePairing = &protocol.PairingStatus{
-				Mode:  "gaia",
-				Stage: stage,
-				Error: friendly,
-			}
-			e.state = protocol.StateUnpaired
-			e.statusMessage = friendly
-			e.pairingSession = nil
-			stCopy := *e.activePairing
 			e.mu.Unlock()
 			c.Disconnect()
-			e.broadcast(protocol.Event{Type: "pairing", Timestamp: protocol.NowMs(), Pairing: &stCopy})
-			e.broadcastStatus()
+			if isCurrent {
+				e.broadcast(protocol.Event{Type: "pairing", Timestamp: protocol.NowMs(), Pairing: &stCopy})
+				e.broadcastStatus()
+				if shouldRestore {
+					go func() { _ = e.startIfSessionGen(restoreGen) }()
+				}
+			}
 			return
 		}
 
-		// Clear any stale cached data before syncing newly paired account
-		_ = e.store.ClearAll()
-		if err := e.saveSession(c.AuthData); err != nil {
-			e.logger.Error().Err(err).Msg("Failed to persist auth session")
+		// Marshal the new account's AuthData outside engine locks, then atomically transition state,
+		// replace session.json (deleting any previous account's .bak), and wipe the store under
+		// outboxClaimMu -> sessionSaveMu -> e.mu so neither Pause()/Resume() nor CancelPairing() can race.
+		var sessionData []byte
+		var marshalErr error
+		if c.AuthData != nil {
+			sessionData, marshalErr = json.MarshalIndent(c.AuthData, "", "  ")
 		}
-
+		e.outboxClaimMu.Lock()
+		e.sessionSaveMu.Lock()
 		e.mu.Lock()
+		if e.pairingGen != myGen || e.client != c {
+			e.mu.Unlock()
+			e.sessionSaveMu.Unlock()
+			e.outboxClaimMu.Unlock()
+			c.Disconnect()
+			return
+		}
 		e.pairingSession = nil
+		e.pairingCancel = nil
+		e.resetAccountStateLocked()
 		e.activePairing = &protocol.PairingStatus{
 			Mode:  "gaia",
 			Stage: "paired",
 		}
 		e.state = protocol.StateConnecting
 		e.statusMessage = "Paired! Syncing your messages…"
+		e.readyCh = make(chan struct{})
 		clientCtx := e.newClientContextLocked()
 		stCopy := *e.activePairing
 		e.mu.Unlock()
 
+		if marshalErr != nil {
+			e.logger.Error().Err(marshalErr).Msg("Failed to marshal auth session")
+		} else if err := e.replaceSessionBytesLocked(sessionData); err != nil {
+			e.logger.Error().Err(err).Msg("Failed to persist auth session")
+		}
+		e.sessionSaveMu.Unlock()
+
+		// Clear any stale cached data before syncing newly paired account
+		_ = e.store.ClearAll()
+		e.outboxClaimMu.Unlock()
+
+		// Start authenticated long-poll via reconnectClient (which closes the pairing stream and
+		// disconnects c ONLY if Pause()/Unpair()/re-pair retired c) BEFORE broadcasting "paired".
+		if e.isClientRetired(c) {
+			c.Disconnect()
+			return
+		}
+		var reconnectErr error
+		if e.isClientActive(c, clientCtx) {
+			reconnectErr = e.reconnectClient(c, clientCtx)
+			if e.isClientRetired(c) {
+				return
+			}
+		}
+
 		e.broadcast(protocol.Event{Type: "pairing", Timestamp: protocol.NowMs(), Pairing: &stCopy})
 		e.broadcastStatus()
 
-		// IMPORTANT: c.Connect uses clientCtx for the entire long-poll lifetime.
-		if err := c.Connect(clientCtx); err != nil {
-			e.logger.Error().Err(err).Msg("Connect after gaia pairing failed")
-			e.setState(protocol.StateReconnecting, "Paired — connecting to phone…")
-			e.scheduleReconnect(2 * time.Second)
-		} else {
-			_ = e.saveSession(c.AuthData)
+		if reconnectErr != nil && !errors.Is(reconnectErr, context.Canceled) {
+			e.logger.Error().Err(reconnectErr).Msg("Reconnect after gaia pairing failed")
+			if isAuthExpiredError(reconnectErr) {
+				e.setStateIfActiveClient(c, protocol.StateAuthExpired, "Google session expired — please sign in again")
+				return
+			}
+			if e.setStateIfActiveClient(c, protocol.StateReconnecting, "Paired — connecting to phone…") {
+				e.scheduleReconnect(2 * time.Second)
+			}
+		} else if e.isClientActive(c, clientCtx) {
+			_ = e.saveSessionForClient(c)
 		}
 	}()
 
@@ -491,29 +1025,96 @@ func (e *Engine) StartGaiaPairing(req protocol.GaiaPairRequest) (*protocol.Pairi
 }
 
 func (e *Engine) StartQRPairing() (*protocol.PairingStatus, error) {
-	e.CancelPairing()
-
 	e.mu.Lock()
-	if e.client != nil {
-		e.client.Disconnect()
-		e.client = nil
+	if e.state != protocol.StatePairing {
+		e.prePairingState = e.state
 	}
+	prevPairing := e.detachPairingLocked()
+	prevClient := e.client
+	e.client = nil
+	e.clientConnectMu = nil
+	e.sessionGen++
+	e.reconnectGen++
+	e.reconnectScheduled = false
+	e.paused = false
+	e.pauseReason = ""
+	e.closeReadyChLocked()
+	e.pairingGen++
+	myGen := e.pairingGen
+	clientCtx := e.newClientContextLocked()
 	pairCtx, pairCancel := context.WithTimeout(e.ctx, 3*time.Minute)
 	e.pairingCancel = pairCancel
 	e.state = protocol.StatePairing
 	e.statusMessage = "Generating QR code…"
+	e.activePairing = &protocol.PairingStatus{
+		Mode:      "qr",
+		Stage:     "starting",
+		StartedAt: protocol.NowMs(),
+	}
 	e.mu.Unlock()
+	cleanupDetachedPairing(prevPairing)
+	if prevClient != nil && prevClient != prevPairing.client {
+		prevClient.Disconnect()
+	}
+	e.broadcastStatus()
 
 	auth := libgm.NewAuthData()
-	c := libgm.NewClient(auth, nil, e.logger, exhttp.ClientSettings{})
-	c.SetEventHandler(e.handleEvent)
+	c := libgm.NewClient(auth, nil, e.logger, exhttp.SensibleClientSettings)
+	var retiredDisconnectOnce sync.Once
+	var abandoned atomic.Bool
+	c.SetEventHandler(func(rawEvt any) {
+		e.mu.RLock()
+		retired := abandoned.Load() || e.paused || (e.client != c && (e.state != protocol.StatePairing || e.pairingGen != myGen))
+		e.mu.RUnlock()
+		if retired {
+			retiredDisconnectOnce.Do(func() { go c.Disconnect() })
+			return
+		}
+		e.handleClientEvent(c, rawEvt)
+	})
+	// Install PairCallback so libgm does NOT spawn its own un-cancellable 2s Reconnect(context.TODO()) goroutine;
+	// we handle session persistence and context-bound reconnect cleanly in handleQRPairComplete.
+	pairCB := func(data *gmproto.PairedData) {
+		e.handleQRPairComplete(c, clientCtx, data)
+	}
+	c.PairCallback.Store(&pairCB)
 
-	qrURL, err := c.StartLogin(pairCtx)
+	// Pass the long-lived clientCtx to StartLogin (which retains it for the long-poll loop),
+	// and expire pairing after 3 minutes only if still in StatePairing.
+	qrURL, err := c.StartLogin(clientCtx)
 	if err != nil {
+		abandoned.Store(true)
 		pairCancel()
 		c.Disconnect()
-		e.setState(protocol.StateUnpaired, "QR pairing unavailable: "+err.Error())
-		return nil, fmt.Errorf("QR pairing failed (Google retired QR pairing in many regions — use Google Account sign-in instead): %w", err)
+		friendly := fmt.Sprintf("QR pairing failed (Google retired QR pairing in many regions — use Google Account sign-in instead): %v", err)
+		var restoreGen uint64
+		var staleClientCancel context.CancelFunc
+		shouldRestore := false
+		e.mu.Lock()
+		isCurrent := e.pairingGen == myGen
+		if isCurrent {
+			e.pairingCancel = nil
+			staleClientCancel = e.clientCancel
+			e.clientCancel = nil
+			e.clientCtx = nil
+			e.activePairing = &protocol.PairingStatus{
+				Mode:  "qr",
+				Stage: "failed",
+				Error: friendly,
+			}
+			restoreGen, shouldRestore = e.restoreOrFailPairingLocked("QR pairing unavailable: " + err.Error())
+		}
+		e.mu.Unlock()
+		if staleClientCancel != nil {
+			staleClientCancel()
+		}
+		if isCurrent {
+			e.broadcastStatus()
+			if shouldRestore {
+				go func() { _ = e.startIfSessionGen(restoreGen) }()
+			}
+		}
+		return nil, errors.New(friendly)
 	}
 
 	psStatus := &protocol.PairingStatus{
@@ -523,61 +1124,235 @@ func (e *Engine) StartQRPairing() (*protocol.PairingStatus, error) {
 		StartedAt: protocol.NowMs(),
 	}
 	e.mu.Lock()
+	if e.pairingGen != myGen {
+		e.mu.Unlock()
+		pairCancel()
+		c.Disconnect()
+		return nil, context.Canceled
+	}
 	e.client = c
+	e.clientConnectMu = &sync.Mutex{}
 	e.activePairing = psStatus
 	e.statusMessage = "Scan QR code with Google Messages on your Android phone"
 	cp := *psStatus
 	e.mu.Unlock()
+
+	go func() {
+		<-pairCtx.Done()
+		// Only report timeout when the 3-minute deadline actually expired (not on user CancelPairing)
+		if !errors.Is(pairCtx.Err(), context.DeadlineExceeded) {
+			return
+		}
+		var restoreGen uint64
+		shouldRestore := false
+		e.mu.Lock()
+		stillWaiting := e.pairingGen == myGen && e.client == c && e.state == protocol.StatePairing
+		if stillWaiting {
+			e.client = nil
+			e.clientConnectMu = nil
+			e.pairingCancel = nil
+			e.activePairing = &protocol.PairingStatus{
+				Mode:  "qr",
+				Stage: "failed",
+				Error: "QR pairing timed out — please try again",
+			}
+			if e.clientCancel != nil {
+				e.clientCancel()
+				e.clientCancel = nil
+				e.clientCtx = nil
+			}
+			restoreGen, shouldRestore = e.restoreOrFailPairingLocked("QR pairing timed out")
+		}
+		e.mu.Unlock()
+		if stillWaiting {
+			c.Disconnect()
+			e.broadcastStatus()
+			if shouldRestore {
+				go func() { _ = e.startIfSessionGen(restoreGen) }()
+			}
+		}
+	}()
 
 	e.broadcast(protocol.Event{Type: "pairing", Timestamp: protocol.NowMs(), Pairing: &cp})
 	e.broadcastStatus()
 	return &cp, nil
 }
 
-func (e *Engine) CancelPairing() {
+func (e *Engine) handleQRPairComplete(c *libgm.Client, clientCtx context.Context, data *gmproto.PairedData) {
+	e.logger.Info().Str("phone_id", data.GetMobile().GetSourceID()).Msg("QR pairing succeeded")
+	var sessionData []byte
+	if c != nil && c.AuthData != nil {
+		sessionData, _ = json.MarshalIndent(c.AuthData, "", "  ")
+	}
+	e.outboxClaimMu.Lock()
+	e.sessionSaveMu.Lock()
 	e.mu.Lock()
-	cancel := e.pairingCancel
+	if e.client != c || e.paused || e.state != protocol.StatePairing {
+		e.mu.Unlock()
+		e.sessionSaveMu.Unlock()
+		e.outboxClaimMu.Unlock()
+		return
+	}
+	pairCancel := e.pairingCancel
 	e.pairingCancel = nil
-	ps := e.pairingSession
-	c := e.client
-	wasPairing := e.state == protocol.StatePairing
-	e.pairingSession = nil
-	e.activePairing = nil
+	e.resetAccountStateLocked()
+	e.state = protocol.StateConnecting
+	e.statusMessage = "Paired! Syncing your messages…"
+	e.readyCh = make(chan struct{})
+	e.activePairing = &protocol.PairingStatus{Mode: "qr", Stage: "paired"}
+	stCopy := *e.activePairing
 	e.mu.Unlock()
 
-	if cancel != nil {
-		cancel()
+	_ = e.replaceSessionBytesLocked(sessionData)
+	e.sessionSaveMu.Unlock()
+
+	_ = e.store.ClearAll()
+	e.outboxClaimMu.Unlock()
+
+	if pairCancel != nil {
+		pairCancel()
 	}
-	if ps != nil && c != nil {
+	e.broadcast(protocol.Event{Type: "pairing", Timestamp: protocol.NowMs(), Pairing: &stCopy})
+	e.broadcastStatus()
+
+	// Wait 2s for the phone to save pair data (respecting Pause/Unpair/Cancel via clientCtx), then reconnect cleanly.
+	go func() {
+		select {
+		case <-clientCtx.Done():
+			return
+		case <-time.After(2 * time.Second):
+		}
+		if !e.isClientActive(c, clientCtx) {
+			return
+		}
+		if err := e.reconnectClient(c, clientCtx); err != nil {
+			if !e.isClientActive(c, clientCtx) {
+				return
+			}
+			e.logger.Warn().Err(err).Msg("Post-QR reconnect failed")
+			if isAuthExpiredError(err) {
+				e.setStateIfActiveClient(c, protocol.StateAuthExpired, "Google session expired — please sign in again")
+				return
+			}
+			if e.setStateIfActiveClient(c, protocol.StateReconnecting, "Paired — connecting to phone…") {
+				e.scheduleReconnect(2 * time.Second)
+			}
+		}
+	}()
+}
+
+type detachedPairing struct {
+	cancel       context.CancelFunc
+	clientCancel context.CancelFunc
+	ps           *libgm.PairingSession
+	client       *libgm.Client
+	wasPairing   bool
+}
+
+// detachPairingLocked atomically detaches any in-progress pairing attempt without modifying e.state
+// or e.prePairingState so callers (StartGaiaPairing, StartQRPairing, Unpair, CancelPairing) can
+// transition directly to their target state with zero transient StateUnpaired window.
+func (e *Engine) detachPairingLocked() detachedPairing {
+	e.pairingGen++
+	d := detachedPairing{
+		cancel:     e.pairingCancel,
+		ps:         e.pairingSession,
+		wasPairing: e.state == protocol.StatePairing,
+	}
+	e.pairingCancel = nil
+	e.pairingSession = nil
+	e.activePairing = nil
+	if d.wasPairing {
+		d.client = e.client
+		e.client = nil
+		e.clientConnectMu = nil
+		d.clientCancel = e.clientCancel
+		e.clientCancel = nil
+		e.clientCtx = nil
+		e.closeReadyChLocked()
+	}
+	return d
+}
+
+func cleanupDetachedPairing(d detachedPairing) {
+	if d.cancel != nil {
+		d.cancel()
+	}
+	if d.clientCancel != nil {
+		d.clientCancel()
+	}
+	if d.ps != nil && d.client != nil {
 		go func() {
 			ctx, cxl := context.WithTimeout(context.Background(), 5*time.Second)
 			defer cxl()
-			_ = c.CancelGaiaPairing(ctx, ps)
+			_ = d.client.CancelGaiaPairing(ctx, d.ps)
+			if d.wasPairing {
+				d.client.Disconnect()
+			}
 		}()
+	} else if d.wasPairing && d.client != nil {
+		d.client.Disconnect()
 	}
-	if wasPairing {
-		e.setState(protocol.StateUnpaired, "Pairing cancelled")
+}
+
+func (e *Engine) CancelPairing() {
+	var restoreGen uint64
+	shouldRestore := false
+	e.mu.Lock()
+	hadActivePairing := e.activePairing != nil
+	d := e.detachPairingLocked()
+	if d.wasPairing {
+		e.sessionGen++
+		restoreGen, shouldRestore = e.restoreOrFailPairingLocked("Pairing cancelled")
+	}
+	e.mu.Unlock()
+
+	cleanupDetachedPairing(d)
+	if d.wasPairing || hadActivePairing {
+		e.broadcastStatus()
+		if shouldRestore {
+			go func() { _ = e.startIfSessionGen(restoreGen) }()
+		}
 	}
 }
 
 func (e *Engine) Unpair(ctx context.Context) error {
-	e.CancelPairing()
+	// Hold outboxClaimMu -> sessionSaveMu -> e.mu across detaching any pairing attempt, sessionGen++/accountGen++,
+	// session file deletion, and store.ClearAll() (releasing e.mu before disk/DB I/O and releasing all locks
+	// before network RPCs) so no concurrent Resume/Reconnect/send/outbox worker can read or write old account state.
+	e.outboxClaimMu.Lock()
+	e.sessionSaveMu.Lock()
 	e.mu.Lock()
+	d := e.detachPairingLocked()
+	e.sessionGen++
+	if e.clientCancel != nil {
+		e.clientCancel()
+		e.clientCancel = nil
+		e.clientCtx = nil
+	}
 	c := e.client
 	e.client = nil
+	e.clientConnectMu = nil
 	e.paused = false
 	e.pauseReason = ""
+	e.resetAccountStateLocked()
 	e.state = protocol.StateUnpaired
 	e.statusMessage = "Unpaired"
 	e.activePairing = nil
+	e.closeReadyChLocked()
 	e.mu.Unlock()
+	_ = os.Remove(e.sessionPath())
+	_ = os.Remove(e.sessionPath() + ".bak")
+	_ = os.Remove(e.sessionPath() + ".tmp")
+	e.sessionSaveMu.Unlock()
+	_ = e.store.ClearAll()
+	e.outboxClaimMu.Unlock()
 
-	if c != nil {
+	cleanupDetachedPairing(d)
+	if c != nil && c != d.client {
 		_ = c.Unpair(ctx)
 		c.Disconnect()
 	}
-	_ = os.Remove(e.sessionPath())
-	_ = e.store.ClearAll()
 	e.broadcastStatus()
 	return nil
 }
@@ -591,15 +1366,25 @@ func (e *Engine) Pause(reason string) error {
 		return nil
 	}
 	c := e.client
+	e.sessionGen++
+	e.reconnectGen++
+	e.reconnectScheduled = false
+	pauseGen := e.sessionGen
 	e.paused = true
 	e.pauseReason = reason
 	if e.clientCancel != nil {
 		e.clientCancel()
 		e.clientCancel = nil
+		e.clientCtx = nil
 	}
 	e.client = nil
-	e.syncing = false
+	e.clientConnectMu = nil
+	e.fullSyncRunning = false
+	e.fullSyncClient = nil
+	e.fullSyncSessionCtx = nil
+	e.phoneSyncing = false
 	e.state = protocol.StatePaused
+	e.closeReadyChLocked()
 	switch reason {
 	case "screen_locked":
 		e.statusMessage = "Paused while Mac is locked — phone alerts active"
@@ -614,7 +1399,7 @@ func (e *Engine) Pause(reason string) error {
 
 	if c != nil {
 		if c.AuthData != nil && c.IsLoggedIn() {
-			_ = e.saveSession(c.AuthData)
+			_ = e.saveSessionIfGen(c.AuthData, pauseGen, protocol.StatePaused)
 		}
 		c.Disconnect()
 	}
@@ -624,83 +1409,162 @@ func (e *Engine) Pause(reason string) error {
 
 func (e *Engine) Resume(ctx context.Context) error {
 	e.mu.Lock()
-	wasPaused := e.paused
-	hasClient := e.client != nil
-	e.paused = false
-	e.pauseReason = ""
-	e.mu.Unlock()
-
-	if !wasPaused && hasClient {
+	if e.state == protocol.StateUnpaired || e.state == protocol.StatePairing || e.state == protocol.StateAuthExpired {
+		e.mu.Unlock()
 		return nil
 	}
-	return e.Start()
+	wasPaused := e.paused
+	hasClient := e.client != nil
+	alreadyConnected := !wasPaused && hasClient && e.state == protocol.StateConnected
+	e.paused = false
+	e.pauseReason = ""
+	expectedGen := e.sessionGen
+	e.mu.Unlock()
+
+	if alreadyConnected {
+		return nil
+	}
+	if !hasClient {
+		if err := e.startIfSessionGen(expectedGen); err != nil {
+			return err
+		}
+	}
+
+	// Wait briefly (up to 6s) for ListenRecovered/ClientReady so immediate follow-up actions succeed
+	e.mu.RLock()
+	ch := e.readyCh
+	done := e.state == protocol.StateConnected || isInactiveStateLocked(e.state)
+	e.mu.RUnlock()
+	if done || ch == nil {
+		return nil
+	}
+	waitCtx, cancel := context.WithTimeout(ctx, 6*time.Second)
+	defer cancel()
+	select {
+	case <-ch:
+	case <-waitCtx.Done():
+	case <-e.ctx.Done():
+	}
+	return nil
 }
 
 func (e *Engine) Reconnect(ctx context.Context) error {
 	e.mu.Lock()
+	if e.state == protocol.StateUnpaired || e.state == protocol.StatePairing || e.state == protocol.StateAuthExpired {
+		e.mu.Unlock()
+		return nil
+	}
 	e.paused = false
 	e.pauseReason = ""
 	c := e.client
 	if c == nil {
+		expectedGen := e.sessionGen
 		e.mu.Unlock()
-		return e.Start()
+		return e.startIfSessionGen(expectedGen)
 	}
+	e.reconnectGen++
+	e.reconnectScheduled = false
 	clientCtx := e.newClientContextLocked()
+	e.state = protocol.StateReconnecting
+	e.statusMessage = "Reconnecting to phone…"
 	e.mu.Unlock()
+	e.broadcastStatus()
 
-	e.setState(protocol.StateReconnecting, "Reconnecting to phone…")
-	// IMPORTANT: c.Reconnect retains the passed context for the long-poll loop.
-	if err := c.Reconnect(clientCtx); err != nil {
+	// IMPORTANT: c.Reconnect retains the passed context for the long-poll loop and does not verify network reachability;
+	// keep StateReconnecting until ListenRecovered/AlertType_BROWSER_ACTIVE confirms the live stream is open.
+	if err := e.reconnectClient(c, clientCtx); err != nil {
+		if !e.isClientActive(c, clientCtx) {
+			return nil
+		}
 		e.logger.Warn().Err(err).Msg("Reconnect failed")
+		if isAuthExpiredError(err) {
+			e.setStateIfActiveClient(c, protocol.StateAuthExpired, "Google session expired — please sign in again")
+			return err
+		}
 		e.scheduleReconnect(3 * time.Second)
 		return err
 	}
-	setActiveCtx, cancel := context.WithTimeout(e.ctx, 15*time.Second)
+	setActiveCtx, cancel := context.WithTimeout(clientCtx, 15*time.Second)
 	defer cancel()
 	if err := c.SetActiveSession(setActiveCtx); err != nil {
+		if !e.isClientActive(c, clientCtx) {
+			return nil
+		}
+		if isAuthExpiredError(err) {
+			e.setStateIfActiveClient(c, protocol.StateAuthExpired, "Google session expired — please sign in again")
+			return err
+		}
 		e.logger.Debug().Err(err).Msg("SetActiveSession after reconnect")
 	}
-	e.setState(protocol.StateConnected, "Connected")
-	go e.FullSync(e.ctx)
 	return nil
 }
 
 func (e *Engine) TakeOverSession(ctx context.Context) error {
-	e.mu.RLock()
+	return e.takeOverSession(ctx, nil, true)
+}
+
+func (e *Engine) takeOverSession(ctx context.Context, expectedClient *libgm.Client, resetCount bool) error {
+	e.mu.Lock()
+	if e.paused || e.state == protocol.StateUnpaired || e.state == protocol.StatePairing || e.state == protocol.StateAuthExpired {
+		e.mu.Unlock()
+		return errors.New("cannot take over session in current state")
+	}
 	c := e.client
-	e.mu.RUnlock()
-	if c == nil {
+	if c == nil || (expectedClient != nil && c != expectedClient) {
+		e.mu.Unlock()
 		return errors.New("not connected")
 	}
-	e.mu.Lock()
-	e.takeoverCount = 0
+	if expectedClient != nil && e.state != protocol.StateBrowserTakeover {
+		e.mu.Unlock()
+		return nil
+	}
+	if resetCount {
+		e.takeoverCount = 0
+	}
 	e.mu.Unlock()
+
 	if err := c.SetActiveSession(ctx); err != nil {
 		return err
 	}
-	e.setState(protocol.StateConnected, "Connected")
-	go e.FullSync(e.ctx)
+
+	e.mu.Lock()
+	stillActive := e.client == c && !e.paused && e.state != protocol.StateUnpaired && e.state != protocol.StatePairing && e.state != protocol.StateAuthExpired
+	if stillActive {
+		e.state = protocol.StateConnected
+		e.statusMessage = "Connected"
+	}
+	e.mu.Unlock()
+	if stillActive {
+		e.broadcastStatus()
+		go e.FullSync(e.ctx)
+	}
 	return nil
 }
 
 func (e *Engine) scheduleReconnect(delay time.Duration) {
 	e.mu.Lock()
-	if e.reconnectScheduled {
+	if e.reconnectScheduled || e.client == nil || e.paused || isInactiveStateLocked(e.state) {
 		e.mu.Unlock()
 		return
 	}
 	e.reconnectScheduled = true
+	myReconnectGen := e.reconnectGen
+	expectedClient := e.client
+	shift := min(e.reconnectAttempts, 4)
+	e.reconnectAttempts++
 	e.mu.Unlock()
 
+	backoff := min(delay<<shift, 45*time.Second)
 	go func() {
 		defer func() {
 			e.mu.Lock()
-			e.reconnectScheduled = false
+			if e.reconnectGen == myReconnectGen {
+				e.reconnectScheduled = false
+			}
 			e.mu.Unlock()
 		}()
 
-		backoff := delay
-		for attempt := 0; attempt < 12; attempt++ {
+		for attempt := 0; ; attempt++ {
 			select {
 			case <-e.ctx.Done():
 				return
@@ -710,17 +1574,25 @@ func (e *Engine) scheduleReconnect(delay time.Duration) {
 			e.mu.Lock()
 			c := e.client
 			st := e.state
-			if e.paused || c == nil || st == protocol.StateConnected || st == protocol.StateUnpaired || st == protocol.StateAuthExpired {
+			if e.reconnectGen != myReconnectGen || c != expectedClient || e.paused || c == nil ||
+				st == protocol.StateConnected || st == protocol.StateConnecting || isInactiveStateLocked(st) {
 				e.mu.Unlock()
 				return
 			}
 			clientCtx := e.newClientContextLocked()
 			e.mu.Unlock()
 
-			err := c.Reconnect(clientCtx)
+			// Do NOT eagerly set StateConnected on nil error: libgm.Reconnect starts doLongPoll asynchronously,
+			// which emits ListenRecovered once the HTTP 200 stream actually opens (or ListenFatalError if fatal).
+			err := e.reconnectClient(c, clientCtx)
 			if err == nil {
-				e.setState(protocol.StateConnected, "Reconnected")
-				go e.FullSync(e.ctx)
+				return
+			}
+			if !e.isClientActive(c, clientCtx) {
+				return
+			}
+			if isAuthExpiredError(err) {
+				e.setStateIfActiveClient(c, protocol.StateAuthExpired, "Google session expired — please sign in again")
 				return
 			}
 			e.logger.Warn().Err(err).Int("attempt", attempt+1).Msg("Reconnect attempt failed")
@@ -731,32 +1603,116 @@ func (e *Engine) scheduleReconnect(delay time.Duration) {
 
 // libgm Event Dispatch
 
+func (e *Engine) handleClientEvent(src *libgm.Client, rawEvt any) {
+	e.handleEventWithClient(src, rawEvt)
+}
+
 func (e *Engine) handleEvent(rawEvt any) {
+	e.handleEventWithClient(nil, rawEvt)
+}
+
+func isInactiveStateLocked(st protocol.ConnectionState) bool {
+	return st == protocol.StatePairing || st == protocol.StateUnpaired || st == protocol.StateAuthExpired || st == protocol.StatePaused
+}
+
+func (e *Engine) setStateIfActiveClient(src *libgm.Client, state protocol.ConnectionState, msg string) bool {
+	e.mu.Lock()
+	if e.paused || (src != nil && e.client != src) || isInactiveStateLocked(e.state) {
+		e.mu.Unlock()
+		return false
+	}
+	e.state = state
+	e.statusMessage = msg
+	if state == protocol.StateConnected {
+		if e.activePairing != nil && e.activePairing.Stage != "failed" && e.activePairing.Stage != "cancelled" {
+			e.activePairing = nil
+		}
+		e.reconnectAttempts = 0
+		e.closeReadyChLocked()
+	} else if isInactiveStateLocked(state) {
+		e.closeReadyChLocked()
+	}
+	e.mu.Unlock()
+	e.broadcastStatus()
+	return true
+}
+
+func (e *Engine) isEventSourceActive(src *libgm.Client) bool {
 	e.mu.RLock()
-	isPaused := e.paused
+	ok := !e.paused && (src == nil || e.client == src)
 	e.mu.RUnlock()
-	if isPaused {
+	return ok
+}
+
+func (e *Engine) handleEventWithClient(src *libgm.Client, rawEvt any) {
+	if !e.isEventSourceActive(src) {
 		return
 	}
 	switch evt := rawEvt.(type) {
 	case *events.PairSuccessful:
 		e.logger.Info().Str("phone_id", evt.PhoneID).Msg("QR pairing succeeded")
-		_ = e.store.ClearAll()
-		e.mu.RLock()
-		c := e.client
-		e.mu.RUnlock()
-		if c != nil {
-			_ = e.saveSession(c.AuthData)
+		c := src
+		if c == nil {
+			e.mu.RLock()
+			c = e.client
+			e.mu.RUnlock()
 		}
+		var sessionData []byte
+		if c != nil && c.AuthData != nil {
+			sessionData, _ = json.MarshalIndent(c.AuthData, "", "  ")
+		}
+		e.outboxClaimMu.Lock()
+		e.sessionSaveMu.Lock()
 		e.mu.Lock()
+		if e.client == nil || (c != nil && e.client != c) || e.paused || e.state != protocol.StatePairing {
+			e.mu.Unlock()
+			e.sessionSaveMu.Unlock()
+			e.outboxClaimMu.Unlock()
+			return
+		}
+		c = e.client
+		// Transition out of StatePairing immediately & cancel the 3-minute pairing timeout
+		// so CancelPairing or timeout expiry cannot tear down the freshly paired session during libgm's 2s reconnect.
+		pairCancel := e.pairingCancel
+		e.pairingCancel = nil
+		e.resetAccountStateLocked()
+		e.state = protocol.StateConnecting
+		e.statusMessage = "Paired! Syncing your messages…"
+		e.readyCh = make(chan struct{})
 		e.activePairing = &protocol.PairingStatus{Mode: "qr", Stage: "paired"}
 		stCopy := *e.activePairing
 		e.mu.Unlock()
+		_ = e.replaceSessionBytesLocked(sessionData)
+		e.sessionSaveMu.Unlock()
+		_ = e.store.ClearAll()
+		e.outboxClaimMu.Unlock()
+		if pairCancel != nil {
+			pairCancel()
+		}
 		e.broadcast(protocol.Event{Type: "pairing", Timestamp: protocol.NowMs(), Pairing: &stCopy})
 		e.broadcastStatus()
 
+		// Watchdog: if libgm's internal 2s post-QR reconnect fails silently, scheduleReconnect recovers
+		go func(pairedClient *libgm.Client) {
+			select {
+			case <-e.ctx.Done():
+				return
+			case <-time.After(20 * time.Second):
+			}
+			e.mu.RLock()
+			stuck := e.client == pairedClient && e.state == protocol.StateConnecting && !e.paused
+			e.mu.RUnlock()
+			if stuck {
+				e.scheduleReconnect(2 * time.Second)
+			}
+		}(c)
+
 	case *events.QR:
 		e.mu.Lock()
+		if (src != nil && e.client != src) || e.paused || e.state != protocol.StatePairing {
+			e.mu.Unlock()
+			return
+		}
 		e.activePairing = &protocol.PairingStatus{Mode: "qr", Stage: "awaiting_qr", QRData: evt.URL, StartedAt: protocol.NowMs()}
 		cp := *e.activePairing
 		e.mu.Unlock()
@@ -764,22 +1720,39 @@ func (e *Engine) handleEvent(rawEvt any) {
 
 	case *events.ClientReady:
 		e.logger.Info().Int("initial_convs", len(evt.Conversations)).Msg("libgm ClientReady")
-		e.mu.RLock()
-		c := e.client
-		e.mu.RUnlock()
-		if c != nil {
-			_ = e.saveSession(c.AuthData)
-		}
 		e.mu.Lock()
+		c := e.client
+		if e.paused || (src != nil && c != src) || e.state == protocol.StateUnpaired || e.state == protocol.StateAuthExpired || e.state == protocol.StatePaused {
+			e.mu.Unlock()
+			return
+		}
 		e.state = protocol.StateConnected
 		e.statusMessage = "Connected & synced"
-		e.activePairing = nil
+		if e.activePairing != nil && e.activePairing.Stage != "failed" && e.activePairing.Stage != "cancelled" {
+			e.activePairing = nil
+		}
 		e.takeoverCount = 0
+		e.reconnectAttempts = 0
+		e.closeReadyChLocked()
 		e.mu.Unlock()
 
+		if c != nil && e.isEventSourceActive(src) {
+			_ = e.saveSessionForClient(c)
+		}
+		readyEpoch := e.store.Epoch()
 		for _, rawConv := range evt.Conversations {
+			if !e.isEventSourceActive(src) {
+				return
+			}
 			conv := e.mergeExistingConversation(convertConversation(rawConv))
-			_ = e.store.UpsertConversation(conv)
+			if !e.store.RunIfEpoch(readyEpoch, func() {
+				_ = e.store.UpsertConversation(conv)
+			}) {
+				return
+			}
+		}
+		if !e.isEventSourceActive(src) {
+			return
 		}
 		e.broadcastStatus()
 		go e.FullSync(e.ctx)
@@ -788,64 +1761,94 @@ func (e *Engine) handleEvent(rawEvt any) {
 	case *events.AuthTokenRefreshed:
 		e.mu.RLock()
 		c := e.client
+		active := !e.paused && c != nil && (src == nil || c == src)
 		e.mu.RUnlock()
-		if c != nil {
-			_ = e.saveSession(c.AuthData)
+		if active {
+			_ = e.saveSessionForClient(c)
 		}
 
 	case *events.GaiaLoggedOut:
-		e.setState(protocol.StateAuthExpired, "Signed out from Google Messages — please re-pair")
+		e.setStateIfActiveClient(src, protocol.StateAuthExpired, "Signed out from Google Messages — please re-pair")
 
 	case *events.ListenFatalError:
 		e.logger.Error().Err(evt.Error).Msg("ListenFatalError")
-		if errors.Is(evt.Error, events.ErrInvalidCredentials) {
-			e.setState(protocol.StateAuthExpired, "Google session expired — please sign in again")
-		} else {
-			e.setState(protocol.StateReconnecting, "Connection interrupted — reconnecting…")
+		if isAuthExpiredError(evt.Error) {
+			e.setStateIfActiveClient(src, protocol.StateAuthExpired, "Google session expired — please sign in again")
+		} else if e.setStateIfActiveClient(src, protocol.StateReconnecting, "Connection interrupted — reconnecting…") {
 			e.scheduleReconnect(3 * time.Second)
 		}
 
 	case *events.ListenTemporaryError:
-		e.setState(protocol.StateReconnecting, "Temporary connection issue — reconnecting…")
+		if e.setStateIfActiveClient(src, protocol.StateReconnecting, "Temporary connection issue — reconnecting…") {
+			// Self-heal if an older cancelled-context doLongPoll ever won libgm's internal listenID++ race
+			if errors.Is(evt.Error, context.Canceled) {
+				e.mu.RLock()
+				stillActive := !e.paused && e.client != nil && (src == nil || e.client == src) && e.clientCtx != nil && e.clientCtx.Err() == nil
+				e.mu.RUnlock()
+				if stillActive {
+					e.scheduleReconnect(1 * time.Second)
+				}
+			}
+		}
 
 	case *events.ListenRecovered:
-		e.setState(protocol.StateConnected, "Connected")
-		go e.FullSync(e.ctx)
-		go e.flushOutbox()
+		if e.setStateIfActiveClient(src, protocol.StateConnected, "Connected") {
+			go e.FullSync(e.ctx)
+			go e.flushOutbox()
+		}
 
 	case *events.PhoneNotResponding:
-		e.setState(protocol.StatePhoneOffline, "Waiting for Android phone…")
+		e.setStateIfActiveClient(src, protocol.StatePhoneOffline, "Waiting for Android phone…")
 
 	case *events.PhoneRespondingAgain:
-		e.setState(protocol.StateConnected, "Phone back online")
-		go e.FullSync(e.ctx)
-		go e.flushOutbox()
+		if e.setStateIfActiveClient(src, protocol.StateConnected, "Phone back online") {
+			go e.FullSync(e.ctx)
+			go e.flushOutbox()
+		}
 
 	case *events.BrowserActive:
-		e.handleBrowserTakeover()
+		e.handleBrowserTakeover(src)
 
 	case *gmproto.UserAlertEvent:
-		e.handleUserAlert(evt)
+		e.handleUserAlert(src, evt)
 
 	case *gmproto.Settings:
+		if !e.isEventSourceActive(src) {
+			return
+		}
 		e.handleSettings(evt)
 
 	case *gmproto.Conversation:
+		convEpoch := e.store.Epoch()
+		if !e.isEventSourceActive(src) {
+			return
+		}
 		if evt.GetStatus() == gmproto.ConversationStatus_DELETED {
 			convID := evt.GetConversationID()
 			if convID != "" {
-				_ = e.store.DeleteConversation(convID)
-				e.broadcast(protocol.Event{
-					Type:           "conversation_deleted",
-					Timestamp:      protocol.NowMs(),
-					ConversationID: convID,
-				})
-				e.broadcastStatus()
+				if e.store.RunIfEpoch(convEpoch, func() {
+					_ = e.store.DeleteConversation(convID)
+				}) {
+					e.broadcast(protocol.Event{
+						Type:           "conversation_deleted",
+						Timestamp:      protocol.NowMs(),
+						ConversationID: convID,
+					})
+					e.broadcastStatus()
+				}
 			}
 			return
 		}
 		conv := e.mergeExistingConversation(convertConversation(evt))
-		_ = e.store.UpsertConversation(conv)
+		if !e.isEventSourceActive(src) {
+			return
+		}
+		e.recordLiveConversation(conv.ID)
+		if !e.store.RunIfEpoch(convEpoch, func() {
+			_ = e.store.UpsertConversation(conv)
+		}) {
+			return
+		}
 		e.broadcast(protocol.Event{
 			Type:           "conversation",
 			Timestamp:      protocol.NowMs(),
@@ -855,7 +1858,8 @@ func (e *Engine) handleEvent(rawEvt any) {
 		e.broadcastStatus()
 
 	case *libgm.WrappedMessage:
-		if evt.Message == nil {
+		msgEpoch := e.store.Epoch()
+		if evt.Message == nil || !e.isEventSourceActive(src) {
 			return
 		}
 		rawStatus := evt.Message.GetMessageStatus().GetStatus()
@@ -863,43 +1867,69 @@ func (e *Engine) handleEvent(rawEvt any) {
 			msgID := evt.Message.GetMessageID()
 			convID := evt.Message.GetConversationID()
 			if msgID != "" {
-				_ = e.store.DeleteMessage(msgID)
-				e.broadcast(protocol.Event{
-					Type:           "message_deleted",
-					Timestamp:      protocol.NowMs(),
-					ConversationID: convID,
-					MessageID:      msgID,
-				})
-				if convID != "" {
-					e.refreshConversationPreviewAfterDelete(convID, msgID)
+				if e.store.RunIfEpoch(msgEpoch, func() {
+					_ = e.store.DeleteMessage(msgID)
+				}) {
+					e.broadcast(protocol.Event{
+						Type:           "message_deleted",
+						Timestamp:      protocol.NowMs(),
+						ConversationID: convID,
+						MessageID:      msgID,
+					})
+					if convID != "" {
+						e.refreshConversationPreviewAfterDelete(convID, msgID, msgEpoch)
+					}
 				}
 			}
 			return
 		}
-		conv, _ := e.store.GetConversation(evt.Message.GetConversationID())
-		msg := e.convertMessage(evt.Message, conv)
-		isNew, err := e.store.UpsertMessage(msg)
-		if err != nil {
-			e.logger.Warn().Err(err).Msg("Failed to upsert incoming message")
+		var (
+			conv         *protocol.Conversation
+			msg          protocol.Message
+			isNew        bool
+			upsertErr    error
+			updatedConv  *protocol.Conversation
+		)
+		if !e.store.RunIfEpoch(msgEpoch, func() {
+			conv, _ = e.store.GetConversation(evt.Message.GetConversationID())
+			msg = e.convertMessage(evt.Message, conv)
+			e.recordLiveMessage(msg.ID)
+			if msg.ConversationID != "" {
+				e.recordLiveConversation(msg.ConversationID)
+			}
+			isNew, upsertErr = e.store.UpsertMessage(msg)
+			if upsertErr != nil {
+				return
+			}
+			// Keep conversation preview & timestamp up-to-date immediately
+			if conv != nil && !msg.IsSystem && msg.Timestamp >= conv.LastMessageTimestamp {
+				alreadyCounted := conv.LastMessageID == msg.ID
+				conv.LastMessageID = msg.ID
+				conv.LastMessageTimestamp = msg.Timestamp
+				if preview := formatMessagePreview(msg); preview != "" {
+					conv.PreviewText = preview
+				}
+				if isNew && !alreadyCounted && !msg.IsFromMe && !evt.IsOld {
+					conv.Unread = true
+					conv.UnreadCount++
+				}
+				_ = e.store.UpsertConversation(*conv)
+				cp := *conv
+				updatedConv = &cp
+			}
+		}) {
 			return
 		}
-		// Keep conversation preview & timestamp up-to-date immediately
-		if conv != nil && !msg.IsSystem && msg.Timestamp >= conv.LastMessageTimestamp {
-			conv.LastMessageID = msg.ID
-			conv.LastMessageTimestamp = msg.Timestamp
-			if preview := formatMessagePreview(msg); preview != "" {
-				conv.PreviewText = preview
-			}
-			if isNew && !msg.IsFromMe && !evt.IsOld {
-				conv.Unread = true
-				conv.UnreadCount++
-			}
-			_ = e.store.UpsertConversation(*conv)
+		if upsertErr != nil {
+			e.logger.Warn().Err(upsertErr).Msg("Failed to upsert incoming message")
+			return
+		}
+		if updatedConv != nil {
 			e.broadcast(protocol.Event{
 				Type:           "conversation",
 				Timestamp:      protocol.NowMs(),
-				ConversationID: conv.ID,
-				Conversation:   conv,
+				ConversationID: updatedConv.ID,
+				Conversation:   updatedConv,
 			})
 		}
 
@@ -940,8 +1970,13 @@ func (e *Engine) handleEvent(rawEvt any) {
 	}
 }
 
-func (e *Engine) handleBrowserTakeover() {
+func (e *Engine) handleBrowserTakeover(src *libgm.Client) {
 	e.mu.Lock()
+	if e.paused || e.client == nil || (src != nil && e.client != src) || isInactiveStateLocked(e.state) {
+		e.mu.Unlock()
+		return
+	}
+	c := e.client
 	now := time.Now()
 	if now.Sub(e.lastTakeover) < 60*time.Second {
 		e.takeoverCount++
@@ -958,17 +1993,26 @@ func (e *Engine) handleBrowserTakeover() {
 
 	// Smart backoff: only auto-reactivate if another browser isn't actively fighting us
 	if auto && count <= 2 {
-		go func() {
-			time.Sleep(time.Duration(count*2) * time.Second)
+		go func(targetClient *libgm.Client, delay time.Duration) {
+			select {
+			case <-e.ctx.Done():
+				return
+			case <-time.After(delay):
+			}
 			ctx, cancel := context.WithTimeout(e.ctx, 10*time.Second)
 			defer cancel()
-			_ = e.TakeOverSession(ctx)
-		}()
+			_ = e.takeOverSession(ctx, targetClient, false)
+		}(c, time.Duration(count*2)*time.Second)
 	}
 }
 
-func (e *Engine) handleUserAlert(evt *gmproto.UserAlertEvent) {
+func (e *Engine) handleUserAlert(src *libgm.Client, evt *gmproto.UserAlertEvent) {
 	e.mu.Lock()
+	if e.paused || (src != nil && e.client != src) {
+		e.mu.Unlock()
+		return
+	}
+	inactive := isInactiveStateLocked(e.state)
 	switch evt.GetAlertType() {
 	case gmproto.AlertType_MOBILE_BATTERY_LOW:
 		e.phoneBatteryLow = true
@@ -984,16 +2028,25 @@ func (e *Engine) handleUserAlert(evt *gmproto.UserAlertEvent) {
 		gmproto.AlertType_BROWSER_INACTIVE_FROM_TIMEOUT,
 		gmproto.AlertType_BROWSER_INACTIVE_FROM_INACTIVITY:
 		e.mu.Unlock()
-		e.handleBrowserTakeover()
+		if !inactive {
+			e.handleBrowserTakeover(src)
+		}
 		return
 	case gmproto.AlertType_BROWSER_ACTIVE:
-		e.state = protocol.StateConnected
-		e.statusMessage = "Connected"
+		if !inactive {
+			e.state = protocol.StateConnected
+			e.statusMessage = "Connected"
+			if e.activePairing != nil && e.activePairing.Stage != "failed" && e.activePairing.Stage != "cancelled" {
+				e.activePairing = nil
+			}
+			e.reconnectAttempts = 0
+			e.closeReadyChLocked()
+		}
 	case gmproto.AlertType_MOBILE_DATABASE_SYNC_STARTED,
 		gmproto.AlertType_MOBILE_DATABASE_SYNCING:
-		e.syncing = true
+		e.phoneSyncing = true
 	case gmproto.AlertType_MOBILE_DATABASE_SYNC_COMPLETE:
-		e.syncing = false
+		e.phoneSyncing = false
 		e.lastSyncAt = protocol.NowMs()
 	}
 	e.mu.Unlock()
@@ -1071,32 +2124,61 @@ func (e *Engine) resolveSIMPayload(conv *protocol.Conversation, requestedSIM int
 // Syncing
 
 func (e *Engine) FullSync(ctx context.Context) error {
-	e.mu.RLock()
-	c := e.client
-	e.mu.RUnlock()
-	if c == nil {
-		return nil
-	}
-
 	e.mu.Lock()
-	if e.syncing {
+	c := e.client
+	sessionCtx := e.clientCtx
+	if c == nil || e.paused {
 		e.mu.Unlock()
 		return nil
 	}
-	e.syncing = true
+	// Allow a fresh post-reconnect FullSync to take over immediately if an older cancelled sync is still unwinding
+	if e.fullSyncRunning {
+		staleSync := e.fullSyncClient != c || (e.fullSyncSessionCtx != nil && e.fullSyncSessionCtx.Err() != nil)
+		if !staleSync {
+			e.mu.Unlock()
+			return nil
+		}
+	}
+	e.fullSyncRunning = true
+	e.fullSyncClient = c
+	e.fullSyncSessionCtx = sessionCtx
 	e.mu.Unlock()
+	syncEpoch := e.store.Epoch()
+
+	syncCtx, syncCancel := context.WithCancel(ctx)
+	defer syncCancel()
+	if sessionCtx != nil {
+		stop := context.AfterFunc(sessionCtx, syncCancel)
+		defer stop()
+	}
+
 	e.broadcastStatus()
 	defer func() {
 		e.mu.Lock()
-		e.syncing = false
-		e.lastSyncAt = protocol.NowMs()
+		stillOwner := e.fullSyncClient == c && e.fullSyncSessionCtx == sessionCtx
+		if stillOwner {
+			e.fullSyncRunning = false
+			e.fullSyncClient = nil
+			e.fullSyncSessionCtx = nil
+		}
+		clientAlive := e.client == c && !e.paused
+		active := clientAlive && syncCtx.Err() == nil
+		if active {
+			e.lastSyncAt = protocol.NowMs()
+		}
 		e.mu.Unlock()
-		e.broadcastStatus()
-		e.broadcast(protocol.Event{Type: "sync_complete", Timestamp: protocol.NowMs()})
+		// Always clear the UI syncing spinner when the owning sync finishes (even on context timeout)
+		if stillOwner && clientAlive {
+			e.broadcastStatus()
+		}
+		if active {
+			e.broadcast(protocol.Event{Type: "sync_complete", Timestamp: protocol.NowMs()})
+		}
 	}()
 
 	// 1. Sync Inbox conversations
-	inboxResp, err := c.ListConversations(ctx, &gmproto.ListConversationsRequest{
+	syncStartedAt := time.Now()
+	inboxResp, err := c.ListConversations(syncCtx, &gmproto.ListConversationsRequest{
 		Count:  75,
 		Folder: gmproto.ListConversationsRequest_INBOX,
 	})
@@ -1104,35 +2186,59 @@ func (e *Engine) FullSync(ctx context.Context) error {
 		e.logger.Warn().Err(err).Msg("Failed to list inbox conversations")
 		return err
 	}
+	if !e.isClientActive(c, syncCtx) {
+		return nil
+	}
 	var topConvIDs []string
 	seenConvIDs := make(map[string]bool)
-	var minInboxTS int64
+	var minUnpinnedInboxTS int64
 	for _, rc := range inboxResp.GetConversations() {
+		if !e.isClientActive(c, syncCtx) {
+			return nil
+		}
 		if rc.GetStatus() == gmproto.ConversationStatus_DELETED {
 			if id := rc.GetConversationID(); id != "" {
-				_ = e.store.DeleteConversation(id)
+				if !e.store.RunIfEpoch(syncEpoch, func() {
+					_ = e.store.DeleteConversation(id)
+				}) {
+					return nil
+				}
 				e.broadcast(protocol.Event{Type: "conversation_deleted", Timestamp: protocol.NowMs(), ConversationID: id})
 			}
 			continue
 		}
 		conv := e.mergeExistingConversation(convertConversation(rc))
-		_ = e.store.UpsertConversation(conv)
+		if !e.store.RunIfEpoch(syncEpoch, func() {
+			_ = e.store.UpsertConversation(conv)
+		}) {
+			return nil
+		}
 		seenConvIDs[conv.ID] = true
 		topConvIDs = append(topConvIDs, conv.ID)
-		if conv.LastMessageTimestamp > 0 && (minInboxTS == 0 || conv.LastMessageTimestamp < minInboxTS) {
-			minInboxTS = conv.LastMessageTimestamp
+		// Only compute the pruning floor across UNPINNED threads so an old pinned chat never wipes threads #76+
+		if !conv.IsPinned && conv.LastMessageTimestamp > 0 && (minUnpinnedInboxTS == 0 || conv.LastMessageTimestamp < minUnpinnedInboxTS) {
+			minUnpinnedInboxTS = conv.LastMessageTimestamp
 		}
 	}
 
 	// 2. Sync Archived conversations
-	if archResp, err := c.ListConversations(ctx, &gmproto.ListConversationsRequest{
+	archiveSynced := false
+	if archResp, err := c.ListConversations(syncCtx, &gmproto.ListConversationsRequest{
 		Count:  40,
 		Folder: gmproto.ListConversationsRequest_ARCHIVE,
-	}); err == nil {
+	}); err == nil && e.isClientActive(c, syncCtx) {
+		archiveSynced = true
 		for _, rc := range archResp.GetConversations() {
+			if !e.isClientActive(c, syncCtx) {
+				return nil
+			}
 			if rc.GetStatus() == gmproto.ConversationStatus_DELETED {
 				if id := rc.GetConversationID(); id != "" {
-					_ = e.store.DeleteConversation(id)
+					if !e.store.RunIfEpoch(syncEpoch, func() {
+						_ = e.store.DeleteConversation(id)
+					}) {
+						return nil
+					}
 					e.broadcast(protocol.Event{Type: "conversation_deleted", Timestamp: protocol.NowMs(), ConversationID: id})
 				}
 				continue
@@ -1140,14 +2246,41 @@ func (e *Engine) FullSync(ctx context.Context) error {
 			conv := convertConversation(rc)
 			conv.IsArchived = true
 			conv = e.mergeExistingConversation(conv)
-			_ = e.store.UpsertConversation(conv)
+			if !e.store.RunIfEpoch(syncEpoch, func() {
+				_ = e.store.UpsertConversation(conv)
+			}) {
+				return nil
+			}
 			seenConvIDs[conv.ID] = true
 		}
 	}
 
-	// Prune local inbox threads within the synced window that Android deleted (e.g. auto-deleted OTPs)
-	if minInboxTS > 0 && len(topConvIDs) > 0 {
-		if pruned, err := e.store.DeleteInboxConversationsNotInWindow(minInboxTS, seenConvIDs); err == nil {
+	if !e.isClientActive(c, syncCtx) {
+		return nil
+	}
+
+	// Prune local inbox threads within the synced unpinned window that Android deleted (e.g. auto-deleted OTPs),
+	// protecting any brand-new/active conversations that arrived live or have in-flight sends while FullSync was in flight.
+	if archiveSynced && minUnpinnedInboxTS > 0 && len(topConvIDs) > 0 {
+		for _, liveID := range e.liveConversationsSince(syncStartedAt.Add(-5 * time.Second)) {
+			seenConvIDs[liveID] = true
+		}
+		for _, inFlightConvID := range e.snapshotInFlightConversations() {
+			seenConvIDs[inFlightConvID] = true
+		}
+		pruneFloor := minUnpinnedInboxTS
+		if len(inboxResp.GetConversations()) >= 75 {
+			// Avoid pruning an un-fetched page-2 inbox thread sharing the exact boundary millisecond
+			pruneFloor = minUnpinnedInboxTS + 1
+		}
+		var pruned []string
+		var pruneErr error
+		if !e.store.RunIfEpoch(syncEpoch, func() {
+			pruned, pruneErr = e.store.DeleteInboxConversationsNotInWindow(pruneFloor, seenConvIDs)
+		}) {
+			return nil
+		}
+		if pruneErr == nil {
 			for _, id := range pruned {
 				e.broadcast(protocol.Event{
 					Type:           "conversation_deleted",
@@ -1159,33 +2292,42 @@ func (e *Engine) FullSync(ctx context.Context) error {
 	}
 
 	// Clean up any previously misclassified MESSAGE_DELETED OTP rows stored as system messages
-	e.cleanupMisclassifiedDeletedOTPs()
+	if !e.store.RunIfEpoch(syncEpoch, func() {
+		e.cleanupMisclassifiedDeletedOTPs()
+	}) {
+		return nil
+	}
 
-	// 3. Sync Google Contacts for fast autocomplete
-	go e.syncContacts(ctx)
+	// 3. Sync Google Contacts for fast autocomplete (bound to session context)
+	contactCtx := sessionCtx
+	if contactCtx == nil {
+		contactCtx = e.ctx
+	}
+	go e.syncContacts(contactCtx, c)
 
 	// 4. Backfill recent messages for the top 20 inbox conversations so FTS5 search & thread switching are instant
 	limit := min(len(topConvIDs), 20)
 	for i := 0; i < limit; i++ {
-		if ctx.Err() != nil {
+		if !e.isClientActive(c, syncCtx) {
 			break
 		}
-		_, _ = e.FetchMessagesFromPhone(ctx, topConvIDs[i], 35)
+		_, _ = e.FetchMessagesFromPhone(syncCtx, topConvIDs[i], 35)
 	}
 
 	return nil
 }
 
-func (e *Engine) syncContacts(ctx context.Context) {
-	e.mu.RLock()
-	c := e.client
-	e.mu.RUnlock()
-	if c == nil {
+func (e *Engine) syncContacts(ctx context.Context, c *libgm.Client) {
+	contactEpoch := e.store.Epoch()
+	if c == nil || !e.isClientActive(c, ctx) {
 		return
 	}
 	var all []protocol.Contact
 	pageToken := ""
 	for page := 0; page < 10; page++ {
+		if !e.isClientActive(c, ctx) {
+			return
+		}
 		resp, err := c.ListContacts(ctx, pageToken)
 		if err != nil {
 			break
@@ -1210,8 +2352,10 @@ func (e *Engine) syncContacts(ctx context.Context) {
 		}
 		pageToken = resp.GetNextPageToken()
 	}
-	if len(all) > 0 {
-		_ = e.store.UpsertContacts(all)
+	if len(all) > 0 && e.isClientActive(c, ctx) {
+		e.store.RunIfEpoch(contactEpoch, func() {
+			_ = e.store.UpsertContacts(all)
+		})
 	}
 }
 
@@ -1223,11 +2367,13 @@ func (e *Engine) FetchMessagesPageFromPhone(ctx context.Context, convID string, 
 	if count <= 0 {
 		count = 50
 	}
+	fetchEpoch := e.store.Epoch()
 	e.mu.RLock()
 	c := e.client
+	fetchAccountGen := e.accountGen
 	e.mu.RUnlock()
 	if c == nil {
-		return e.store.ListMessages(convID, int(count), beforeTS)
+		return e.store.ListMessages(convID, int(count), beforeTS, beforeID)
 	}
 
 	var cursor *gmproto.Cursor
@@ -1238,9 +2384,13 @@ func (e *Engine) FetchMessagesPageFromPhone(ctx context.Context, convID string, 
 		}
 	}
 
+	fetchStartedAt := time.Now()
 	resp, err := c.FetchMessages(ctx, convID, count, cursor)
 	if err != nil {
-		return e.store.ListMessages(convID, int(count), beforeTS)
+		return e.store.ListMessages(convID, int(count), beforeTS, beforeID)
+	}
+	if !e.isClientActive(c, ctx) || e.currentAccountGen() != fetchAccountGen {
+		return e.store.ListMessages(convID, int(count), beforeTS, beforeID)
 	}
 	conv, _ := e.store.GetConversation(convID)
 	// Insert oldest-first so quoted replies can resolve earlier parent messages in the same batch
@@ -1248,30 +2398,79 @@ func (e *Engine) FetchMessagesPageFromPhone(ctx context.Context, convID string, 
 	fetchedIDs := make(map[string]bool, len(rawMsgs))
 	var minFetchedTS int64
 	for i := len(rawMsgs) - 1; i >= 0; i-- {
+		if !e.isClientActive(c, ctx) || e.currentAccountGen() != fetchAccountGen {
+			return e.store.ListMessages(convID, int(count), beforeTS, beforeID)
+		}
 		rm := rawMsgs[i]
 		if isDeletedMessageStatus(rm.GetMessageStatus().GetStatus()) {
 			if id := rm.GetMessageID(); id != "" {
-				_ = e.store.DeleteMessage(id)
+				if !e.store.RunIfEpoch(fetchEpoch, func() {
+					_ = e.store.DeleteMessage(id)
+				}) {
+					return e.store.ListMessages(convID, int(count), beforeTS, beforeID)
+				}
 				e.broadcast(protocol.Event{Type: "message_deleted", Timestamp: protocol.NowMs(), ConversationID: convID, MessageID: id})
 			}
 			continue
 		}
-		msg := e.convertMessage(rm, conv)
-		_, _ = e.store.UpsertMessage(msg)
+		var msg protocol.Message
+		if !e.store.RunIfEpoch(fetchEpoch, func() {
+			msg = e.convertMessage(rm, conv)
+			_, _ = e.store.UpsertMessage(msg)
+		}) {
+			return e.store.ListMessages(convID, int(count), beforeTS, beforeID)
+		}
 		fetchedIDs[msg.ID] = true
 		if msg.Timestamp > 0 && (minFetchedTS == 0 || msg.Timestamp < minFetchedTS) {
 			minFetchedTS = msg.Timestamp
 		}
 	}
-	// When fetching the latest page, prune cached messages in the fetched window that Android deleted
-	if beforeID == "" && beforeTS == 0 && minFetchedTS > 0 {
-		if pruned, err := e.store.DeleteMessagesNotInWindow(convID, minFetchedTS, fetchedIDs); err == nil {
+	if !e.isClientActive(c, ctx) || e.currentAccountGen() != fetchAccountGen {
+		return e.store.ListMessages(convID, int(count), beforeTS, beforeID)
+	}
+	// When fetching the latest page, mark history synced, prune deleted messages in [pruneMinTS, +inf)
+	// (protecting any live messages arriving during the RPC via liveMessagesSince), and sweep stale >20s local "sending" rows.
+	if beforeID == "" && beforeTS == 0 {
+		for _, liveID := range e.liveMessagesSince(fetchStartedAt.Add(-5 * time.Second)) {
+			fetchedIDs[liveID] = true
+		}
+		inFlight := e.snapshotInFlightSends()
+		// If the phone returned the entire thread (< count messages and no next-page cursor), prune from timestamp 0 so deleted oldest messages prune too.
+		// If the page is truncated (more pages exist), start pruning at minFetchedTS+1 so an un-fetched page-2 message sharing exact ms minFetchedTS is never deleted.
+		hasMorePages := len(rawMsgs) >= int(count) || (resp.GetCursor() != nil && resp.GetCursor().GetLastItemID() != "")
+		shouldPrune := !hasMorePages || minFetchedTS > 0
+		pruneMinTS := int64(0)
+		if hasMorePages {
+			pruneMinTS = minFetchedTS + 1
+		}
+		var (
+			pruned   []string
+			pruneErr error
+			stale    []protocol.Message
+			staleErr error
+		)
+		if !e.store.RunIfEpoch(fetchEpoch, func() {
+			_ = e.store.MarkConversationHistorySynced(convID)
+			if shouldPrune {
+				pruned, pruneErr = e.store.DeleteMessagesNotInWindow(convID, pruneMinTS, 0, fetchedIDs)
+			}
+			stale, staleErr = e.store.MarkStaleSendingInConversationAsFailed(convID, protocol.NowMs()-20_000, inFlight)
+		}) {
+			return e.store.ListMessages(convID, int(count), beforeTS, beforeID)
+		}
+		if shouldPrune && pruneErr == nil {
 			for _, id := range pruned {
 				e.broadcast(protocol.Event{Type: "message_deleted", Timestamp: protocol.NowMs(), ConversationID: convID, MessageID: id})
 			}
 		}
+		if staleErr == nil {
+			for i := range stale {
+				m := stale[i]
+				e.broadcast(protocol.Event{Type: "message", Timestamp: protocol.NowMs(), ConversationID: convID, Message: &m})
+			}
+		}
 	}
-	return e.store.ListMessages(convID, int(count), beforeTS)
+	return e.store.ListMessages(convID, int(count), beforeTS, beforeID)
 }
 
 func (e *Engine) periodicSyncWorker() {
@@ -1297,11 +2496,13 @@ func (e *Engine) periodicSyncWorker() {
 			// keeping the Gaia login alive long-term without re-signing in.
 			e.mu.RLock()
 			c := e.client
+			canRefresh := c != nil && c.IsLoggedIn() && !e.paused &&
+				e.state != protocol.StateUnpaired && e.state != protocol.StatePairing && e.state != protocol.StateAuthExpired
 			e.mu.RUnlock()
-			if c != nil && c.IsLoggedIn() {
+			if canRefresh {
 				ctx, cancel := context.WithTimeout(e.ctx, 20*time.Second)
-				if err := c.FetchConfig(ctx); err == nil {
-					_ = e.saveSession(c.AuthData)
+				if err := c.FetchConfig(ctx); err == nil && e.isClientActive(c, ctx) {
+					_ = e.saveSessionForClient(c)
 				}
 				cancel()
 			}
@@ -1323,6 +2524,13 @@ func (e *Engine) SendMessage(ctx context.Context, req protocol.SendMessageReques
 		tmpID = gmutil.GenerateTmpID()
 	}
 
+	e.mu.RLock()
+	sendAccountGen := e.accountGen
+	curState := e.state
+	e.mu.RUnlock()
+	if curState == protocol.StateUnpaired || curState == protocol.StatePairing || curState == protocol.StateAuthExpired {
+		return nil, errors.New("not paired with Google Messages")
+	}
 	conv, _ := e.store.GetConversation(req.ConversationID)
 	now := protocol.NowMs()
 
@@ -1349,23 +2557,63 @@ func (e *Engine) SendMessage(ctx context.Context, req protocol.SendMessageReques
 		IsRCS:          conv != nil && conv.IsRCS,
 		ReplyTo:        replyInfo,
 	}
+	e.outboxClaimMu.Lock()
+	e.mu.RLock()
+	genOK := e.accountGen == sendAccountGen
+	curState = e.state
+	e.mu.RUnlock()
+	if !genOK || curState == protocol.StateUnpaired || curState == protocol.StatePairing || curState == protocol.StateAuthExpired {
+		e.outboxClaimMu.Unlock()
+		return nil, errors.New("not paired with Google Messages")
+	}
 	_, _ = e.store.UpsertMessage(optimistic)
-	_ = e.store.SetDraft(req.ConversationID, "")
-
+	if !req.PreserveDraft {
+		_ = e.store.SetDraft(req.ConversationID, "")
+	}
 	if conv != nil {
 		conv.PreviewText = "You: " + req.Text
 		conv.LastMessageID = tmpID
 		conv.LastMessageTimestamp = now
 		conv.Unread = false
 		conv.UnreadCount = 0
-		conv.Draft = ""
+		if !req.PreserveDraft {
+			conv.Draft = ""
+		}
 		_ = e.store.UpsertConversation(*conv)
-		e.broadcast(protocol.Event{Type: "conversation", Timestamp: now, ConversationID: conv.ID, Conversation: conv})
 	}
-	e.broadcast(protocol.Event{Type: "message", Timestamp: now, ConversationID: req.ConversationID, Message: &optimistic})
+	e.recordLiveConversation(req.ConversationID)
+	e.markSendInFlight(tmpID, req.ConversationID)
+	e.outboxClaimMu.Unlock()
 
-	sendResp, err := e.sendLiveText(ctx, req, tmpID, conv)
+	if conv != nil {
+		convCopy := *conv
+		e.broadcast(protocol.Event{Type: "conversation", Timestamp: now, ConversationID: convCopy.ID, Conversation: &convCopy})
+	}
+	initMsgCopy := optimistic
+	e.broadcast(protocol.Event{Type: "message", Timestamp: now, ConversationID: req.ConversationID, Message: &initMsgCopy})
+
+	sendResp, err := e.sendLiveText(ctx, req, tmpID, conv, sendAccountGen)
+	// Abort without resurrecting rows into a wiped store if Unpair() or a new pairing ran mid-send
+	if e.currentAccountGen() != sendAccountGen {
+		e.clearSendInFlight(tmpID)
+		return nil, errors.New("unpaired while sending")
+	}
+	// If the phone's long-poll echo already confirmed and replaced tmpID while SendMessage was in flight,
+	// return that confirmed row without re-inserting tmpID or enqueueing a duplicate outbox send!
 	if err != nil {
+		// Serialize queued-row write, outbox enqueue, and clearing inFlightSends under outboxClaimMu
+		// so DeleteMessage cannot slip between UpsertMessage("queued") and EnqueueOutbox.
+		e.outboxClaimMu.Lock()
+		if e.currentAccountGen() != sendAccountGen {
+			e.clearSendInFlight(tmpID)
+			e.outboxClaimMu.Unlock()
+			return nil, errors.New("unpaired while sending")
+		}
+		if confirmed, _ := e.store.GetConfirmedMessageByTmpID(tmpID); confirmed != nil {
+			e.clearSendInFlight(tmpID)
+			e.outboxClaimMu.Unlock()
+			return confirmed, nil
+		}
 		// Network/transport failure: queue in persistent outbox for automatic retry when phone reconnects
 		optimistic.Status = "queued"
 		optimistic.StatusText = "Queued — will send when phone reconnects"
@@ -1380,28 +2628,54 @@ func (e *Engine) SendMessage(ctx context.Context, req protocol.SendMessageReques
 			CreatedAt:      now,
 			LastError:      err.Error(),
 		})
-		e.broadcast(protocol.Event{Type: "message", Timestamp: protocol.NowMs(), ConversationID: req.ConversationID, Message: &optimistic})
+		e.clearSendInFlight(tmpID)
+		e.outboxClaimMu.Unlock()
+		queuedCopy := optimistic
+		e.broadcast(protocol.Event{Type: "message", Timestamp: protocol.NowMs(), ConversationID: req.ConversationID, Message: &queuedCopy})
 		e.broadcastStatus()
-		return &optimistic, nil
+		retCopy := optimistic
+		return &retCopy, nil
+	}
+
+	if confirmed, _ := e.store.GetConfirmedMessageByTmpID(tmpID); confirmed != nil {
+		e.clearSendInFlight(tmpID)
+		return confirmed, nil
 	}
 
 	if failReason := e.checkSendResponse(sendResp); failReason != "" {
+		e.outboxClaimMu.Lock()
+		if e.currentAccountGen() != sendAccountGen {
+			e.clearSendInFlight(tmpID)
+			e.outboxClaimMu.Unlock()
+			return nil, errors.New("unpaired while sending")
+		}
 		optimistic.Status = "failed"
 		optimistic.StatusText = failReason
 		_, _ = e.store.UpsertMessage(optimistic)
-		e.broadcast(protocol.Event{Type: "message", Timestamp: protocol.NowMs(), ConversationID: req.ConversationID, Message: &optimistic})
-		return &optimistic, nil
+		e.clearSendInFlight(tmpID)
+		e.outboxClaimMu.Unlock()
+		failedCopy := optimistic
+		e.broadcast(protocol.Event{Type: "message", Timestamp: protocol.NowMs(), ConversationID: req.ConversationID, Message: &failedCopy})
+		retCopy := optimistic
+		return &retCopy, nil
 	}
 
 	// Keep status as "sending" until the phone's real remote echo confirms sent/delivered/read/failed!
 	e.schedulePendingReconcile(req.ConversationID, tmpID)
+	if cur, _ := e.store.GetMessage(tmpID); cur != nil {
+		return cur, nil
+	}
 	return &optimistic, nil
 }
 
-func (e *Engine) sendLiveText(ctx context.Context, req protocol.SendMessageRequest, tmpID string, conv *protocol.Conversation) (*gmproto.SendMessageResponse, error) {
+func (e *Engine) sendLiveText(ctx context.Context, req protocol.SendMessageRequest, tmpID string, conv *protocol.Conversation, expectedAccountGen uint64) (*gmproto.SendMessageResponse, error) {
 	e.mu.RLock()
 	c := e.client
+	genOK := e.accountGen == expectedAccountGen
 	e.mu.RUnlock()
+	if !genOK {
+		return nil, errors.New("unpaired while sending")
+	}
 	if c == nil {
 		return nil, errors.New("not connected to Google Messages")
 	}
@@ -1439,10 +2713,11 @@ func (e *Engine) sendLiveText(ctx context.Context, req protocol.SendMessageReque
 	return c.SendMessage(ctx, payload)
 }
 
-func (e *Engine) SendMedia(ctx context.Context, convID, caption, replyToID, fileName, mimeType string, data []byte) (*protocol.Message, error) {
+func (e *Engine) SendMedia(ctx context.Context, convID, caption, replyToID, fileName, mimeType string, data []byte, preserveDraft ...bool) (*protocol.Message, error) {
 	if convID == "" || len(data) == 0 {
 		return nil, errors.New("conversationId and media data are required")
 	}
+	keepDraft := len(preserveDraft) > 0 && preserveDraft[0]
 	if mimeType == "" {
 		mimeType = http.DetectContentType(data)
 	}
@@ -1455,15 +2730,50 @@ func (e *Engine) SendMedia(ctx context.Context, convID, caption, replyToID, file
 		fileName = "attachment" + ext
 	}
 
+	sendEpoch := e.store.Epoch()
+	e.mu.RLock()
+	c := e.client
+	sendAccountGen := e.accountGen
+	curState := e.state
+	e.mu.RUnlock()
+	if curState == protocol.StateUnpaired || curState == protocol.StatePairing || curState == protocol.StateAuthExpired {
+		return nil, errors.New("not paired with Google Messages")
+	}
+	if c == nil {
+		return nil, errors.New("not connected to Google Messages")
+	}
+
 	tmpID := gmutil.GenerateTmpID()
 	mediaID := "local_" + uuid.NewString()
 	localPath := filepath.Join(e.store.MediaDir(), mediaID+"_"+filepath.Base(fileName))
-	if err := os.WriteFile(localPath, data, 0o600); err != nil {
-		return nil, err
+	var writeErr error
+	if !e.store.RunIfEpoch(sendEpoch, func() {
+		writeErr = atomicWriteFile(localPath, data, 0o600)
+	}) {
+		return nil, errors.New("unpaired while sending")
+	}
+	if writeErr != nil {
+		return nil, writeErr
+	}
+	if e.currentAccountGen() != sendAccountGen {
+		_ = os.Remove(localPath)
+		return nil, errors.New("unpaired while sending")
 	}
 
 	conv, _ := e.store.GetConversation(convID)
 	now := protocol.NowMs()
+
+	var replyInfo *protocol.ReplyInfo
+	if replyToID != "" {
+		if orig, _ := e.store.GetMessage(replyToID); orig != nil {
+			replyInfo = &protocol.ReplyInfo{
+				MessageID: orig.ID,
+				Sender:    orig.SenderName,
+				Preview:   orig.Text,
+			}
+		}
+	}
+
 	att := protocol.MediaAttachment{
 		MediaID:   mediaID,
 		FileName:  fileName,
@@ -1482,31 +2792,66 @@ func (e *Engine) SendMedia(ctx context.Context, convID, caption, replyToID, file
 		Status:         "sending",
 		IsRCS:          conv != nil && conv.IsRCS,
 		Attachments:    []protocol.MediaAttachment{att},
+		ReplyTo:        replyInfo,
+	}
+	e.outboxClaimMu.Lock()
+	e.mu.RLock()
+	genOK := e.accountGen == sendAccountGen
+	curState = e.state
+	e.mu.RUnlock()
+	if !genOK || curState == protocol.StateUnpaired || curState == protocol.StatePairing || curState == protocol.StateAuthExpired {
+		e.outboxClaimMu.Unlock()
+		_ = os.Remove(localPath)
+		return nil, errors.New("not paired with Google Messages")
 	}
 	_, _ = e.store.UpsertMessage(msg)
-	e.broadcast(protocol.Event{Type: "message", Timestamp: now, ConversationID: convID, Message: &msg})
+	if !keepDraft {
+		_ = e.store.SetDraft(convID, "")
+	}
 	if conv != nil {
 		conv.LastMessageID = tmpID
 		conv.LastMessageTimestamp = now
 		conv.PreviewText = formatMessagePreview(msg)
+		if !keepDraft {
+			conv.Draft = ""
+		}
 		_ = e.store.UpsertConversation(*conv)
-		e.broadcast(protocol.Event{Type: "conversation", Timestamp: now, ConversationID: convID, Conversation: conv})
 	}
+	e.recordLiveConversation(convID)
+	e.markSendInFlight(tmpID, convID)
+	e.outboxClaimMu.Unlock()
 
-	e.mu.RLock()
-	c := e.client
-	e.mu.RUnlock()
-	if c == nil {
-		return nil, errors.New("not connected to Google Messages")
+	initMediaCopy := msg
+	e.broadcast(protocol.Event{Type: "message", Timestamp: now, ConversationID: convID, Message: &initMediaCopy})
+	if conv != nil {
+		convCopy := *conv
+		e.broadcast(protocol.Event{Type: "conversation", Timestamp: now, ConversationID: convID, Conversation: &convCopy})
 	}
 
 	mediaContent, err := c.UploadMedia(ctx, data, fileName, mimeType)
 	if err != nil {
+		e.outboxClaimMu.Lock()
+		if e.currentAccountGen() != sendAccountGen {
+			e.clearSendInFlight(tmpID)
+			e.outboxClaimMu.Unlock()
+			_ = os.Remove(localPath)
+			return nil, errors.New("unpaired while sending")
+		}
 		msg.Status = "failed"
 		msg.StatusText = err.Error()
 		_, _ = e.store.UpsertMessage(msg)
-		e.broadcast(protocol.Event{Type: "message", Timestamp: protocol.NowMs(), ConversationID: convID, Message: &msg})
-		return nil, fmt.Errorf("upload media: %w", err)
+		e.clearSendInFlight(tmpID)
+		e.outboxClaimMu.Unlock()
+		failedCopy := msg
+		e.broadcast(protocol.Event{Type: "message", Timestamp: protocol.NowMs(), ConversationID: convID, Message: &failedCopy})
+		// Return persisted failed message (HTTP 200) so the timeline's Retry button is the single source of truth
+		retCopy := msg
+		return &retCopy, nil
+	}
+	if e.currentAccountGen() != sendAccountGen {
+		e.clearSendInFlight(tmpID)
+		_ = os.Remove(localPath)
+		return nil, errors.New("unpaired while sending")
 	}
 
 	infos := []*gmproto.MessageInfo{{
@@ -1538,24 +2883,56 @@ func (e *Engine) SendMedia(ctx context.Context, convID, caption, replyToID, file
 		payload.Reply = &gmproto.ReplyPayload{MessageID: replyToID}
 	}
 	sendResp, err := c.SendMessage(ctx, payload)
+	if e.currentAccountGen() != sendAccountGen {
+		e.clearSendInFlight(tmpID)
+		_ = os.Remove(localPath)
+		return nil, errors.New("unpaired while sending")
+	}
+	if confirmed, _ := e.store.GetConfirmedMessageByTmpID(tmpID); confirmed != nil {
+		e.clearSendInFlight(tmpID)
+		return confirmed, nil
+	}
 	if err != nil {
+		e.outboxClaimMu.Lock()
+		if e.currentAccountGen() != sendAccountGen {
+			e.clearSendInFlight(tmpID)
+			e.outboxClaimMu.Unlock()
+			return nil, errors.New("unpaired while sending")
+		}
 		msg.Status = "failed"
 		msg.StatusText = err.Error()
 		_, _ = e.store.UpsertMessage(msg)
-		e.broadcast(protocol.Event{Type: "message", Timestamp: protocol.NowMs(), ConversationID: convID, Message: &msg})
-		return nil, err
+		e.clearSendInFlight(tmpID)
+		e.outboxClaimMu.Unlock()
+		failedCopy := msg
+		e.broadcast(protocol.Event{Type: "message", Timestamp: protocol.NowMs(), ConversationID: convID, Message: &failedCopy})
+		retCopy := msg
+		return &retCopy, nil
 	}
 
 	if failReason := e.checkSendResponse(sendResp); failReason != "" {
+		e.outboxClaimMu.Lock()
+		if e.currentAccountGen() != sendAccountGen {
+			e.clearSendInFlight(tmpID)
+			e.outboxClaimMu.Unlock()
+			return nil, errors.New("unpaired while sending")
+		}
 		msg.Status = "failed"
 		msg.StatusText = failReason
 		_, _ = e.store.UpsertMessage(msg)
-		e.broadcast(protocol.Event{Type: "message", Timestamp: protocol.NowMs(), ConversationID: convID, Message: &msg})
-		return &msg, nil
+		e.clearSendInFlight(tmpID)
+		e.outboxClaimMu.Unlock()
+		failedCopy := msg
+		e.broadcast(protocol.Event{Type: "message", Timestamp: protocol.NowMs(), ConversationID: convID, Message: &failedCopy})
+		retCopy := msg
+		return &retCopy, nil
 	}
 
 	// Stay in "sending" until the phone's real remote echo confirms sent/delivered/read/failed
 	e.schedulePendingReconcile(convID, tmpID)
+	if cur, _ := e.store.GetMessage(tmpID); cur != nil {
+		return cur, nil
+	}
 	return &msg, nil
 }
 
@@ -1602,32 +2979,90 @@ func (e *Engine) checkSendResponse(resp *gmproto.SendMessageResponse) string {
 }
 
 // schedulePendingReconcile checks after 18s if an optimistic "sending" message was never echoed
-// back by the phone, fetching the latest thread messages from the phone and marking it failed if still unconfirmed.
+// back by the phone, fetching the latest thread messages from the phone and marking it failed only if
+// the phone was actively queried and still did not confirm the send.
 func (e *Engine) schedulePendingReconcile(convID, tmpID string) {
+	reconcileEpoch := e.store.Epoch()
+	reconcileAccountGen := e.currentAccountGen()
+	e.markSendInFlight(tmpID, convID)
 	go func() {
+		defer e.clearSendInFlight(tmpID)
 		select {
 		case <-e.ctx.Done():
 			return
 		case <-time.After(18 * time.Second):
 		}
+		if e.currentAccountGen() != reconcileAccountGen {
+			return
+		}
 		cur, err := e.store.GetMessage(tmpID)
 		if err != nil || cur == nil || cur.Status != "sending" {
 			return
 		}
+		e.mu.RLock()
+		c := e.client
+		connected := c != nil && !e.paused && e.state == protocol.StateConnected && e.accountGen == reconcileAccountGen
+		e.mu.RUnlock()
+		if !connected {
+			// Paused or offline (e.g., screen locked or backgrounded) — do NOT falsely mark a sent message failed;
+			// the next sync on resume will reconcile it.
+			return
+		}
 		ctx, cancel := context.WithTimeout(e.ctx, 15*time.Second)
-		_, _ = e.FetchMessagesFromPhone(ctx, convID, 15)
+		resp, err := c.FetchMessages(ctx, convID, 15, nil)
 		cancel()
-		// Re-check: if FetchMessagesFromPhone replaced tmpID with the real server message, GetMessage(tmpID) is nil.
-		stillTmp, err := e.store.GetMessage(tmpID)
-		if err == nil && stillTmp != nil && stillTmp.Status == "sending" {
-			stillTmp.Status = "failed"
-			stillTmp.StatusText = "Not Delivered — phone did not confirm send"
-			_, _ = e.store.UpsertMessage(*stillTmp)
+		if err != nil || !e.isClientActive(c, e.ctx) || e.currentAccountGen() != reconcileAccountGen {
+			return
+		}
+		conv, _ := e.store.GetConversation(convID)
+		rawMsgs := resp.GetMessages()
+		for i := len(rawMsgs) - 1; i >= 0; i-- {
+			if !e.isClientActive(c, e.ctx) || e.currentAccountGen() != reconcileAccountGen {
+				return
+			}
+			rm := rawMsgs[i]
+			if isDeletedMessageStatus(rm.GetMessageStatus().GetStatus()) {
+				continue
+			}
+			var (
+				msg   protocol.Message
+				isNew bool
+			)
+			if !e.store.RunIfEpoch(reconcileEpoch, func() {
+				msg = e.convertMessage(rm, conv)
+				isNew, _ = e.store.UpsertMessage(msg)
+			}) {
+				return
+			}
+			if isNew || msg.TmpID == tmpID {
+				e.broadcast(protocol.Event{
+					Type:           "message",
+					Timestamp:      protocol.NowMs(),
+					ConversationID: convID,
+					Message:        &msg,
+				})
+			}
+		}
+		// Re-check atomically under outboxClaimMu: if the live phone fetch replaced tmpID with the real server message, GetMessage(tmpID) is nil.
+		var failedMsg *protocol.Message
+		e.outboxClaimMu.Lock()
+		if e.currentAccountGen() == reconcileAccountGen {
+			stillTmp, err := e.store.GetMessage(tmpID)
+			if err == nil && stillTmp != nil && stillTmp.Status == "sending" {
+				stillTmp.Status = "failed"
+				stillTmp.StatusText = "Not Delivered — phone did not confirm send"
+				_, _ = e.store.UpsertMessage(*stillTmp)
+				failedMsg = stillTmp
+			}
+		}
+		e.clearSendInFlight(tmpID)
+		e.outboxClaimMu.Unlock()
+		if failedMsg != nil {
 			e.broadcast(protocol.Event{
 				Type:           "message",
 				Timestamp:      protocol.NowMs(),
 				ConversationID: convID,
-				Message:        stillTmp,
+				Message:        failedMsg,
 			})
 		}
 	}()
@@ -1638,29 +3073,68 @@ func (e *Engine) SendReaction(ctx context.Context, req protocol.ReactionRequest)
 		return errors.New("messageId and emoji are required")
 	}
 
+	reactEpoch := e.store.Epoch()
+	e.mu.RLock()
+	c := e.client
+	reactAccountGen := e.accountGen
+	e.mu.RUnlock()
+	if c == nil {
+		return errors.New("not connected")
+	}
+
 	conv, _ := e.store.GetConversation(req.ConversationID)
 	myID := resolveOutgoingParticipantID(conv)
 	if myID == "" {
 		myID = "me"
 	}
 
-	// Update local store optimistically using the real self participant ID
-	if msg, _ := e.store.GetMessage(req.MessageID); msg != nil {
-		msg.Reactions = applyLocalReaction(msg.Reactions, myID, req.Emoji, req.Action)
-		_, _ = e.store.UpsertMessage(*msg)
+	// Capture original reactions so we can roll back cleanly if the phone rejects the RPC
+	var prevMsg *protocol.Message
+	var prevReactions []protocol.Reaction
+	var optimisticMsg *protocol.Message
+	if !e.store.RunIfEpoch(reactEpoch, func() {
+		if msg, _ := e.store.GetMessage(req.MessageID); msg != nil {
+			cp := *msg
+			prevMsg = &cp
+			prevReactions = append([]protocol.Reaction(nil), msg.Reactions...)
+			msg.Reactions = applyLocalReaction(msg.Reactions, myID, req.Emoji, req.Action)
+			_, _ = e.store.UpsertMessage(*msg)
+			optimisticMsg = msg
+		}
+	}) {
+		return errors.New("unpaired")
+	}
+	if optimisticMsg != nil {
 		e.broadcast(protocol.Event{
 			Type:           "message",
 			Timestamp:      protocol.NowMs(),
-			ConversationID: msg.ConversationID,
-			Message:        msg,
+			ConversationID: optimisticMsg.ConversationID,
+			Message:        optimisticMsg,
 		})
 	}
 
-	e.mu.RLock()
-	c := e.client
-	e.mu.RUnlock()
-	if c == nil {
-		return errors.New("not connected")
+	rollback := func() {
+		if prevMsg == nil || e.currentAccountGen() != reactAccountGen {
+			return
+		}
+		rolledBack := false
+		e.store.RunIfEpoch(reactEpoch, func() {
+			// Never resurrect a message that was deleted while the reaction RPC was in flight
+			if cur, _ := e.store.GetMessage(prevMsg.ID); cur == nil {
+				return
+			}
+			prevMsg.Reactions = prevReactions
+			_, _ = e.store.UpsertMessage(*prevMsg)
+			rolledBack = true
+		})
+		if rolledBack {
+			e.broadcast(protocol.Event{
+				Type:           "message",
+				Timestamp:      protocol.NowMs(),
+				ConversationID: prevMsg.ConversationID,
+				Message:        prevMsg,
+			})
+		}
 	}
 
 	action := gmproto.SendReactionRequest_ADD
@@ -1678,35 +3152,78 @@ func (e *Engine) SendReaction(ctx context.Context, req protocol.ReactionRequest)
 		SIMPayload:   e.resolveSIMPayload(conv, 0),
 	})
 	if err != nil {
+		rollback()
 		return err
 	}
 	if !resp.GetSuccess() {
+		rollback()
 		return errors.New("phone rejected reaction")
 	}
 	return nil
 }
 
 func (e *Engine) DeleteMessage(ctx context.Context, convID, messageID string) error {
-	_ = e.store.DeleteMessage(messageID)
+	deleteEpoch := e.store.Epoch()
+	// Atomically check inFlightSends vs outbox under outboxClaimMu so DeleteMessage cannot race with flushOutbox claiming the same item.
+	e.outboxClaimMu.Lock()
+	if e.isSendInFlight(messageID) {
+		e.outboxClaimMu.Unlock()
+		return errors.New("message is still sending — wait a moment and try again")
+	}
+	existing, _ := e.store.GetMessage(messageID)
+	isQueued := e.store.HasOutbox(messageID)
+	isLocalUnsent := isQueued
+	if !isLocalUnsent && existing != nil {
+		isTmpRow := strings.HasPrefix(messageID, "tmp_") || (existing.TmpID != "" && existing.ID == existing.TmpID)
+		if isTmpRow {
+			switch existing.Status {
+			case "failed", "queued":
+				isLocalUnsent = true
+			case "sending":
+				e.outboxClaimMu.Unlock()
+				return errors.New("message is still sending — wait a moment and try again")
+			}
+		}
+	} else if !isLocalUnsent && strings.HasPrefix(messageID, "tmp_") {
+		isLocalUnsent = true
+	}
+	if isLocalUnsent {
+		// Remove from outbox atomically while holding outboxClaimMu so flushOutbox cannot claim it
+		_ = e.store.RemoveOutbox(messageID)
+	}
+	e.outboxClaimMu.Unlock()
+	if !isLocalUnsent {
+		e.mu.RLock()
+		c := e.client
+		e.mu.RUnlock()
+		if c == nil {
+			return errors.New("not connected to Google Messages")
+		}
+		resp, err := c.DeleteMessage(ctx, messageID)
+		if err != nil {
+			return err
+		}
+		if !resp.GetSuccess() {
+			return errors.New("phone rejected message delete")
+		}
+	}
+
+	if !e.store.RunIfEpoch(deleteEpoch, func() {
+		_ = e.store.RemoveOutbox(messageID)
+		_ = e.store.DeleteMessage(messageID)
+	}) {
+		return nil
+	}
 	e.broadcast(protocol.Event{
 		Type:           "message_deleted",
 		Timestamp:      protocol.NowMs(),
 		ConversationID: convID,
 		MessageID:      messageID,
 	})
-	e.mu.RLock()
-	c := e.client
-	e.mu.RUnlock()
-	if c == nil || strings.HasPrefix(messageID, "tmp_") {
-		return nil
+	if convID != "" {
+		e.refreshConversationPreviewAfterDelete(convID, messageID, deleteEpoch)
 	}
-	resp, err := c.DeleteMessage(ctx, messageID)
-	if err != nil {
-		return err
-	}
-	if !resp.GetSuccess() {
-		return errors.New("phone rejected message delete")
-	}
+	e.broadcastStatus()
 	return nil
 }
 
@@ -1759,12 +3276,16 @@ func (e *Engine) SetTyping(ctx context.Context, req protocol.TypingRequest) erro
 }
 
 func (e *Engine) UpdateConversation(ctx context.Context, convID string, req protocol.UpdateConversationRequest) error {
+	updateEpoch := e.store.Epoch()
 	t, f := true, false
-	var protoReq *gmproto.UpdateConversationRequest
+	var (
+		protoReq   *gmproto.UpdateConversationRequest
+		applyLocal func()
+	)
 
 	switch req.Action {
 	case "archive":
-		_ = e.store.SetConversationFlags(convID, &t, nil, nil, nil, nil)
+		applyLocal = func() { _ = e.store.SetConversationFlags(convID, &t, nil, nil, nil, nil) }
 		protoReq = &gmproto.UpdateConversationRequest{
 			ConversationID: convID,
 			Data: &gmproto.UpdateConversationRequest_UpdateData{
@@ -1775,7 +3296,10 @@ func (e *Engine) UpdateConversation(ctx context.Context, convID string, req prot
 			},
 		}
 	case "unarchive":
-		_ = e.store.SetConversationFlags(convID, &f, nil, nil, nil, nil)
+		applyLocal = func() {
+			e.recordLiveConversation(convID)
+			_ = e.store.SetConversationFlags(convID, &f, nil, nil, nil, nil)
+		}
 		protoReq = &gmproto.UpdateConversationRequest{
 			ConversationID: convID,
 			Data: &gmproto.UpdateConversationRequest_UpdateData{
@@ -1786,7 +3310,7 @@ func (e *Engine) UpdateConversation(ctx context.Context, convID string, req prot
 			},
 		}
 	case "mute":
-		_ = e.store.SetConversationFlags(convID, nil, &t, nil, nil, nil)
+		applyLocal = func() { _ = e.store.SetConversationFlags(convID, nil, &t, nil, nil, nil) }
 		protoReq = &gmproto.UpdateConversationRequest{
 			ConversationID: convID,
 			Action:         gmproto.ConversationActionStatus_MUTE_CONVERSATION,
@@ -1795,7 +3319,7 @@ func (e *Engine) UpdateConversation(ctx context.Context, convID string, req prot
 			},
 		}
 	case "unmute":
-		_ = e.store.SetConversationFlags(convID, nil, &f, nil, nil, nil)
+		applyLocal = func() { _ = e.store.SetConversationFlags(convID, nil, &f, nil, nil, nil) }
 		protoReq = &gmproto.UpdateConversationRequest{
 			ConversationID: convID,
 			Action:         gmproto.ConversationActionStatus_UNMUTE_CONVERSATION,
@@ -1804,11 +3328,11 @@ func (e *Engine) UpdateConversation(ctx context.Context, convID string, req prot
 			},
 		}
 	case "pin":
-		_ = e.store.SetConversationFlags(convID, nil, nil, &t, nil, nil)
+		applyLocal = func() { _ = e.store.SetConversationFlags(convID, nil, nil, &t, nil, nil) }
 	case "unpin":
-		_ = e.store.SetConversationFlags(convID, nil, nil, &f, nil, nil)
+		applyLocal = func() { _ = e.store.SetConversationFlags(convID, nil, nil, &f, nil, nil) }
 	case "mark_unread":
-		_ = e.store.SetConversationFlags(convID, nil, nil, nil, &t, nil)
+		applyLocal = func() { _ = e.store.SetConversationFlags(convID, nil, nil, nil, &t, nil) }
 		protoReq = &gmproto.UpdateConversationRequest{
 			ConversationID: convID,
 			Action:         gmproto.ConversationActionStatus_MARK_UNREAD,
@@ -1817,69 +3341,87 @@ func (e *Engine) UpdateConversation(ctx context.Context, convID string, req prot
 			},
 		}
 	case "rename":
-		_ = e.store.SetConversationFlags(convID, nil, nil, nil, nil, &req.Name)
+		trimmedName := strings.TrimSpace(req.Name)
+		if trimmedName == "" {
+			return errors.New("group name cannot be empty")
+		}
+		applyLocal = func() { _ = e.store.SetConversationFlags(convID, nil, nil, nil, nil, &trimmedName) }
 		protoReq = &gmproto.UpdateConversationRequest{
 			ConversationID: convID,
 			Action:         gmproto.ConversationActionStatus_RENAME_GROUP,
 			Data: &gmproto.UpdateConversationRequest_RenameData{
-				RenameData: &gmproto.RenameGroupData{Name: req.Name},
+				RenameData: &gmproto.RenameGroupData{Name: trimmedName},
 			},
 		}
 	case "delete":
-		conv, _ := e.store.GetConversation(convID)
-		_ = e.store.DeleteConversation(convID)
-		e.broadcast(protocol.Event{
-			Type:           "conversation_deleted",
-			Timestamp:      protocol.NowMs(),
-			ConversationID: convID,
-		})
-		e.broadcastStatus()
 		e.mu.RLock()
 		c := e.client
 		e.mu.RUnlock()
-		if c != nil {
-			phone := ""
-			if conv != nil {
-				for _, p := range conv.Participants {
-					if !p.IsMe && p.PhoneNumber != "" {
-						phone = p.PhoneNumber
-						break
-					}
+		if c == nil {
+			return errors.New("not connected to Google Messages")
+		}
+		conv, _ := e.store.GetConversation(convID)
+		phone := ""
+		if conv != nil {
+			for _, p := range conv.Participants {
+				if !p.IsMe && p.PhoneNumber != "" {
+					phone = p.PhoneNumber
+					break
 				}
 			}
-			return c.DeleteConversation(ctx, convID, phone)
+		}
+		if err := c.DeleteConversation(ctx, convID, phone); err != nil {
+			return err
+		}
+		if e.store.RunIfEpoch(updateEpoch, func() {
+			_ = e.store.DeleteConversation(convID)
+		}) {
+			e.broadcast(protocol.Event{
+				Type:           "conversation_deleted",
+				Timestamp:      protocol.NowMs(),
+				ConversationID: convID,
+			})
+			e.broadcastStatus()
 		}
 		return nil
 	default:
 		return fmt.Errorf("unknown action: %s", req.Action)
 	}
 
-	if conv, _ := e.store.GetConversation(convID); conv != nil {
+	if protoReq != nil {
+		e.mu.RLock()
+		c := e.client
+		e.mu.RUnlock()
+		if c == nil {
+			return errors.New("not connected to Google Messages")
+		}
+		resp, err := c.UpdateConversation(ctx, protoReq)
+		if err != nil {
+			return err
+		}
+		if resp != nil && !resp.GetSuccess() {
+			return fmt.Errorf("phone rejected %s action", req.Action)
+		}
+	}
+
+	var updatedConv *protocol.Conversation
+	if !e.store.RunIfEpoch(updateEpoch, func() {
+		if applyLocal != nil {
+			applyLocal()
+		}
+		updatedConv, _ = e.store.GetConversation(convID)
+	}) {
+		return nil
+	}
+	if updatedConv != nil {
 		e.broadcast(protocol.Event{
 			Type:           "conversation",
 			Timestamp:      protocol.NowMs(),
-			ConversationID: conv.ID,
-			Conversation:   conv,
+			ConversationID: updatedConv.ID,
+			Conversation:   updatedConv,
 		})
 	}
 	e.broadcastStatus()
-
-	if protoReq == nil {
-		return nil
-	}
-	e.mu.RLock()
-	c := e.client
-	e.mu.RUnlock()
-	if c == nil {
-		return nil
-	}
-	resp, err := c.UpdateConversation(ctx, protoReq)
-	if err != nil {
-		return err
-	}
-	if resp != nil && !resp.GetSuccess() {
-		e.logger.Warn().Str("conversation_id", convID).Str("action", req.Action).Msg("Phone reported UpdateConversation success=false")
-	}
 	return nil
 }
 
@@ -1888,8 +3430,10 @@ func (e *Engine) CreateConversation(ctx context.Context, req protocol.CreateConv
 		return nil, errors.New("at least one phone number is required")
 	}
 
+	createEpoch := e.store.Epoch()
 	e.mu.RLock()
 	c := e.client
+	createAccountGen := e.accountGen
 	e.mu.RUnlock()
 	if c == nil {
 		return nil, errors.New("not connected")
@@ -1921,8 +3465,22 @@ func (e *Engine) CreateConversation(ctx context.Context, req protocol.CreateConv
 	if err != nil {
 		return nil, err
 	}
+	if e.currentAccountGen() != createAccountGen {
+		return nil, errors.New("unpaired while creating conversation")
+	}
+	if resp.GetConversation() == nil {
+		return nil, errors.New("phone returned empty conversation")
+	}
 	conv := e.mergeExistingConversation(convertConversation(resp.GetConversation()))
-	_ = e.store.UpsertConversation(conv)
+	if conv.ID == "" {
+		return nil, errors.New("phone returned conversation without ID")
+	}
+	e.recordLiveConversation(conv.ID)
+	if !e.store.RunIfEpoch(createEpoch, func() {
+		_ = e.store.UpsertConversation(conv)
+	}) {
+		return nil, errors.New("unpaired while creating conversation")
+	}
 	e.broadcast(protocol.Event{Type: "conversation", Timestamp: protocol.NowMs(), ConversationID: conv.ID, Conversation: &conv})
 	return &conv, nil
 }
@@ -1962,21 +3520,25 @@ func (e *Engine) requestFullSizeImageOnce(messageID, actionMessageID string) {
 	}
 	key := messageID + ":" + actionMessageID
 	e.mu.Lock()
+	c := e.client
+	if c == nil {
+		e.mu.Unlock()
+		return
+	}
 	if _, seen := e.fullMediaRequested[key]; seen {
 		e.mu.Unlock()
 		return
 	}
 	e.fullMediaRequested[key] = struct{}{}
-	c := e.client
 	e.mu.Unlock()
-	if c == nil {
-		return
-	}
 	go func() {
 		ctx, cancel := context.WithTimeout(e.ctx, 20*time.Second)
 		defer cancel()
 		if _, err := c.GetFullSizeImage(ctx, messageID, actionMessageID); err != nil {
 			e.logger.Debug().Err(err).Str("message_id", messageID).Msg("GetFullSizeImage failed")
+			e.mu.Lock()
+			delete(e.fullMediaRequested, key)
+			e.mu.Unlock()
 		}
 	}()
 }
@@ -2005,12 +3567,41 @@ func decodeMediaKey(keyB64 string) ([]byte, error) {
 	return nil, lastErr
 }
 
+func isSafeCacheToken(s string) bool {
+	if s == "" || len(s) > 128 {
+		return false
+	}
+	for _, r := range s {
+		if !((r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '_' || r == '-') {
+			return false
+		}
+	}
+	return true
+}
+
 func safeMediaCacheKey(mediaID string) string {
-	if !strings.ContainsAny(mediaID, `/\:*?"<>|`) && (strings.HasPrefix(mediaID, "inline_") || strings.HasPrefix(mediaID, "local_")) {
+	if isSafeCacheToken(mediaID) && (strings.HasPrefix(mediaID, "inline_") || strings.HasPrefix(mediaID, "local_")) && len(mediaID) > 7 {
 		return mediaID
 	}
 	sum := sha256.Sum256([]byte(mediaID))
 	return "m_" + hex.EncodeToString(sum[:])
+}
+
+func safeAvatarCacheKey(participantID string) string {
+	sum := sha256.Sum256([]byte(participantID))
+	return "a_" + hex.EncodeToString(sum[:])
+}
+
+func atomicWriteFile(path string, data []byte, perm os.FileMode) error {
+	tmp := path + ".tmp." + uuid.NewString()
+	if err := os.WriteFile(tmp, data, perm); err != nil {
+		return err
+	}
+	if err := os.Rename(tmp, path); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	return nil
 }
 
 func extForMimeType(mimeType string) string {
@@ -2046,19 +3637,36 @@ func extForMimeType(mimeType string) string {
 
 func (e *Engine) GetMediaFile(ctx context.Context, mediaID, keyB64, mimeType string) (string, string, error) {
 	cacheKey := safeMediaCacheKey(mediaID)
-	// 1. Check disk cache first
-	matches, _ := filepath.Glob(filepath.Join(e.store.MediaDir(), cacheKey+"*"))
-	for _, path := range matches {
-		if st, err := os.Stat(path); err == nil && st.Size() > 0 {
-			if mimeType == "" {
-				mimeType = mime.TypeByExtension(filepath.Ext(path))
+	// 1. Check disk cache using exact prefix boundary (never glob-match metacharacters or sibling prefixes)
+	if entries, err := os.ReadDir(e.store.MediaDir()); err == nil {
+		for _, ent := range entries {
+			if ent.IsDir() {
+				continue
 			}
-			return path, mimeType, nil
+			name := ent.Name()
+			if strings.Contains(name, ".tmp.") {
+				continue
+			}
+			matched := name == cacheKey ||
+				strings.HasPrefix(name, cacheKey+".") ||
+				(strings.HasPrefix(cacheKey, "local_") && strings.HasPrefix(name, cacheKey+"_"))
+			if !matched {
+				continue
+			}
+			path := filepath.Join(e.store.MediaDir(), name)
+			if st, err := os.Stat(path); err == nil && st.Size() > 0 {
+				if mimeType == "" {
+					mimeType = mime.TypeByExtension(filepath.Ext(path))
+				}
+				return path, mimeType, nil
+			}
 		}
 	}
 
+	mediaEpoch := e.store.Epoch()
 	e.mu.RLock()
 	c := e.client
+	mediaAccountGen := e.accountGen
 	e.mu.RUnlock()
 	if c == nil {
 		return "", "", errors.New("not connected")
@@ -2078,6 +3686,9 @@ func (e *Engine) GetMediaFile(ctx context.Context, mediaID, keyB64, mimeType str
 	if err != nil {
 		return "", "", err
 	}
+	if e.currentAccountGen() != mediaAccountGen {
+		return "", "", errors.New("unpaired while downloading media")
+	}
 	if mimeType == "" || mimeType == "application/octet-stream" {
 		detected := http.DetectContentType(data)
 		if len(data) >= 12 && string(data[4:8]) == "ftyp" {
@@ -2090,8 +3701,14 @@ func (e *Engine) GetMediaFile(ctx context.Context, mediaID, keyB64, mimeType str
 	}
 	ext := extForMimeType(mimeType)
 	outPath := filepath.Join(e.store.MediaDir(), cacheKey+ext)
-	if err := os.WriteFile(outPath, data, 0o600); err != nil {
-		return "", "", err
+	var writeErr error
+	if !e.store.RunIfEpoch(mediaEpoch, func() {
+		writeErr = atomicWriteFile(outPath, data, 0o600)
+	}) {
+		return "", "", errors.New("unpaired while downloading media")
+	}
+	if writeErr != nil {
+		return "", "", writeErr
 	}
 	return outPath, mimeType, nil
 }
@@ -2100,12 +3717,14 @@ func (e *Engine) GetParticipantAvatar(ctx context.Context, participantID string)
 	if participantID == "" {
 		return nil, errors.New("participantId required")
 	}
-	cachePath := filepath.Join(e.store.AvatarsDir(), participantID+".jpg")
+	cachePath := filepath.Join(e.store.AvatarsDir(), safeAvatarCacheKey(participantID)+".jpg")
 	if b, err := os.ReadFile(cachePath); err == nil && len(b) > 0 {
 		return b, nil
 	}
+	avatarEpoch := e.store.Epoch()
 	e.mu.RLock()
 	c := e.client
+	avatarAccountGen := e.accountGen
 	e.mu.RUnlock()
 	if c == nil {
 		return nil, errors.New("not connected")
@@ -2118,7 +3737,14 @@ func (e *Engine) GetParticipantAvatar(ctx context.Context, participantID string)
 	if len(data) == 0 {
 		return nil, errors.New("empty avatar")
 	}
-	_ = os.WriteFile(cachePath, data, 0o600)
+	if e.currentAccountGen() != avatarAccountGen {
+		return nil, errors.New("unpaired while fetching avatar")
+	}
+	if !e.store.RunIfEpoch(avatarEpoch, func() {
+		_ = atomicWriteFile(cachePath, data, 0o600)
+	}) {
+		return nil, errors.New("unpaired while fetching avatar")
+	}
 	return data, nil
 }
 
@@ -2138,8 +3764,14 @@ func (e *Engine) outboxWorker() {
 }
 
 func (e *Engine) flushOutbox() {
+	if !e.outboxMu.TryLock() {
+		return
+	}
+	defer e.outboxMu.Unlock()
+
 	e.mu.RLock()
 	ready := e.state == protocol.StateConnected && e.client != nil
+	flushAccountGen := e.accountGen
 	e.mu.RUnlock()
 	if !ready {
 		return
@@ -2149,6 +3781,27 @@ func (e *Engine) flushOutbox() {
 		return
 	}
 	for _, item := range items {
+		// Atomically verify accountGen + outbox presence & mark in-flight under outboxClaimMu so neither
+		// DeleteMessage nor Unpair/re-pair can race with claiming or sending this item.
+		e.outboxClaimMu.Lock()
+		if e.currentAccountGen() != flushAccountGen {
+			e.outboxClaimMu.Unlock()
+			return
+		}
+		if !e.store.HasOutbox(item.TmpID) {
+			e.outboxClaimMu.Unlock()
+			continue
+		}
+		if confirmed, _ := e.store.GetConfirmedMessageByTmpID(item.TmpID); confirmed != nil {
+			_ = e.store.RemoveOutbox(item.TmpID)
+			e.outboxClaimMu.Unlock()
+			e.broadcastStatus()
+			continue
+		}
+		e.recordLiveConversation(item.ConversationID)
+		e.markSendInFlight(item.TmpID, item.ConversationID)
+		e.outboxClaimMu.Unlock()
+
 		conv, _ := e.store.GetConversation(item.ConversationID)
 		ctx, cancel := context.WithTimeout(e.ctx, 15*time.Second)
 		sendResp, err := e.sendLiveText(ctx, protocol.SendMessageRequest{
@@ -2157,24 +3810,62 @@ func (e *Engine) flushOutbox() {
 			TmpID:          item.TmpID,
 			ReplyToID:      item.ReplyToID,
 			SIMNumber:      item.SIMNumber,
-		}, item.TmpID, conv)
+		}, item.TmpID, conv, flushAccountGen)
 		cancel()
 
+		if e.currentAccountGen() != flushAccountGen {
+			e.clearSendInFlight(item.TmpID)
+			return
+		}
+
+		if confirmed, _ := e.store.GetConfirmedMessageByTmpID(item.TmpID); confirmed != nil {
+			e.outboxClaimMu.Lock()
+			if e.currentAccountGen() == flushAccountGen {
+				_ = e.store.RemoveOutbox(item.TmpID)
+			}
+			e.clearSendInFlight(item.TmpID)
+			e.outboxClaimMu.Unlock()
+			e.broadcastStatus()
+			continue
+		}
+
 		if err == nil {
-			_ = e.store.RemoveOutbox(item.TmpID)
 			if failReason := e.checkSendResponse(sendResp); failReason != "" {
-				if msg, _ := e.store.GetMessage(item.TmpID); msg != nil {
-					msg.Status = "failed"
-					msg.StatusText = failReason
-					_, _ = e.store.UpsertMessage(*msg)
-					e.broadcast(protocol.Event{Type: "message", Timestamp: protocol.NowMs(), ConversationID: msg.ConversationID, Message: msg})
+				var failedMsg *protocol.Message
+				e.outboxClaimMu.Lock()
+				if e.currentAccountGen() == flushAccountGen {
+					_ = e.store.RemoveOutbox(item.TmpID)
+					if msg, _ := e.store.GetMessage(item.TmpID); msg != nil {
+						msg.Status = "failed"
+						msg.StatusText = failReason
+						_, _ = e.store.UpsertMessage(*msg)
+						failedMsg = msg
+					}
+				}
+				e.clearSendInFlight(item.TmpID)
+				e.outboxClaimMu.Unlock()
+				if failedMsg != nil {
+					e.broadcast(protocol.Event{Type: "message", Timestamp: protocol.NowMs(), ConversationID: failedMsg.ConversationID, Message: failedMsg})
 				}
 			} else {
+				var sendingMsg *protocol.Message
+				e.outboxClaimMu.Lock()
+				if e.currentAccountGen() != flushAccountGen {
+					e.clearSendInFlight(item.TmpID)
+					e.outboxClaimMu.Unlock()
+					return
+				}
+				_ = e.store.RemoveOutbox(item.TmpID)
 				if msg, _ := e.store.GetMessage(item.TmpID); msg != nil {
 					msg.Status = "sending"
 					msg.StatusText = ""
+					msg.Timestamp = protocol.NowMs()
 					_, _ = e.store.UpsertMessage(*msg)
-					e.broadcast(protocol.Event{Type: "message", Timestamp: protocol.NowMs(), ConversationID: msg.ConversationID, Message: msg})
+					sendingMsg = msg
+				}
+				e.outboxClaimMu.Unlock()
+				if sendingMsg != nil {
+					e.broadcast(protocol.Event{Type: "message", Timestamp: protocol.NowMs(), ConversationID: sendingMsg.ConversationID, Message: sendingMsg})
 				}
 				e.schedulePendingReconcile(item.ConversationID, item.TmpID)
 			}
@@ -2182,16 +3873,31 @@ func (e *Engine) flushOutbox() {
 		} else {
 			item.Attempts++
 			item.LastError = err.Error()
-			if item.Attempts >= 10 {
-				_ = e.store.RemoveOutbox(item.TmpID)
-				if msg, _ := e.store.GetMessage(item.TmpID); msg != nil {
-					msg.Status = "failed"
-					msg.StatusText = err.Error()
-					_, _ = e.store.UpsertMessage(*msg)
-					e.broadcast(protocol.Event{Type: "message", Timestamp: protocol.NowMs(), ConversationID: msg.ConversationID, Message: msg})
+			var exhaustedMsg *protocol.Message
+			exhausted := false
+			e.outboxClaimMu.Lock()
+			if e.currentAccountGen() == flushAccountGen {
+				if item.Attempts >= 10 {
+					exhausted = true
+					_ = e.store.RemoveOutbox(item.TmpID)
+					if msg, _ := e.store.GetMessage(item.TmpID); msg != nil {
+						msg.Status = "failed"
+						msg.StatusText = err.Error()
+						_, _ = e.store.UpsertMessage(*msg)
+						exhaustedMsg = msg
+					}
+				} else {
+					// Use UPDATE rather than INSERT so a message deleted mid-send is never resurrected into the outbox
+					_ = e.store.UpdateOutboxAttempt(item.TmpID, item.Attempts, item.LastError)
 				}
-			} else {
-				_ = e.store.EnqueueOutbox(item)
+			}
+			e.clearSendInFlight(item.TmpID)
+			e.outboxClaimMu.Unlock()
+			if exhaustedMsg != nil {
+				e.broadcast(protocol.Event{Type: "message", Timestamp: protocol.NowMs(), ConversationID: exhaustedMsg.ConversationID, Message: exhaustedMsg})
+			}
+			if exhausted {
+				e.broadcastStatus()
 			}
 		}
 	}
@@ -2230,24 +3936,36 @@ func (e *Engine) mergeExistingConversation(conv protocol.Conversation) protocol.
 	return conv
 }
 
-func (e *Engine) refreshConversationPreviewAfterDelete(convID, deletedMsgID string) {
-	conv, _ := e.store.GetConversation(convID)
-	if conv == nil {
+func (e *Engine) refreshConversationPreviewAfterDelete(convID, deletedMsgID string, expectedEpoch uint64) {
+	var updated *protocol.Conversation
+	if !e.store.RunIfEpoch(expectedEpoch, func() {
+		conv, _ := e.store.GetConversation(convID)
+		if conv == nil {
+			return
+		}
+		if conv.LastMessageID != deletedMsgID && conv.LastMessageID != "" {
+			return
+		}
+		if latest, _ := e.store.LatestNonSystemMessage(convID); latest != nil {
+			conv.LastMessageID = latest.ID
+			conv.LastMessageTimestamp = latest.Timestamp
+			conv.PreviewText = formatMessagePreview(*latest)
+		} else {
+			conv.LastMessageID = ""
+			conv.PreviewText = ""
+		}
+		_ = e.store.SetConversationPreview(conv.ID, conv.LastMessageID, conv.PreviewText, conv.LastMessageTimestamp)
+		cp := *conv
+		updated = &cp
+	}) {
 		return
 	}
-	if conv.LastMessageID != deletedMsgID && conv.LastMessageID != "" {
-		return
-	}
-	if latest, _ := e.store.LatestNonSystemMessage(convID); latest != nil {
-		conv.LastMessageID = latest.ID
-		conv.LastMessageTimestamp = latest.Timestamp
-		conv.PreviewText = formatMessagePreview(*latest)
-		_ = e.store.UpsertConversation(*conv)
+	if updated != nil {
 		e.broadcast(protocol.Event{
 			Type:           "conversation",
 			Timestamp:      protocol.NowMs(),
-			ConversationID: conv.ID,
-			Conversation:   conv,
+			ConversationID: updated.ID,
+			Conversation:   updated,
 		})
 	}
 }
@@ -2427,10 +4145,11 @@ func (e *Engine) convertMessage(rm *gmproto.Message, conv *protocol.Conversation
 					if exts, _ := mime.ExtensionsByType(att.MimeType); len(exts) > 0 {
 						ext = exts[0]
 					}
-					inlineID := fmt.Sprintf("inline_%s_%d", rm.GetMessageID(), idx)
+					inlineSum := sha256.Sum256([]byte(fmt.Sprintf("%s_%d", rm.GetMessageID(), idx)))
+					inlineID := "inline_" + hex.EncodeToString(inlineSum[:12])
 					localPath := filepath.Join(e.store.MediaDir(), inlineID+ext)
 					if _, err := os.Stat(localPath); os.IsNotExist(err) {
-						_ = os.WriteFile(localPath, inlineBytes, 0o600)
+						_ = atomicWriteFile(localPath, inlineBytes, 0o600)
 					}
 					att.LocalPath = localPath
 					if att.ThumbnailMediaID == "" {
@@ -2591,16 +4310,21 @@ func mapMessageStatus(st gmproto.MessageStatusType) (status string, isFromMe boo
 		return "read", true, false
 	case st == gmproto.MessageStatusType_OUTGOING_DELIVERED:
 		return "delivered", true, false
-	case st == gmproto.MessageStatusType_OUTGOING_COMPLETE:
+	case st == gmproto.MessageStatusType_OUTGOING_COMPLETE,
+		st == gmproto.MessageStatusType_OUTGOING_NOT_DELIVERED_YET:
 		return "sent", true, false
+	case st == gmproto.MessageStatusType_OUTGOING_SCHEDULED:
+		return "scheduled", true, false
 	case st == gmproto.MessageStatusType_OUTGOING_SENDING,
 		st == gmproto.MessageStatusType_OUTGOING_RESENDING,
 		st == gmproto.MessageStatusType_OUTGOING_YET_TO_SEND,
 		st == gmproto.MessageStatusType_OUTGOING_SEND_AFTER_PROCESSING,
 		st == gmproto.MessageStatusType_OUTGOING_VALIDATING,
-		st == gmproto.MessageStatusType_OUTGOING_AWAITING_RETRY:
+		st == gmproto.MessageStatusType_OUTGOING_AWAITING_RETRY,
+		st == gmproto.MessageStatusType_OUTGOING_REVOCATION_PENDING,
+		st == gmproto.MessageStatusType_OUTGOING_DRAFT:
 		return "sending", true, false
-	case st >= 1 && st <= 26:
+	case st >= 1 && st < 100:
 		return "failed", true, false
 	default:
 		return "incoming", false, false

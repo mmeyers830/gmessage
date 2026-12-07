@@ -7,7 +7,7 @@ APP_DIR="$BUILD_DIR/GMessage.app"
 CONFIG="${1:-release}"
 UNIVERSAL="${UNIVERSAL:-0}"
 APP_VERSION="${APP_VERSION:-$(tr -d '[:space:]' < "$ROOT_DIR/VERSION" 2>/dev/null || echo "1.0.0")}"
-BUILD_NUMBER="${BUILD_NUMBER:-1}"
+BUILD_NUMBER="${BUILD_NUMBER:-$APP_VERSION}"
 
 mkdir -p "$BUILD_DIR"
 

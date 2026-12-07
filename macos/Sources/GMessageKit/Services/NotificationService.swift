@@ -93,7 +93,9 @@ public final class NotificationService: NSObject, UNUserNotificationCenterDelega
 
     public func sendTestNotification(unreadCount: Int) {
         guard isAvailable else { return }
-        setBadgeCount(max(unreadCount, 1))
+        if unreadCount > 0 {
+            setBadgeCount(unreadCount)
+        }
         let content = UNMutableNotificationContent()
         content.title = "GMessage"
         content.body = "Notifications, Quick Reply, and unread badges are enabled."
@@ -252,6 +254,13 @@ public final class NotificationService: NSObject, UNUserNotificationCenterDelega
                 center.removeDeliveredNotifications(withIdentifiers: ids)
             }
         }
+    }
+
+    public func clearAllNotifications() {
+        guard isAvailable else { return }
+        let center = UNUserNotificationCenter.current()
+        center.removeAllDeliveredNotifications()
+        center.removeAllPendingNotificationRequests()
     }
 
     // MARK: - UNUserNotificationCenterDelegate

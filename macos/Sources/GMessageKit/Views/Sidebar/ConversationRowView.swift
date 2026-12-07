@@ -109,9 +109,20 @@ public struct ConversationRowView: View {
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
 
-                    // Fixed-width trailing slot so hovering to reveal "..." never shifts or reflows preview text
+                    // Fixed-width trailing slot so hovering to reveal "..." never shifts or reflows preview text.
+                    // Keep the Menu mounted at all times so moving the pointer into the open popup never tears it down.
                     ZStack(alignment: .trailing) {
-                        if isHovered, let onAction {
+                        if !isHovered && conversation.unread && conversation.unreadCount > 1 {
+                            Text(conversation.unreadCount > 99 ? "99+" : "\(conversation.unreadCount)")
+                                .font(.system(size: 10.5, weight: .bold))
+                                .foregroundStyle(.white)
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 1.5)
+                                .background(Color.accentColor, in: Capsule())
+                                .fixedSize()
+                        }
+
+                        if let onAction {
                             Menu {
                                 Button {
                                     onAction(conversation.isMuted ? "unmute" : "mute")
@@ -153,17 +164,11 @@ public struct ConversationRowView: View {
                             .menuStyle(.borderlessButton)
                             .menuIndicator(.hidden)
                             .fixedSize()
-                        } else if conversation.unread && conversation.unreadCount > 1 {
-                            Text("\(conversation.unreadCount)")
-                                .font(.system(size: 10.5, weight: .bold))
-                                .foregroundStyle(.white)
-                                .padding(.horizontal, 6)
-                                .padding(.vertical, 1.5)
-                                .background(Color.accentColor, in: Capsule())
-                                .fixedSize()
+                            .opacity(isHovered ? 1 : 0)
+                            .allowsHitTesting(isHovered)
                         }
                     }
-                    .frame(width: 26, height: 18, alignment: .trailing)
+                    .frame(minWidth: 30, minHeight: 18, alignment: .trailing)
                 }
             }
         }

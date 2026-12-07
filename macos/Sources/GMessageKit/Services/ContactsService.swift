@@ -1,6 +1,7 @@
 import AppKit
 import Contacts
 import Foundation
+import Observation
 
 public struct MacContactRecord: Sendable {
     public let fullName: String
@@ -9,16 +10,22 @@ public struct MacContactRecord: Sendable {
 }
 
 @MainActor
+@Observable
 public final class ContactsService {
     public static let shared = ContactsService()
 
-    private let store = CNContactStore()
-    private var byDigits: [String: MacContactRecord] = [:]
+    @ObservationIgnored private let store = CNContactStore()
+    @ObservationIgnored private var byDigits: [String: MacContactRecord] = [:]
+    public private(set) var contactsVersion: Int = 0
     private var allContacts: [Contact] = []
-    private var imageCache: [String: NSImage] = [:]
+    @ObservationIgnored private var imageCache: [String: NSImage] = [:]
     public private(set) var authorizationStatus: CNAuthorizationStatus = CNContactStore.authorizationStatus(for: .contacts)
 
     private init() {}
+
+    public func refreshAuthorizationStatus() {
+        authorizationStatus = CNContactStore.authorizationStatus(for: .contacts)
+    }
 
     public func loadIfAuthorized() {
         authorizationStatus = CNContactStore.authorizationStatus(for: .contacts)
@@ -29,6 +36,7 @@ public final class ContactsService {
 
     public func requestAccessAndLoad() async -> Bool {
         let status = CNContactStore.authorizationStatus(for: .contacts)
+        authorizationStatus = status
         if status == .authorized {
             refreshContacts()
             return true
@@ -41,6 +49,7 @@ public final class ContactsService {
             }
             return granted
         } catch {
+            authorizationStatus = CNContactStore.authorizationStatus(for: .contacts)
             return false
         }
     }
@@ -95,17 +104,20 @@ public final class ContactsService {
                 self.byDigits = finalMap
                 self.allContacts = finalList
                 self.imageCache.removeAll()
+                self.contactsVersion &+= 1
             }
         }
     }
 
     public func hasContact(forPhone phone: String?) -> Bool {
+        _ = contactsVersion
         guard let phone, !phone.isEmpty else { return false }
         let digits = PhoneNormalizer.digitsOnly(phone)
         return !digits.isEmpty && byDigits[digits] != nil
     }
 
     public func resolvedName(forPhone phone: String?, fallback: String) -> String {
+        _ = contactsVersion
         guard let phone, !phone.isEmpty else { return fallback }
         let digits = PhoneNormalizer.digitsOnly(phone)
         if let rec = byDigits[digits], !rec.fullName.isEmpty {
@@ -115,6 +127,7 @@ public final class ContactsService {
     }
 
     public func avatarImage(forPhone phone: String?) -> NSImage? {
+        _ = contactsVersion
         guard let phone, !phone.isEmpty else { return nil }
         let digits = PhoneNormalizer.digitsOnly(phone)
         if let cached = imageCache[digits] {

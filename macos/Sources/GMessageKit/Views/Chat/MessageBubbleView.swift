@@ -144,7 +144,7 @@ public struct MessageBubbleView: View {
                 }
 
                 if let delivery = message.deliveryLabel,
-                   (isLastFromMe || message.status == "failed" || message.status == "queued" || message.status == "sending") {
+                   (isLastFromMe || message.status == "failed" || message.status == "queued" || message.status == "sending" || message.status == "scheduled") {
                     readReceiptFooter(delivery)
                 }
             }
@@ -217,6 +217,13 @@ public struct MessageBubbleView: View {
                 Text(delivery)
                     .font(.system(size: 10.5, weight: .medium))
                     .foregroundStyle(.orange)
+            case "scheduled":
+                Image(systemName: "clock")
+                    .foregroundStyle(.secondary)
+                    .font(.system(size: 10))
+                Text(delivery)
+                    .font(.system(size: 10.5, weight: .medium))
+                    .foregroundStyle(.secondary)
             default:
                 Text(delivery)
                     .font(.system(size: 10.5, weight: .medium))
@@ -256,10 +263,22 @@ public struct MessageBubbleView: View {
                 textBubbleCard
             }
         }
-        .task(id: "\(detectedURL?.absoluteString ?? "")-\(linkPreviewService.mode)") {
-            guard let url = detectedURL else { return }
+        .task(id: "\(detectedURL?.absoluteString ?? "")-\(message.linkPreview?.imageUrl ?? "")-\(linkPreviewService.mode)") {
             let known = state.isKnownContact(for: message, in: conversation)
-            await linkPreviewService.fetchIfAllowed(url: url, isFromMe: message.isFromMe, isKnownContact: known)
+            if let url = detectedURL {
+                await linkPreviewService.fetchIfAllowed(url: url, isFromMe: message.isFromMe, isKnownContact: known)
+            }
+            if let lp = message.linkPreview,
+               let imgStr = lp.imageUrl,
+               let imgURL = URL(string: imgStr),
+               let pageURL = URL(string: lp.url) {
+                await linkPreviewService.fetchImageIfAllowed(
+                    imageURL: imgURL,
+                    pageURL: pageURL,
+                    isFromMe: message.isFromMe,
+                    isKnownContact: known
+                )
+            }
         }
         .help("\(message.isRcs ? "RCS" : "SMS") • \(message.deliveryLabel ?? "Received") • \(message.date.formatted(date: .abbreviated, time: .shortened))")
     }
@@ -341,17 +360,16 @@ public struct MessageBubbleView: View {
                     title: cached.title,
                     description: cached.description,
                     domain: cached.siteName ?? cached.domain,
-                    imageLocalPath: cached.imageLocalPath,
-                    remoteImageURL: nil
+                    imageLocalPath: cached.imageLocalPath
                 )
             } else if let lp = message.linkPreview {
+                let safeImagePath = lp.imageUrl.flatMap { linkPreviewService.cachedImagePath(for: $0) }
                 richLinkPreviewCard(
                     urlString: lp.url,
                     title: lp.title,
                     description: lp.description,
                     domain: lp.domain ?? lp.url,
-                    imageLocalPath: nil,
-                    remoteImageURL: lp.imageUrl.flatMap(URL.init(string:))
+                    imageLocalPath: safeImagePath
                 )
             }
         }
@@ -404,7 +422,8 @@ public struct MessageBubbleView: View {
             )
             AnimatedGIFView(
                 url: state.api?.mediaURL(for: att, thumbnail: false),
-                localPath: att.localPath
+                localPath: att.localPath,
+                retryToken: state.status.connected
             )
             .frame(width: gifSize.width, height: gifSize.height)
             .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
@@ -417,57 +436,75 @@ public struct MessageBubbleView: View {
             }
             .help("Click to open GIF in Quick Look")
         } else if att.isImage {
-            Group {
-                if let local = att.localPath, let img = NSImage(contentsOfFile: local) {
-                    let fitted = Self.fittedMediaSize(
-                        width: img.size.width,
-                        height: img.size.height,
-                        maxWidth: 300,
-                        maxHeight: 340
+            if let local = att.localPath, let img = NSImage(contentsOfFile: local) {
+                let fitted = Self.fittedMediaSize(
+                    width: img.size.width,
+                    height: img.size.height,
+                    maxWidth: 300,
+                    maxHeight: 340
+                )
+                Image(nsImage: img)
+                    .resizable()
+                    .scaledToFill()
+                    .frame(width: fitted.width, height: fitted.height)
+                    .clipped()
+                    .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 16, style: .continuous)
+                            .strokeBorder(Color.primary.opacity(0.09), lineWidth: 0.5)
                     )
-                    Image(nsImage: img)
-                        .resizable()
-                        .scaledToFill()
-                        .frame(width: fitted.width, height: fitted.height)
-                        .clipped()
-                } else if state.api?.mediaURL(for: att, thumbnail: false) != nil {
-                    RemoteMediaImageView(
-                        attachment: att,
-                        api: state.api,
-                        contentMode: .fill,
-                        maxFittedSize: CGSize(width: 300, height: 340)
-                    ) {
-                        mediaFileRow(att, icon: "photo", onBubble: false)
+                    .onTapGesture {
+                        state.openQuickLook(for: att)
                     }
-                } else if let actionId = att.actionMessageId, !actionId.isEmpty {
-                    Button {
-                        Task { await state.requestFullSizeMedia(messageId: message.id, actionMessageId: actionId) }
-                    } label: {
-                        HStack(spacing: 8) {
-                            Image(systemName: "arrow.down.circle.fill")
-                                .font(.system(size: 18))
-                            Text("Load photo from phone")
-                                .font(.system(size: 12.5, weight: .medium))
-                        }
-                        .foregroundStyle(Color.accentColor)
-                        .padding(.horizontal, 14)
-                        .padding(.vertical, 10)
-                        .background(Color.primary.opacity(0.07), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-                    }
-                    .buttonStyle(.plain)
-                } else {
+                    .help("Click to open in Quick Look")
+            } else if state.api?.mediaURL(for: att, thumbnail: false) != nil {
+                RemoteMediaImageView(
+                    attachment: att,
+                    api: state.api,
+                    contentMode: .fill,
+                    maxFittedSize: CGSize(width: 300, height: 340),
+                    retryToken: state.status.connected
+                ) {
                     mediaFileRow(att, icon: "photo", onBubble: false)
                 }
+                .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 16, style: .continuous)
+                        .strokeBorder(Color.primary.opacity(0.09), lineWidth: 0.5)
+                )
+                .onTapGesture {
+                    state.openQuickLook(for: att)
+                }
+                .help("Click to open in Quick Look")
+            } else if let actionId = att.actionMessageId, !actionId.isEmpty {
+                Button {
+                    Task { await state.requestFullSizeMedia(messageId: message.id, actionMessageId: actionId) }
+                } label: {
+                    HStack(spacing: 8) {
+                        Image(systemName: "arrow.down.circle.fill")
+                            .font(.system(size: 18))
+                        Text("Load photo from phone")
+                            .font(.system(size: 12.5, weight: .medium))
+                    }
+                    .foregroundStyle(Color.accentColor)
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 10)
+                    .background(Color.primary.opacity(0.07), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                }
+                .buttonStyle(.plain)
+                .help("Request photo download from your paired phone")
+            } else {
+                mediaFileRow(att, icon: "photo", onBubble: false)
+                    .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 16, style: .continuous)
+                            .strokeBorder(Color.primary.opacity(0.09), lineWidth: 0.5)
+                    )
+                    .onTapGesture {
+                        state.openQuickLook(for: att)
+                    }
+                    .help("Click to open in Quick Look")
             }
-            .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
-            .overlay(
-                RoundedRectangle(cornerRadius: 16, style: .continuous)
-                    .strokeBorder(Color.primary.opacity(0.09), lineWidth: 0.5)
-            )
-            .onTapGesture {
-                state.openQuickLook(for: att)
-            }
-            .help("Click to open in Quick Look")
         } else {
             let icon = att.isVideo ? "film" : att.isAudio ? "waveform" : "doc.fill"
             mediaFileRow(att, icon: icon)
@@ -512,11 +549,12 @@ public struct MessageBubbleView: View {
         title: String?,
         description: String?,
         domain: String,
-        imageLocalPath: String?,
-        remoteImageURL: URL?
+        imageLocalPath: String?
     ) -> some View {
         Button {
-            if let url = URL(string: urlString) {
+            if let url = URL(string: urlString),
+               let scheme = url.scheme?.lowercased(),
+               scheme == "http" || scheme == "https" {
                 NSWorkspace.shared.open(url)
             }
         } label: {
@@ -527,16 +565,6 @@ public struct MessageBubbleView: View {
                         .scaledToFill()
                         .frame(maxWidth: 270, maxHeight: 145)
                         .clipped()
-                } else if let remoteImageURL {
-                    AsyncImage(url: remoteImageURL) { phase in
-                        if case .success(let image) = phase {
-                            image
-                                .resizable()
-                                .scaledToFill()
-                                .frame(maxWidth: 270, maxHeight: 145)
-                                .clipped()
-                        }
-                    }
                 }
 
                 VStack(alignment: .leading, spacing: 3) {
@@ -670,6 +698,7 @@ public struct MessageBubbleView: View {
         }
         .padding(.bottom, hasReactions ? 18 : 0)
         .opacity(isHovered || showReactionPopover ? 1 : 0)
+        .allowsHitTesting(isHovered || showReactionPopover)
         .animation(.easeInOut(duration: 0.12), value: isHovered)
     }
 
@@ -734,12 +763,16 @@ private struct MaxWidthLayout: Layout {
     }
 }
 
-private enum RemoteMediaImageCache {
+enum RemoteMediaImageCache {
     static let shared: NSCache<NSString, NSImage> = {
         let c = NSCache<NSString, NSImage>()
         c.countLimit = 120
         return c
     }()
+
+    static func clear() {
+        shared.removeAllObjects()
+    }
 }
 
 extension MessageBubbleView {
@@ -769,6 +802,7 @@ struct RemoteMediaImageView<Fallback: View>: View {
     var contentMode: ContentMode = .fit
     var placeholderSize: CGSize? = CGSize(width: 220, height: 150)
     var maxFittedSize: CGSize? = nil
+    var retryToken: Bool = true
     @ViewBuilder let fallback: () -> Fallback
 
     @State private var loadedImage: NSImage?
@@ -817,17 +851,13 @@ struct RemoteMediaImageView<Fallback: View>: View {
                     .overlay(ProgressView().controlSize(.small))
             }
         }
-        .task(id: attachment.id) {
+        .task(id: "\(attachment.id)-\(retryToken)") {
             await load()
         }
     }
 
     private func load() async {
-        let cacheKey = attachment.id as NSString
-        if let cached = RemoteMediaImageCache.shared.object(forKey: cacheKey) {
-            loadedImage = cached
-            return
-        }
+        failed = false
 
         let candidates = [
             api?.mediaURL(for: attachment, thumbnail: false),
@@ -836,9 +866,17 @@ struct RemoteMediaImageView<Fallback: View>: View {
 
         var seen = Set<String>()
         for url in candidates {
+            guard !Task.isCancelled else { return }
             guard seen.insert(url.absoluteString).inserted else { continue }
+            let cacheKey = url.absoluteString as NSString
+            if let cached = RemoteMediaImageCache.shared.object(forKey: cacheKey) {
+                loadedImage = cached
+                failed = false
+                return
+            }
             do {
                 let (data, resp) = try await URLSession.shared.data(from: url)
+                guard !Task.isCancelled else { return }
                 guard let http = resp as? HTTPURLResponse, (200...299).contains(http.statusCode),
                       let img = NSImage(data: data) else {
                     continue
@@ -848,9 +886,11 @@ struct RemoteMediaImageView<Fallback: View>: View {
                 failed = false
                 return
             } catch {
+                if Task.isCancelled { return }
                 continue
             }
         }
+        guard !Task.isCancelled else { return }
         failed = true
     }
 }

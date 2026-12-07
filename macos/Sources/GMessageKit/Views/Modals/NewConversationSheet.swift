@@ -9,6 +9,7 @@ private struct SelectedRecipient: Identifiable, Equatable {
 
 public struct NewConversationSheet: View {
     @Bindable public var state: AppState
+    @Bindable private var contactsService = ContactsService.shared
     @Environment(\.dismiss) private var dismiss
 
     @State private var query: String = ""
@@ -16,6 +17,7 @@ public struct NewConversationSheet: View {
     @State private var groupName: String = ""
     @State private var highlightedIndex: Int = 0
     @State private var isCreating: Bool = false
+    @State private var errorMessage: String?
     @FocusState private var isQueryFocused: Bool
 
     private var selectedDigitsSet: Set<String> {
@@ -23,7 +25,8 @@ public struct NewConversationSheet: View {
     }
 
     private var mergedContacts: [Contact] {
-        let mac = ContactsService.shared.macContacts(matching: query)
+        _ = contactsService.contactsVersion
+        let mac = contactsService.macContacts(matching: query)
         let q = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         let qDigits = PhoneNormalizer.digitsOnly(q)
         let google = state.googleContacts.filter { c in
@@ -166,6 +169,20 @@ public struct NewConversationSheet: View {
                     TextField("Group name (optional)", text: $groupName)
                         .textFieldStyle(.roundedBorder)
                 }
+
+                if let errorMessage, !errorMessage.isEmpty {
+                    HStack(spacing: 6) {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .foregroundStyle(.orange)
+                        Text(errorMessage)
+                            .font(.caption)
+                            .foregroundStyle(.red)
+                            .lineLimit(2)
+                        Spacer()
+                    }
+                    .padding(8)
+                    .background(Color.red.opacity(0.08), in: RoundedRectangle(cornerRadius: 7))
+                }
             }
             .padding(14)
 
@@ -257,9 +274,9 @@ public struct NewConversationSheet: View {
             Divider()
 
             HStack(spacing: 10) {
-                if ContactsService.shared.authorizationStatus != .authorized {
+                if contactsService.authorizationStatus != .authorized {
                     Button("Connect macOS Contacts") {
-                        Task { _ = await ContactsService.shared.requestAccessAndLoad() }
+                        Task { _ = await contactsService.requestAccessAndLoad() }
                     }
                     .buttonStyle(.bordered)
                 } else {
@@ -380,8 +397,11 @@ public struct NewConversationSheet: View {
         guard !nums.isEmpty else { return }
         let gName = groupName.trimmingCharacters(in: .whitespacesAndNewlines)
         isCreating = true
+        errorMessage = nil
         Task {
-            await state.createConversation(numbers: nums, groupName: gName.isEmpty ? nil : gName)
+            if let err = await state.createConversation(numbers: nums, groupName: gName.isEmpty ? nil : gName) {
+                errorMessage = err
+            }
             isCreating = false
         }
     }

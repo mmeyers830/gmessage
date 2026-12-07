@@ -160,21 +160,33 @@ public struct ConversationInfoView: View {
                     }
 
                     // Shared media
-                    let mediaAttachments = (state.messagesByConversation[conversation.id] ?? [])
-                        .flatMap { $0.attachments ?? [] }
-                        .filter(\.isRenderable)
-                    if !mediaAttachments.isEmpty {
+                    let mediaItems: [(messageId: String, attachment: MediaAttachment)] = (state.messagesByConversation[conversation.id] ?? [])
+                        .flatMap { msg in
+                            (msg.attachments ?? [])
+                                .filter(\.isRenderable)
+                                .map { (messageId: msg.id, attachment: $0) }
+                        }
+                    if !mediaItems.isEmpty {
                         Divider()
                         VStack(alignment: .leading, spacing: 10) {
-                            Text("Shared Media (\(mediaAttachments.count))")
+                            Text("Shared Media (\(mediaItems.count))")
                                 .font(.caption.weight(.semibold))
                                 .foregroundStyle(.secondary)
                                 .padding(.horizontal, 14)
 
                             LazyVGrid(columns: [GridItem(.adaptive(minimum: 68), spacing: 8)], spacing: 8) {
-                                ForEach(mediaAttachments) { att in
+                                ForEach(mediaItems, id: \.attachment.id) { item in
+                                    let att = item.attachment
+                                    let needsPhoneFetch = att.localPath == nil
+                                        && state.api?.mediaURL(for: att, thumbnail: false) == nil
+                                        && state.api?.mediaURL(for: att, thumbnail: true) == nil
+                                        && !(att.actionMessageId?.isEmpty ?? true)
                                     Button {
-                                        state.openQuickLook(for: att)
+                                        if needsPhoneFetch, let actionId = att.actionMessageId {
+                                            Task { await state.requestFullSizeMedia(messageId: item.messageId, actionMessageId: actionId) }
+                                        } else {
+                                            state.openQuickLook(for: att)
+                                        }
                                     } label: {
                                         RoundedRectangle(cornerRadius: 8)
                                             .fill(Color.secondary.opacity(0.12))
@@ -190,10 +202,13 @@ public struct ConversationInfoView: View {
                                                             attachment: att,
                                                             api: state.api,
                                                             contentMode: .fill,
-                                                            placeholderSize: nil
+                                                            placeholderSize: nil,
+                                                            retryToken: state.status.connected
                                                         ) {
                                                             Image(systemName: "photo").foregroundStyle(.secondary)
                                                         }
+                                                    } else if needsPhoneFetch {
+                                                        Image(systemName: "arrow.down.circle").foregroundStyle(Color.accentColor)
                                                     } else {
                                                         Image(systemName: "photo").foregroundStyle(.secondary)
                                                     }

@@ -43,18 +43,22 @@ public struct PairingSheetView: View {
                     .padding(.horizontal, 20)
                     .padding(.top, 14)
 
-                    if let errorMessage {
+                    if let displayedError = errorMessage ?? activePairing?.error, !displayedError.isEmpty {
                         HStack(spacing: 8) {
                             Image(systemName: "exclamationmark.triangle.fill")
                                 .foregroundStyle(.orange)
-                            Text(errorMessage)
+                            Text(displayedError)
                                 .font(.caption)
                                 .foregroundStyle(.primary)
                             Spacer()
                             if selectedTab == .googleSignIn {
                                 Button("Retry") {
                                     self.errorMessage = nil
+                                    self.localPairing = nil
                                     self.webViewID = UUID()
+                                    if let stage = state.status.activePairing?.stage, stage == "failed" || stage == "cancelled" {
+                                        Task { await state.cancelPairing() }
+                                    }
                                 }
                                 .controlSize(.small)
                                 .buttonStyle(.bordered)
@@ -83,6 +87,24 @@ public struct PairingSheetView: View {
             footer
         }
         .frame(width: 580, height: 560)
+        .onChange(of: state.status.activePairing) { _, updated in
+            if let p = updated, p.stage == "failed" || p.stage == "cancelled" {
+                if let err = p.error, !err.isEmpty {
+                    errorMessage = err
+                }
+                localPairing = nil
+                isWorking = false
+            } else if updated == nil && state.status.state != .pairing {
+                localPairing = nil
+                isWorking = false
+            }
+        }
+        .onDisappear {
+            let stage = activePairing?.stage
+            if stage != "paired" && (isWorking || state.status.state == .pairing || stage != nil) {
+                Task { await state.cancelPairing() }
+            }
+        }
     }
 
     private var header: some View {

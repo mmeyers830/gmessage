@@ -4,6 +4,7 @@ import SwiftUI
 public struct ConversationListView: View {
     @Bindable public var state: AppState
     @FocusState private var isSearchFocused: Bool
+    @State private var conversationToDelete: Conversation?
 
     public init(state: AppState) {
         self.state = state
@@ -86,6 +87,24 @@ public struct ConversationListView: View {
                 isSearchFocused = false
                 NSApp.keyWindow?.makeFirstResponder(nil)
             }
+        }
+        .alert(
+            "Delete this conversation?",
+            isPresented: Binding(
+                get: { conversationToDelete != nil },
+                set: { if !$0 { conversationToDelete = nil } }
+            ),
+            presenting: conversationToDelete
+        ) { conv in
+            Button("Delete", role: .destructive) {
+                conversationToDelete = nil
+                Task { await state.performConversationAction("delete", conversationId: conv.id) }
+            }
+            Button("Cancel", role: .cancel) {
+                conversationToDelete = nil
+            }
+        } message: { _ in
+            Text("This deletes the thread from GMessage and your paired Android phone.")
         }
     }
 
@@ -175,9 +194,11 @@ public struct ConversationListView: View {
                         row(for: conv)
                     }
                 }
-                Section("Messages") {
-                    ForEach(state.regularConversations) { conv in
-                        row(for: conv)
+                if !state.regularConversations.isEmpty {
+                    Section("Messages") {
+                        ForEach(state.regularConversations) { conv in
+                            row(for: conv)
+                        }
                     }
                 }
             } else {
@@ -217,6 +238,10 @@ public struct ConversationListView: View {
             typingLabel: state.typingByConversation[conv.id],
             api: state.api,
             onAction: { action in
+                if action == "delete" {
+                    conversationToDelete = conv
+                    return
+                }
                 Task {
                     if action == "mark_read" {
                         await state.markConversationRead(conv.id)
@@ -296,7 +321,7 @@ public struct ConversationListView: View {
             }
             Divider()
             Button("Delete Conversation", role: .destructive) {
-                Task { await state.performConversationAction("delete", conversationId: conv.id) }
+                conversationToDelete = conv
             }
         }
     }

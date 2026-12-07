@@ -9,10 +9,12 @@ public struct CoreEndpoint: Sendable {
 public final class CoreProcessManager: @unchecked Sendable {
     private let lock = NSLock()
     private var process: Process?
+    private var stdinPipe: Pipe?
     private var isStopping = false
     private var endpoint: CoreEndpoint?
     private let token: String
     private let dataDir: String?
+    public var onUnexpectedExit: (@Sendable (Int32) -> Void)?
 
     public init(dataDir: String? = nil) {
         self.token = Self.generateToken()
@@ -34,14 +36,16 @@ public final class CoreProcessManager: @unchecked Sendable {
         return try await withCheckedThrowingContinuation { continuation in
             let proc = Process()
             proc.executableURL = binaryURL
-            var args = ["--port", "0", "--token", token]
+            var args = ["--port", "0", "--token", token, "--watch-stdin"]
             if let dir = dataDir {
                 args.append(contentsOf: ["--data-dir", dir])
             }
             proc.arguments = args
 
+            let stdinPipe = Pipe()
             let stdoutPipe = Pipe()
             let stderrPipe = Pipe()
+            proc.standardInput = stdinPipe
             proc.standardOutput = stdoutPipe
             proc.standardError = stderrPipe
 
@@ -51,17 +55,22 @@ public final class CoreProcessManager: @unchecked Sendable {
                 var buffer = Data()
             }
             let readerState = LineReaderState()
-            @Sendable func finish(_ result: Result<CoreEndpoint, Error>) {
+            @discardableResult
+            @Sendable func finish(_ result: Result<CoreEndpoint, Error>) -> Bool {
                 readerState.lock.lock()
                 defer { readerState.lock.unlock() }
-                guard !readerState.resumed else { return }
+                guard !readerState.resumed else { return false }
                 readerState.resumed = true
                 continuation.resume(with: result)
+                return true
             }
 
             stdoutPipe.fileHandleForReading.readabilityHandler = { [weak self] handle in
                 let chunk = handle.availableData
-                if chunk.isEmpty { return }
+                if chunk.isEmpty {
+                    handle.readabilityHandler = nil
+                    return
+                }
                 readerState.lock.lock()
                 readerState.buffer.append(chunk)
                 var lines: [Data] = []
@@ -78,26 +87,44 @@ public final class CoreProcessManager: @unchecked Sendable {
                        let self {
                         let ep = CoreEndpoint(baseURL: url, token: self.token)
                         self.lock.lock()
-                        self.endpoint = ep
+                        let isCurrent = (self.process === proc)
+                        if isCurrent {
+                            self.endpoint = ep
+                        }
                         self.lock.unlock()
                         stdoutPipe.fileHandleForReading.readabilityHandler = nil
-                        finish(.success(ep))
+                        if isCurrent {
+                            finish(.success(ep))
+                        }
                     }
                 }
             }
 
             stderrPipe.fileHandleForReading.readabilityHandler = { handle in
                 let data = handle.availableData
-                if !data.isEmpty, let line = String(data: data, encoding: .utf8) {
+                if data.isEmpty {
+                    handle.readabilityHandler = nil
+                    return
+                }
+                if let line = String(data: data, encoding: .utf8) {
                     NSLog("[gmessage-core] %@", line.trimmingCharacters(in: .whitespacesAndNewlines))
                 }
             }
 
             proc.terminationHandler = { [weak self] terminated in
                 guard let self else { return }
+                stdoutPipe.fileHandleForReading.readabilityHandler = nil
+                stderrPipe.fileHandleForReading.readabilityHandler = nil
                 self.lock.lock()
+                guard self.process === terminated else {
+                    self.lock.unlock()
+                    return
+                }
                 let stopping = self.isStopping
+                let hadStarted = self.endpoint != nil
+                let exitCallback = self.onUnexpectedExit
                 self.process = nil
+                self.stdinPipe = nil
                 self.endpoint = nil
                 self.lock.unlock()
 
@@ -107,26 +134,58 @@ public final class CoreProcessManager: @unchecked Sendable {
                         code: Int(terminated.terminationStatus),
                         userInfo: [NSLocalizedDescriptionKey: "gmessage-core exited unexpectedly (status \(terminated.terminationStatus))"]
                     )))
+                    if hadStarted {
+                        exitCallback?(terminated.terminationStatus)
+                    }
                 }
             }
 
+            // Register active process and clear isStopping BEFORE proc.run() so early exits can't race
+            lock.lock()
+            self.process = proc
+            self.stdinPipe = stdinPipe
+            self.isStopping = false
+            lock.unlock()
+
             do {
                 try proc.run()
-                lock.lock()
-                self.process = proc
-                self.isStopping = false
-                lock.unlock()
             } catch {
+                stdoutPipe.fileHandleForReading.readabilityHandler = nil
+                stderrPipe.fileHandleForReading.readabilityHandler = nil
+                lock.lock()
+                if self.process === proc {
+                    self.process = nil
+                    self.stdinPipe = nil
+                    self.endpoint = nil
+                }
+                lock.unlock()
                 finish(.failure(error))
+                return
             }
 
-            // Timeout guard
-            DispatchQueue.global().asyncAfter(deadline: .now() + 15) {
-                finish(.failure(NSError(
+            // Timeout guard: if core never reports ready, terminate it to prevent orphan leaks
+            DispatchQueue.global().asyncAfter(deadline: .now() + 15) { [weak self] in
+                let didTimeout = finish(.failure(NSError(
                     domain: "GMessage.CoreProcess",
                     code: 2,
                     userInfo: [NSLocalizedDescriptionKey: "Timed out waiting for gmessage-core to start"]
                 )))
+                guard didTimeout else { return }
+                stdoutPipe.fileHandleForReading.readabilityHandler = nil
+                stderrPipe.fileHandleForReading.readabilityHandler = nil
+                if let self {
+                    self.lock.lock()
+                    if self.process === proc {
+                        self.process = nil
+                        self.stdinPipe = nil
+                        self.endpoint = nil
+                    }
+                    self.lock.unlock()
+                }
+                try? stdinPipe.fileHandleForWriting.close()
+                if proc.isRunning {
+                    proc.terminate()
+                }
             }
         }
     }
@@ -135,9 +194,12 @@ public final class CoreProcessManager: @unchecked Sendable {
         lock.lock()
         isStopping = true
         let proc = process
+        let pipe = stdinPipe
         process = nil
+        stdinPipe = nil
         endpoint = nil
         lock.unlock()
+        try? pipe?.fileHandleForWriting.close()
         if let proc, proc.isRunning {
             proc.terminate()
         }
@@ -178,8 +240,7 @@ public final class CoreProcessManager: @unchecked Sendable {
         let cwd = URL(fileURLWithPath: fm.currentDirectoryPath)
         let devCandidates = [
             cwd.appendingPathComponent("build/gmessage-core"),
-            cwd.deletingLastPathComponent().appendingPathComponent("build/gmessage-core"),
-            URL(fileURLWithPath: "/Users/matt/Code/gmessage/build/gmessage-core")
+            cwd.deletingLastPathComponent().appendingPathComponent("build/gmessage-core")
         ]
         for candidate in devCandidates where fm.isExecutableFile(atPath: candidate.path) {
             return candidate

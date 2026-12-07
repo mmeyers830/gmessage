@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 
 public struct APIError: LocalizedError, Sendable {
@@ -209,19 +210,20 @@ public actor APIClient {
         try await requestVoid(["api", "media", "request-full"], method: "POST", body: data)
     }
 
-    public func sendMessage(conversationId: String, text: String, replyToId: String? = nil, forceRcs: Bool = false, simNumber: Int32 = 0) async throws -> Message {
+    public func sendMessage(conversationId: String, text: String, replyToId: String? = nil, forceRcs: Bool = false, simNumber: Int32 = 0, preserveDraft: Bool = false) async throws -> Message {
         struct Body: Encodable {
             let conversationId: String
             let text: String
             let replyToId: String?
             let forceRcs: Bool
             let simNumber: Int32
+            let preserveDraft: Bool
         }
-        let data = try encoder.encode(Body(conversationId: conversationId, text: text, replyToId: replyToId, forceRcs: forceRcs, simNumber: simNumber))
+        let data = try encoder.encode(Body(conversationId: conversationId, text: text, replyToId: replyToId, forceRcs: forceRcs, simNumber: simNumber, preserveDraft: preserveDraft))
         return try await request("api/messages/send", method: "POST", body: data)
     }
 
-    public func sendMedia(conversationId: String, fileURL: URL, caption: String = "", replyToId: String? = nil) async throws -> Message {
+    public func sendMedia(conversationId: String, fileURL: URL, caption: String = "", replyToId: String? = nil, preserveDraft: Bool = false) async throws -> Message {
         let fileData = try Data(contentsOf: fileURL)
         return try await sendMediaData(
             conversationId: conversationId,
@@ -229,11 +231,12 @@ public actor APIClient {
             fileName: fileURL.lastPathComponent,
             mimeType: Self.mimeType(for: fileURL.pathExtension),
             caption: caption,
-            replyToId: replyToId
+            replyToId: replyToId,
+            preserveDraft: preserveDraft
         )
     }
 
-    public func sendMediaData(conversationId: String, data: Data, fileName: String, mimeType: String, caption: String = "", replyToId: String? = nil) async throws -> Message {
+    public func sendMediaData(conversationId: String, data: Data, fileName: String, mimeType: String, caption: String = "", replyToId: String? = nil, preserveDraft: Bool = false) async throws -> Message {
         let boundary = "Boundary-\(UUID().uuidString)"
         var body = Data()
         func appendField(_ name: String, _ value: String) {
@@ -245,10 +248,14 @@ public actor APIClient {
         appendField("mimeType", mimeType)
         if !caption.isEmpty { appendField("caption", caption) }
         if let replyToId, !replyToId.isEmpty { appendField("replyToId", replyToId) }
+        if preserveDraft { appendField("preserveDraft", "1") }
+
+        let safeFileName = Self.sanitizeMultipartFilename(fileName)
+        let safeMimeType = Self.sanitizeHeaderValue(mimeType)
 
         body.append("--\(boundary)\r\n".data(using: .utf8)!)
-        body.append("Content-Disposition: form-data; name=\"file\"; filename=\"\(fileName)\"\r\n".data(using: .utf8)!)
-        body.append("Content-Type: \(mimeType)\r\n\r\n".data(using: .utf8)!)
+        body.append("Content-Disposition: form-data; name=\"file\"; filename=\"\(safeFileName)\"\r\n".data(using: .utf8)!)
+        body.append("Content-Type: \(safeMimeType)\r\n\r\n".data(using: .utf8)!)
         body.append(data)
         body.append("\r\n--\(boundary)--\r\n".data(using: .utf8)!)
 
@@ -372,11 +379,18 @@ public actor APIClient {
         let ext = Self.fileExtension(for: effectiveMime, fallbackName: attachment.fileName)
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent("GMessagePreview", isDirectory: true)
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        let safeBase = attachment.mediaId
-            .replacingOccurrences(of: "/", with: "_")
-            .replacingOccurrences(of: ":", with: "_")
-        let rawName = (attachment.fileName?.isEmpty == false) ? attachment.fileName! : "\(safeBase).\(ext)"
-        let fileName = (rawName as NSString).lastPathComponent
+        let idHash = SHA256.hash(data: Data(attachment.id.utf8)).prefix(6).map { String(format: "%02x", $0) }.joined()
+        let baseRaw: String = {
+            if let fn = attachment.fileName?.trimmingCharacters(in: .whitespacesAndNewlines), !fn.isEmpty {
+                let last = (fn as NSString).lastPathComponent
+                if last.contains(".") {
+                    return last
+                }
+                return "\(last).\(ext)"
+            }
+            return "attachment.\(ext)"
+        }()
+        let fileName = "\(idHash)-\(baseRaw)"
         let dest = dir.appendingPathComponent(fileName)
         try data.write(to: dest, options: .atomic)
         return dest
@@ -392,6 +406,7 @@ public actor APIClient {
                 config.timeoutIntervalForRequest = 120
                 config.timeoutIntervalForResource = .infinity
                 let sseSession = URLSession(configuration: config)
+                defer { sseSession.invalidateAndCancel() }
                 let decoder = JSONDecoder()
                 var hadConnectedOnce = false
 
@@ -460,8 +475,25 @@ public actor APIClient {
         }
     }
 
+    public nonisolated static func sanitizeMultipartFilename(_ name: String) -> String {
+        let stripped = name
+            .replacingOccurrences(of: "\r", with: "")
+            .replacingOccurrences(of: "\n", with: "")
+            .replacingOccurrences(of: "\\", with: "\\\\")
+            .replacingOccurrences(of: "\"", with: "\\\"")
+        return stripped.isEmpty ? "attachment.bin" : stripped
+    }
+
+    public nonisolated static func sanitizeHeaderValue(_ value: String) -> String {
+        let stripped = value
+            .replacingOccurrences(of: "\r", with: "")
+            .replacingOccurrences(of: "\n", with: "")
+            .trimmingCharacters(in: .whitespaces)
+        return stripped.isEmpty ? "application/octet-stream" : stripped
+    }
+
     public nonisolated static func fileExtension(for mime: String, fallbackName: String?) -> String {
-        if let name = fallbackName, let ext = name.split(separator: ".").last, ext.count <= 5 {
+        if let name = fallbackName, name.contains("."), let ext = name.split(separator: ".").last, !ext.isEmpty, ext.count <= 5 {
             return String(ext)
         }
         switch mime.lowercased() {

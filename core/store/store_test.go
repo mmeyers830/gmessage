@@ -85,3 +85,272 @@ func TestStoreCRUDAndFTS5Search(t *testing.T) {
 		t.Fatalf("expected 0 outbox items after remove, got %d", n)
 	}
 }
+
+func TestPaginationTieBreakAndSafeSearch(t *testing.T) {
+	st, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatalf("Open failed: %v", err)
+	}
+	defer st.Close()
+
+	_ = st.UpsertConversation(protocol.Conversation{
+		ID:                   "conv-a",
+		Name:                 "Morgan Blake",
+		PreviewText:          "100% ready for Matt's dinner",
+		LastMessageID:        "m3",
+		LastMessageTimestamp: 1700000005000,
+		Participants: []protocol.Participant{
+			{ID: "p-1", FullName: "Morgan Blake", PhoneNumber: "+18015550101", IsMe: false},
+		},
+	})
+
+	// Insert three messages with the EXACT same millisecond timestamp
+	for _, id := range []string{"m1", "m2", "m3"} {
+		_, err := st.UpsertMessage(protocol.Message{
+			ID:             id,
+			ConversationID: "conv-a",
+			SenderName:     "Morgan Blake",
+			Timestamp:      1700000005000,
+			Text:           "Matt's dinner " + id + " 100% confirmed OR NOT",
+			Status:         "incoming",
+		})
+		if err != nil {
+			t.Fatalf("UpsertMessage %s: %v", id, err)
+		}
+	}
+
+	// Page 1 (limit 2) should return m2, m3; Page 2 with beforeID="m2" must return m1 without dropping same-ms messages
+	page1, err := st.ListMessages("conv-a", 2, 0)
+	if err != nil || len(page1) != 2 || page1[0].ID != "m2" || page1[1].ID != "m3" {
+		t.Fatalf("unexpected page1: %+v err=%v", page1, err)
+	}
+	page2, err := st.ListMessages("conv-a", 2, page1[0].Timestamp, page1[0].ID)
+	if err != nil || len(page2) != 1 || page2[0].ID != "m1" {
+		t.Fatalf("expected same-ms tie-break to return m1, got %+v err=%v", page2, err)
+	}
+
+	// Search must NOT leak raw participants_json keys like "phoneNumber" or "true"
+	if res, err := st.Search("phoneNumber", 20); err != nil || len(res.Conversations) != 0 {
+		t.Fatalf("expected 0 conversations matching JSON key 'phoneNumber', got %d err=%v", len(res.Conversations), err)
+	}
+	// Search must escape SQL LIKE wildcard '%' so "%" only matches literal '%'
+	if res, err := st.Search("100%", 20); err != nil || len(res.Conversations) != 1 {
+		t.Fatalf("expected literal '100%%' to match conv-a, got %d err=%v", len(res.Conversations), err)
+	}
+	// Search with apostrophes and FTS5 reserved keywords (OR, NOT) must not error
+	if res, err := st.Search("Matt's", 20); err != nil || len(res.Messages) != 3 {
+		t.Fatalf("expected apostrophe query to match 3 messages, got %d err=%v", len(res.Messages), err)
+	}
+	if res, err := st.Search("OR NOT", 20); err != nil || len(res.Messages) == 0 {
+		t.Fatalf("expected reserved keyword query 'OR NOT' to succeed, got %d err=%v", len(res.Messages), err)
+	}
+
+	// Partial update with empty Text must preserve existing searchable text in messages_fts
+	_, err = st.UpsertMessage(protocol.Message{
+		ID:             "m1",
+		ConversationID: "conv-a",
+		Text:           "",
+		Status:         "delivered",
+	})
+	if err != nil {
+		t.Fatalf("partial UpsertMessage: %v", err)
+	}
+	if res, err := st.Search("dinner", 20); err != nil || len(res.Messages) != 3 {
+		t.Fatalf("expected FTS5 to preserve m1 text after partial empty-text update, got %d err=%v", len(res.Messages), err)
+	}
+
+	// UpdateOutboxAttempt must never resurrect a deleted outbox item
+	_ = st.EnqueueOutbox(protocol.OutboxItem{TmpID: "tmp_del", ConversationID: "conv-a", Text: "bye", CreatedAt: 1})
+	if !st.HasOutbox("tmp_del") {
+		t.Fatalf("expected HasOutbox true before delete")
+	}
+	_ = st.RemoveOutbox("tmp_del")
+	if st.HasOutbox("tmp_del") {
+		t.Fatalf("expected HasOutbox false after delete")
+	}
+	_ = st.UpdateOutboxAttempt("tmp_del", 2, "net err")
+	if st.HasOutbox("tmp_del") {
+		t.Fatalf("expected UpdateOutboxAttempt not to resurrect deleted outbox item")
+	}
+
+	// Regression: Search with more matching conversations than limit must NOT deadlock MaxOpenConns(1)
+	for i := 0; i < 5; i++ {
+		id := "conv-alex-" + string(rune('a'+i))
+		_ = st.UpsertConversation(protocol.Conversation{
+			ID:                   id,
+			Name:                 "Alex " + string(rune('A'+i)),
+			PreviewText:          "Hello Alex",
+			LastMessageTimestamp: 1700000010000 + int64(i),
+		})
+	}
+	res, err := st.Search("alex", 2)
+	if err != nil {
+		t.Fatalf("Search exceeding limit failed: %v", err)
+	}
+	if len(res.Conversations) != 2 {
+		t.Fatalf("expected 2 conversations when capped by limit=2, got %d", len(res.Conversations))
+	}
+
+	// Regression: DeleteMessagesNotInWindow must preserve local failed tmp_* messages while pruning deleted server messages
+	_, _ = st.UpsertMessage(protocol.Message{
+		ID:             "tmp_failed_1",
+		TmpID:          "tmp_failed_1",
+		ConversationID: "conv-a",
+		IsFromMe:       true,
+		Timestamp:      1700000009000,
+		Text:           "Retry me",
+		Status:         "failed",
+	})
+	_, _ = st.UpsertMessage(protocol.Message{
+		ID:             "srv_deleted_1",
+		ConversationID: "conv-a",
+		Timestamp:      1700000009500,
+		Text:           "Deleted on phone",
+		Status:         "incoming",
+	})
+	_, _ = st.UpsertMessage(protocol.Message{
+		ID:             "srv_newer_live_1",
+		ConversationID: "conv-a",
+		Timestamp:      1700000010500,
+		Text:           "Brand new live arrival",
+		Status:         "incoming",
+	})
+	pruned, err := st.DeleteMessagesNotInWindow("conv-a", 1700000008000, 1700000010000, map[string]bool{})
+	if err != nil {
+		t.Fatalf("DeleteMessagesNotInWindow: %v", err)
+	}
+	if len(pruned) != 1 || pruned[0] != "srv_deleted_1" {
+		t.Fatalf("expected only srv_deleted_1 pruned, got %+v", pruned)
+	}
+	if m, _ := st.GetMessage("srv_newer_live_1"); m == nil {
+		t.Fatalf("expected newer live message above maxFetchedTS to be preserved")
+	}
+	if st.IsConversationHistorySynced("conv-a") {
+		t.Fatalf("expected IsConversationHistorySynced false before marking")
+	}
+	_ = st.MarkConversationHistorySynced("conv-a")
+	if !st.IsConversationHistorySynced("conv-a") {
+		t.Fatalf("expected IsConversationHistorySynced true after marking")
+	}
+	// DeleteConversation must clear history_synced:<convID> from kv
+	_ = st.UpsertConversation(protocol.Conversation{ID: "conv-del-kv", Name: "Temp"})
+	_ = st.MarkConversationHistorySynced("conv-del-kv")
+	if err := st.DeleteConversation("conv-del-kv"); err != nil {
+		t.Fatalf("DeleteConversation: %v", err)
+	}
+	if st.IsConversationHistorySynced("conv-del-kv") {
+		t.Fatalf("expected DeleteConversation to remove history_synced kv flag")
+	}
+	if m, _ := st.GetMessage("tmp_failed_1"); m == nil {
+		t.Fatalf("expected local failed tmp_failed_1 to be preserved across sync pruning")
+	}
+
+	// Regression: MarkInterruptedSendingAsFailed converts stale "sending" tmp rows (not in outbox) to "failed"
+	_, _ = st.UpsertMessage(protocol.Message{
+		ID:             "tmp_interrupted_1",
+		TmpID:          "tmp_interrupted_1",
+		ConversationID: "conv-a",
+		IsFromMe:       true,
+		Timestamp:      1700000011000,
+		Text:           "Interrupted send",
+		Status:         "sending",
+	})
+	if err := st.MarkInterruptedSendingAsFailed(); err != nil {
+		t.Fatalf("MarkInterruptedSendingAsFailed: %v", err)
+	}
+	if m, _ := st.GetMessage("tmp_interrupted_1"); m == nil || m.Status != "failed" {
+		t.Fatalf("expected interrupted sending tmp row to be marked failed on startup, got %+v", m)
+	}
+
+	// Regression: GetConfirmedMessageByTmpID finds server echo, clears outbox, blocks stale tmp re-insert,
+	// and MarkStaleSendingInConversationAsFailed respects the in-flight skip set
+	_ = st.EnqueueOutbox(protocol.OutboxItem{TmpID: "tmp_echo_1", ConversationID: "conv-a", Text: "Echoed", CreatedAt: 1})
+	_, _ = st.UpsertMessage(protocol.Message{
+		ID:             "srv_echo_1",
+		TmpID:          "tmp_echo_1",
+		ConversationID: "conv-a",
+		IsFromMe:       true,
+		Timestamp:      1700000012000,
+		Text:           "Echoed",
+		Status:         "sent",
+	})
+	if st.HasOutbox("tmp_echo_1") {
+		t.Fatalf("expected confirmed echo upsert to delete tmp_echo_1 from outbox")
+	}
+	if c, err := st.GetConfirmedMessageByTmpID("tmp_echo_1"); err != nil || c == nil || c.ID != "srv_echo_1" {
+		t.Fatalf("expected GetConfirmedMessageByTmpID to return srv_echo_1, got %+v err=%v", c, err)
+	}
+	// Attempting to re-upsert stale optimistic row must be ignored
+	_, _ = st.UpsertMessage(protocol.Message{
+		ID:             "tmp_echo_1",
+		TmpID:          "tmp_echo_1",
+		ConversationID: "conv-a",
+		IsFromMe:       true,
+		Timestamp:      1700000012000,
+		Text:           "Echoed",
+		Status:         "queued",
+	})
+	if m, _ := st.GetMessage("tmp_echo_1"); m != nil {
+		t.Fatalf("expected stale tmp_echo_1 not to be re-inserted after confirmation, got %+v", m)
+	}
+
+	_, _ = st.UpsertMessage(protocol.Message{
+		ID:             "tmp_stale_1",
+		TmpID:          "tmp_stale_1",
+		ConversationID: "conv-a",
+		IsFromMe:       true,
+		Timestamp:      1700000000000,
+		Text:           "Stale sending",
+		Status:         "sending",
+	})
+	_, _ = st.UpsertMessage(protocol.Message{
+		ID:             "tmp_inflight_1",
+		TmpID:          "tmp_inflight_1",
+		ConversationID: "conv-a",
+		IsFromMe:       true,
+		Timestamp:      1700000000000,
+		Text:           "Uploading video",
+		Status:         "sending",
+	})
+	swept, err := st.MarkStaleSendingInConversationAsFailed("conv-a", 1700000005000, map[string]struct{}{"tmp_inflight_1": {}})
+	if err != nil || len(swept) != 1 || swept[0].ID != "tmp_stale_1" || swept[0].Status != "failed" {
+		t.Fatalf("expected MarkStaleSendingInConversationAsFailed to mark only tmp_stale_1 failed, got %+v err=%v", swept, err)
+	}
+	if m, _ := st.GetMessage("tmp_inflight_1"); m == nil || m.Status != "sending" {
+		t.Fatalf("expected in-flight tmp_inflight_1 to remain sending, got %+v", m)
+	}
+
+	// Regression: an old inbox conversation with a local failed tmp row (bumped timestamp) must survive DeleteInboxConversationsNotInWindow
+	_ = st.UpsertConversation(protocol.Conversation{
+		ID:                   "conv-failed-local",
+		Name:                 "Old Thread",
+		LastMessageTimestamp: 1700000099000,
+	})
+	_, _ = st.UpsertMessage(protocol.Message{
+		ID:             "tmp_failed_conv",
+		TmpID:          "tmp_failed_conv",
+		ConversationID: "conv-failed-local",
+		IsFromMe:       true,
+		Timestamp:      1700000099000,
+		Text:           "Retry me",
+		Status:         "failed",
+	})
+	_ = st.UpsertConversation(protocol.Conversation{
+		ID:                   "conv-prunable",
+		Name:                 "Deleted OTP",
+		LastMessageTimestamp: 1700000099000,
+	})
+	prunedConvs, err := st.DeleteInboxConversationsNotInWindow(1700000090000, map[string]bool{})
+	if err != nil {
+		t.Fatalf("DeleteInboxConversationsNotInWindow: %v", err)
+	}
+	if c, _ := st.GetConversation("conv-failed-local"); c == nil {
+		t.Fatalf("expected conv-failed-local with failed local tmp message to survive pruning, pruned=%v", prunedConvs)
+	}
+	if m, _ := st.GetMessage("tmp_failed_conv"); m == nil {
+		t.Fatalf("expected tmp_failed_conv to survive conversation pruning")
+	}
+	if c, _ := st.GetConversation("conv-prunable"); c != nil {
+		t.Fatalf("expected conv-prunable without local optimistic rows to be pruned")
+	}
+}

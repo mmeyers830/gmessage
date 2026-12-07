@@ -1,5 +1,6 @@
 import AppKit
 import CryptoKit
+import Darwin
 import Foundation
 import Observation
 import SwiftUI
@@ -27,8 +28,11 @@ public final class LinkPreviewService {
     }
 
     public private(set) var previewsByURL: [String: CachedLinkPreview] = [:]
+    public private(set) var remoteImagesByURL: [String: String] = [:]
 
     @ObservationIgnored private var inFlight: Set<String> = []
+    @ObservationIgnored private var inFlightImages: Set<String> = []
+    @ObservationIgnored private let cacheGeneration = CacheGenerationBox()
     @ObservationIgnored private let cacheDir: URL
 
     private init() {
@@ -65,9 +69,19 @@ public final class LinkPreviewService {
         defer { inFlight.remove(key) }
 
         let dir = cacheDir
+        let genBox = cacheGeneration
+        let startGen = genBox.current()
         let fetched = await Task.detached(priority: .utility) {
-            await Self.fetchOpenGraphPreview(url: url, cacheDir: dir)
+            await Self.fetchOpenGraphPreview(url: url, cacheDir: dir, isCurrent: { genBox.current() == startGen })
         }.value
+
+        // Drop results if clearCache() / unpair() ran while this fetch was in flight
+        guard genBox.current() == startGen else {
+            if let imgPath = fetched?.imageLocalPath {
+                try? FileManager.default.removeItem(atPath: imgPath)
+            }
+            return
+        }
 
         if let fetched {
             previewsByURL[key] = fetched
@@ -83,6 +97,60 @@ public final class LinkPreviewService {
                 imageLocalPath: nil,
                 failed: true
             )
+        }
+    }
+
+    public func cachedImagePath(for imageURLString: String) -> String? {
+        if let path = remoteImagesByURL[imageURLString], !path.isEmpty {
+            return path
+        }
+        return nil
+    }
+
+    public func fetchImageIfAllowed(imageURL: URL, pageURL: URL, isFromMe: Bool, isKnownContact: Bool) async {
+        let key = imageURL.absoluteString
+        if remoteImagesByURL[key] != nil || inFlightImages.contains(key) {
+            return
+        }
+        guard Self.shouldPrefetch(url: pageURL, isFromMe: isFromMe, isKnownContact: isKnownContact, mode: mode),
+              Self.isSafePublicHTTPURL(imageURL) else {
+            return
+        }
+
+        let diskFile = cacheFileURL(for: "img:" + key, ext: "img")
+        if FileManager.default.fileExists(atPath: diskFile.path) {
+            remoteImagesByURL[key] = diskFile.path
+            return
+        }
+
+        inFlightImages.insert(key)
+        defer { inFlightImages.remove(key) }
+
+        let genBox = cacheGeneration
+        let startGen = genBox.current()
+        let fetchedPath = await Task.detached(priority: .utility) {
+            await Self.downloadSafeImage(url: imageURL, destination: diskFile, isCurrent: { genBox.current() == startGen })
+        }.value
+
+        guard genBox.current() == startGen else {
+            if let path = fetchedPath {
+                try? FileManager.default.removeItem(atPath: path)
+            }
+            return
+        }
+        remoteImagesByURL[key] = fetchedPath ?? ""
+    }
+
+    public func clearCache() {
+        cacheGeneration.bump()
+        previewsByURL.removeAll()
+        inFlight.removeAll()
+        remoteImagesByURL.removeAll()
+        inFlightImages.removeAll()
+        if let files = try? FileManager.default.contentsOfDirectory(at: cacheDir, includingPropertiesForKeys: nil) {
+            for file in files {
+                try? FileManager.default.removeItem(at: file)
+            }
         }
     }
 
@@ -111,7 +179,7 @@ public final class LinkPreviewService {
 
     // MARK: - Privacy-Safe Ephemeral OpenGraph Fetcher
 
-    private nonisolated static func fetchOpenGraphPreview(url: URL, cacheDir: URL) async -> CachedLinkPreview? {
+    private nonisolated static func makeEphemeralSession() -> URLSession {
         let config = URLSessionConfiguration.ephemeral
         config.httpCookieStorage = nil
         config.httpShouldSetCookies = false
@@ -120,8 +188,65 @@ public final class LinkPreviewService {
         config.urlCache = nil
         config.timeoutIntervalForRequest = 6
         config.timeoutIntervalForResource = 10
+        return URLSession(configuration: config, delegate: SafeRedirectDelegate(), delegateQueue: nil)
+    }
 
-        let session = URLSession(configuration: config)
+    private nonisolated static func downloadSafeImage(
+        url: URL,
+        destination: URL,
+        using existingSession: URLSession? = nil,
+        isCurrent: @Sendable () -> Bool = { true }
+    ) async -> String? {
+        guard isCurrent(), isSafeResolvedHTTPURL(url) else { return nil }
+        let session = existingSession ?? makeEphemeralSession()
+        defer {
+            if existingSession == nil {
+                session.invalidateAndCancel()
+            }
+        }
+        var imgReq = URLRequest(url: url)
+        imgReq.timeoutInterval = 6
+        let maxBytes = 3_000_000
+        do {
+            let (bytes, imgResp) = try await session.bytes(for: imgReq)
+            guard isCurrent(),
+                  let imgHTTP = imgResp as? HTTPURLResponse,
+                  (200...299).contains(imgHTTP.statusCode) else {
+                return nil
+            }
+            if imgResp.expectedContentLength > Int64(maxBytes) {
+                return nil
+            }
+            if let finalURL = imgHTTP.url, !isSafePublicHTTPURL(finalURL) {
+                return nil
+            }
+            var imgData = Data()
+            imgData.reserveCapacity(min(max(Int(imgResp.expectedContentLength), 4096), 262_144))
+            for try await byte in bytes {
+                imgData.append(byte)
+                if imgData.count > maxBytes || !isCurrent() {
+                    return nil
+                }
+            }
+            guard isCurrent(), !imgData.isEmpty, NSImage(data: imgData) != nil else { return nil }
+            try imgData.write(to: destination, options: .atomic)
+            if !isCurrent() {
+                try? FileManager.default.removeItem(at: destination)
+                return nil
+            }
+            return destination.path
+        } catch {
+            return nil
+        }
+    }
+
+    private nonisolated static func fetchOpenGraphPreview(
+        url: URL,
+        cacheDir: URL,
+        isCurrent: @Sendable () -> Bool = { true }
+    ) async -> CachedLinkPreview? {
+        guard isCurrent(), isSafeResolvedHTTPURL(url) else { return nil }
+        let session = makeEphemeralSession()
         defer { session.invalidateAndCancel() }
 
         var req = URLRequest(url: url)
@@ -132,7 +257,7 @@ public final class LinkPreviewService {
 
         do {
             let (bytes, resp) = try await session.bytes(for: req)
-            guard let http = resp as? HTTPURLResponse, (200...299).contains(http.statusCode) else {
+            guard isCurrent(), let http = resp as? HTTPURLResponse, (200...299).contains(http.statusCode) else {
                 return nil
             }
             let contentType = (http.value(forHTTPHeaderField: "Content-Type") ?? "").lowercased()
@@ -140,19 +265,28 @@ public final class LinkPreviewService {
                 return nil
             }
 
-            // Read at most 200 KB of HTML (meta tags live in <head>)
+            // Stream bytes directly with a hard 200 KB cap (prevents unbounded buffering on single-line/minified HTML)
+            let maxHTMLBytes = 200_000
             var htmlData = Data()
             htmlData.reserveCapacity(32768)
-            for try await chunk in bytes.lines {
-                if let d = (chunk + "\n").data(using: .utf8) {
-                    htmlData.append(d)
-                }
-                if htmlData.count >= 200_000 || chunk.lowercased().contains("</head>") {
+            for try await byte in bytes {
+                htmlData.append(byte)
+                if htmlData.count >= maxHTMLBytes {
                     break
+                }
+                // Stop early as soon as </head> is closed
+                if byte == 0x3E && htmlData.count >= 7 {
+                    let tail = htmlData.suffix(7)
+                    if String(data: tail, encoding: .ascii)?.lowercased() == "</head>" {
+                        break
+                    }
+                }
+                if !isCurrent() {
+                    return nil
                 }
             }
 
-            guard let html = String(data: htmlData, encoding: .utf8) ?? String(data: htmlData, encoding: .isoLatin1) else {
+            guard isCurrent(), let html = String(data: htmlData, encoding: .utf8) ?? String(data: htmlData, encoding: .isoLatin1) else {
                 return nil
             }
 
@@ -162,23 +296,12 @@ public final class LinkPreviewService {
                 return nil
             }
 
-            // Download preview thumbnail image (max 3 MB, ephemeral, no cookies)
+            // Download preview thumbnail image (streamed max 3 MB, ephemeral, no cookies, SSRF-checked)
             var imageLocalPath: String?
-            if let imgURL = parsed.imageURL, isSafePublicHTTPURL(imgURL) {
-                var imgReq = URLRequest(url: imgURL)
-                imgReq.timeoutInterval = 6
-                if let (imgData, imgResp) = try? await session.data(for: imgReq),
-                   let imgHTTP = imgResp as? HTTPURLResponse,
-                   (200...299).contains(imgHTTP.statusCode),
-                   !imgData.isEmpty,
-                   imgData.count <= 3_000_000,
-                   NSImage(data: imgData) != nil {
-                    let hash = SHA256.hash(data: Data(url.absoluteString.utf8)).map { String(format: "%02x", $0) }.joined()
-                    let imgPath = cacheDir.appendingPathComponent("\(hash).img")
-                    if (try? imgData.write(to: imgPath, options: .atomic)) != nil {
-                        imageLocalPath = imgPath.path
-                    }
-                }
+            if let imgURL = parsed.imageURL {
+                let hash = SHA256.hash(data: Data(url.absoluteString.utf8)).map { String(format: "%02x", $0) }.joined()
+                let imgPath = cacheDir.appendingPathComponent("\(hash).img")
+                imageLocalPath = await downloadSafeImage(url: imgURL, destination: imgPath, using: session, isCurrent: isCurrent)
             }
 
             let domain = (finalURL.host ?? url.host ?? url.absoluteString)
@@ -200,9 +323,12 @@ public final class LinkPreviewService {
 
     // MARK: - Pure Static Helpers (Unit Tested)
 
+    private nonisolated static let sharedLinkDetector: NSDataDetector? = try? NSDataDetector(
+        types: NSTextCheckingResult.CheckingType.link.rawValue
+    )
+
     public nonisolated static func extractFirstWebURL(from text: String) -> URL? {
-        guard !text.isEmpty,
-              let detector = try? NSDataDetector(types: NSTextCheckingResult.CheckingType.link.rawValue) else {
+        guard !text.isEmpty, let detector = sharedLinkDetector else {
             return nil
         }
         let range = NSRange(text.startIndex..<text.endIndex, in: text)
@@ -219,8 +345,7 @@ public final class LinkPreviewService {
     /// Converts message text into an AttributedString with clickable underlined URLs.
     public nonisolated static func attributedText(from text: String, isFromMe: Bool) -> AttributedString {
         var attr = AttributedString(text)
-        guard !text.isEmpty,
-              let detector = try? NSDataDetector(types: NSTextCheckingResult.CheckingType.link.rawValue) else {
+        guard !text.isEmpty, let detector = sharedLinkDetector else {
             return attr
         }
         let nsRange = NSRange(text.startIndex..<text.endIndex, in: text)
@@ -271,24 +396,136 @@ public final class LinkPreviewService {
 
     public nonisolated static func isSafePublicHTTPURL(_ url: URL) -> Bool {
         guard let scheme = url.scheme?.lowercased(), scheme == "http" || scheme == "https",
-              let host = url.host?.lowercased(), !host.isEmpty else {
+              var host = url.host?.lowercased(), !host.isEmpty else {
             return false
         }
-        if host == "localhost" || host.hasSuffix(".local") || host.hasSuffix(".internal") || host == "::1" {
+        if host.hasPrefix("[") && host.hasSuffix("]") {
+            host = String(host.dropFirst().dropLast())
+        }
+        // Strip trailing FQDN dots so "localhost." and "printer.local." cannot bypass suffix checks
+        while host.hasSuffix(".") {
+            host.removeLast()
+        }
+        guard !host.isEmpty, !host.contains("%") else { return false }
+
+        if host == "localhost" || host.hasSuffix(".local") || host.hasSuffix(".internal") || host.hasSuffix(".localhost") {
             return false
         }
-        // Block private/link-local IPv4 ranges (127.x, 10.x, 192.168.x, 169.254.x, 172.16-31.x, 0.x)
-        if host.hasPrefix("127.") || host.hasPrefix("10.") || host.hasPrefix("192.168.") ||
-            host.hasPrefix("169.254.") || host.hasPrefix("0.") {
-            return false
-        }
-        if host.hasPrefix("172.") {
-            let parts = host.split(separator: ".")
-            if parts.count == 4, let second = Int(parts[1]), (16...31).contains(second) {
+
+        // Check IPv6 literals via inet_pton (catches expanded, zero-padded, IPv4-mapped/compatible, NAT64, fe80::/10, fc00::/7)
+        if host.contains(":") {
+            var addr6 = in6_addr()
+            guard inet_pton(AF_INET6, host, &addr6) == 1 else {
                 return false
             }
+            return isPublicIPv6(addr6)
         }
+
+        // Check IPv4 literals including octal (0177.0.0.1), hex (0x7f.0.0.1), and decimal integer forms via inet_aton
+        var addr4 = in_addr()
+        if inet_aton(host, &addr4) != 0 {
+            return isPublicIPv4(UInt32(bigEndian: addr4.s_addr))
+        }
+
         return host.contains(".")
+    }
+
+    /// Performs literal validation plus DNS resolution via getaddrinfo to verify every resolved IP is globally routable.
+    public nonisolated static func isSafeResolvedHTTPURL(_ url: URL) -> Bool {
+        guard isSafePublicHTTPURL(url), var host = url.host?.lowercased() else { return false }
+        if host.hasPrefix("[") && host.hasSuffix("]") {
+            host = String(host.dropFirst().dropLast())
+        }
+        while host.hasSuffix(".") {
+            host.removeLast()
+        }
+
+        var hints = addrinfo()
+        hints.ai_socktype = SOCK_STREAM
+        hints.ai_family = AF_UNSPEC
+        var res: UnsafeMutablePointer<addrinfo>?
+        guard getaddrinfo(host, nil, &hints, &res) == 0, let first = res else {
+            return false
+        }
+        defer { freeaddrinfo(first) }
+
+        var checkedAny = false
+        var cur: UnsafeMutablePointer<addrinfo>? = first
+        while let info = cur {
+            if info.pointee.ai_family == AF_INET, let sa = info.pointee.ai_addr {
+                let sin = sa.withMemoryRebound(to: sockaddr_in.self, capacity: 1) { $0.pointee }
+                checkedAny = true
+                if !isPublicIPv4(UInt32(bigEndian: sin.sin_addr.s_addr)) {
+                    return false
+                }
+            } else if info.pointee.ai_family == AF_INET6, let sa = info.pointee.ai_addr {
+                let sin6 = sa.withMemoryRebound(to: sockaddr_in6.self, capacity: 1) { $0.pointee }
+                checkedAny = true
+                if !isPublicIPv6(sin6.sin6_addr) {
+                    return false
+                }
+            }
+            cur = info.pointee.ai_next
+        }
+        return checkedAny
+    }
+
+    private nonisolated static func isPublicIPv4(_ ip: UInt32) -> Bool {
+        let b0 = (ip >> 24) & 0xff
+        let b1 = (ip >> 16) & 0xff
+        let b2 = (ip >> 8) & 0xff
+        if b0 == 0 { return false }                             // 0.0.0.0/8
+        if b0 == 10 { return false }                            // 10.0.0.0/8 (RFC1918)
+        if b0 == 100 && (b1 & 0xc0) == 64 { return false }      // 100.64.0.0/10 (CGNAT)
+        if b0 == 127 { return false }                           // 127.0.0.0/8 (loopback)
+        if b0 == 169 && b1 == 254 { return false }              // 169.254.0.0/16 (link-local / cloud metadata)
+        if b0 == 172 && (16...31).contains(b1) { return false } // 172.16.0.0/12 (RFC1918)
+        if b0 == 192 && b1 == 0 && b2 == 0 { return false }     // 192.0.0.0/24 (IETF protocol)
+        if b0 == 192 && b1 == 0 && b2 == 2 { return false }     // 192.0.2.0/24 (TEST-NET-1)
+        if b0 == 192 && b1 == 168 { return false }              // 192.168.0.0/16 (RFC1918)
+        if b0 == 198 && (b1 == 18 || b1 == 19) { return false } // 198.18.0.0/15 (benchmarking)
+        if b0 == 198 && b1 == 51 && b2 == 100 { return false }  // 198.51.100.0/24 (TEST-NET-2)
+        if b0 == 203 && b1 == 0 && b2 == 113 { return false }   // 203.0.113.0/24 (TEST-NET-3)
+        if b0 >= 224 { return false }                           // 224.0.0.0/4 multicast & 240.0.0.0/4 reserved
+        return true
+    }
+
+    private nonisolated static func isPublicIPv6(_ addr: in6_addr) -> Bool {
+        let bytes: [UInt8] = withUnsafeBytes(of: addr) { Array($0) }
+        guard bytes.count == 16 else { return false }
+
+        // Unspecified :: and loopback ::1
+        let first15Zero = bytes[0..<15].allSatisfy { $0 == 0 }
+        if first15Zero && (bytes[15] == 0 || bytes[15] == 1) { return false }
+
+        // IPv4-compatible ::w.x.y.z
+        if bytes[0..<12].allSatisfy({ $0 == 0 }) {
+            let v4 = (UInt32(bytes[12]) << 24) | (UInt32(bytes[13]) << 16) | (UInt32(bytes[14]) << 8) | UInt32(bytes[15])
+            return isPublicIPv4(v4)
+        }
+        // IPv4-mapped ::ffff:w.x.y.z
+        if bytes[0..<10].allSatisfy({ $0 == 0 }) && bytes[10] == 0xff && bytes[11] == 0xff {
+            let v4 = (UInt32(bytes[12]) << 24) | (UInt32(bytes[13]) << 16) | (UInt32(bytes[14]) << 8) | UInt32(bytes[15])
+            return isPublicIPv4(v4)
+        }
+        // NAT64 well-known 64:ff9b::/96 and local-use 64:ff9b:1::/48
+        if bytes[0] == 0x00 && bytes[1] == 0x64 && bytes[2] == 0xff && bytes[3] == 0x9b {
+            return false
+        }
+        // Discard-only 100::/64
+        if bytes[0] == 0x01 && bytes[1] == 0x00 && bytes[2..<8].allSatisfy({ $0 == 0 }) {
+            return false
+        }
+        // ULA fc00::/7
+        if (bytes[0] & 0xfe) == 0xfc { return false }
+        // Link-local fe80::/10 and site-local fec0::/10
+        if bytes[0] == 0xfe && (bytes[1] & 0x80) == 0x80 { return false }
+        // Multicast ff00::/8
+        if bytes[0] == 0xff { return false }
+        // Documentation 2001:db8::/32
+        if bytes[0] == 0x20 && bytes[1] == 0x01 && bytes[2] == 0x0d && bytes[3] == 0xb8 { return false }
+        // Only allow global unicast (2000::/3)
+        return (bytes[0] & 0xe0) == 0x20
     }
 
     public struct ParsedOG: Sendable, Equatable {
@@ -369,5 +606,39 @@ public final class LinkPreviewService {
             .replacingOccurrences(of: "&nbsp;", with: " ")
             .replacingOccurrences(of: "&#x27;", with: "'")
             .replacingOccurrences(of: "&#x2F;", with: "/")
+    }
+}
+
+private final class CacheGenerationBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var value: Int = 0
+
+    func current() -> Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return value
+    }
+
+    func bump() {
+        lock.lock()
+        value &+= 1
+        lock.unlock()
+    }
+}
+
+private final class SafeRedirectDelegate: NSObject, URLSessionTaskDelegate, Sendable {
+    func urlSession(
+        _ session: URLSession,
+        task: URLSessionTask,
+        willPerformHTTPRedirection response: HTTPURLResponse,
+        newRequest request: URLRequest,
+        completionHandler: @escaping (URLRequest?) -> Void
+    ) {
+        if let url = request.url, LinkPreviewService.isSafeResolvedHTTPURL(url) {
+            completionHandler(request)
+        } else {
+            // Block redirect to private/loopback/non-HTTP targets (SSRF guard)
+            completionHandler(nil)
+        }
     }
 }

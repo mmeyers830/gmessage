@@ -62,6 +62,7 @@ public struct StatusResponse: Codable, Sendable, Equatable {
     public let lastSyncAt: Int64?
     public let unreadTotal: Int
     public let pendingOutbox: Int
+    public let accountGen: UInt64?
     public let activePairing: PairingStatus?
     public let simCards: [SIMInfo]?
 
@@ -77,6 +78,7 @@ public struct StatusResponse: Codable, Sendable, Equatable {
         lastSyncAt: nil,
         unreadTotal: 0,
         pendingOutbox: 0,
+        accountGen: nil,
         activePairing: nil,
         simCards: nil
     )
@@ -221,6 +223,7 @@ public struct Message: Codable, Sendable, Identifiable, Hashable {
         switch status {
         case "sending": return "Sending…"
         case "queued": return "Queued (offline)"
+        case "scheduled": return "Scheduled"
         case "sent": return "Sent"
         case "delivered": return "Delivered"
         case "read": return "Read"

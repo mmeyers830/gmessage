@@ -2,14 +2,18 @@ package engine
 
 import (
 	"context"
+	"encoding/json"
 	"io"
+	"net/http"
 	"os"
 	"strings"
 	"testing"
 
 	"github.com/rs/zerolog"
 	"go.mau.fi/mautrix-gmessages/pkg/libgm"
+	"go.mau.fi/mautrix-gmessages/pkg/libgm/events"
 	"go.mau.fi/mautrix-gmessages/pkg/libgm/gmproto"
+	"go.mau.fi/util/exhttp"
 
 	"gmessage-core/protocol"
 	"gmessage-core/store"
@@ -86,16 +90,91 @@ func TestOfflineOutboxQueuing(t *testing.T) {
 	eng := New(st, zerolog.New(io.Discard))
 	defer eng.Close()
 
-	// Sending while disconnected should persist the message as queued in the outbox
+	// Unpaired engine must reject SendMessage without writing to messages or outbox
+	if msg, err := eng.SendMessage(context.Background(), protocol.SendMessageRequest{
+		ConversationID: "conv-1",
+		Text:           "Should not queue while unpaired",
+	}); err == nil || msg != nil {
+		t.Fatalf("expected error sending while unpaired, got msg=%+v err=%v", msg, err)
+	}
+	if n, _ := st.CountOutbox(); n != 0 {
+		t.Fatalf("expected 0 outbox items while unpaired, got %d", n)
+	}
+
+	// Simulate paired-but-offline engine (reconnecting) — sending should queue in persistent outbox
+	// with a live SSE subscriber marshaling events concurrently (guards against &optimistic data race under -race).
+	eng.mu.Lock()
+	eng.state = protocol.StateReconnecting
+	eng.mu.Unlock()
+
+	subCh := eng.Subscribe()
+	doneSub := make(chan struct{})
+	go func() {
+		defer close(doneSub)
+		for evt := range subCh {
+			_, _ = json.Marshal(evt)
+		}
+	}()
+
 	msg, err := eng.SendMessage(context.Background(), protocol.SendMessageRequest{
 		ConversationID: "conv-1",
 		Text:           "Queued while offline",
 	})
+	eng.Unsubscribe(subCh)
+	<-doneSub
 	if err != nil || msg == nil || msg.Status != "queued" {
 		t.Fatalf("expected queued message while offline, got msg=%+v err=%v", msg, err)
 	}
 	if n, _ := st.CountOutbox(); n != 1 {
 		t.Fatalf("expected 1 outbox item, got %d", n)
+	}
+
+	// Verify OUTGOING_FAILED_TO_ENCRYPT (27) maps to failed outgoing, while non-failure outgoing statuses never map to failed
+	status, isFromMe, isSystem := mapMessageStatus(gmproto.MessageStatusType_OUTGOING_FAILED_TO_ENCRYPT)
+	if status != "failed" || !isFromMe || isSystem {
+		t.Fatalf("expected OUTGOING_FAILED_TO_ENCRYPT -> (failed, true, false), got (%q, %v, %v)", status, isFromMe, isSystem)
+	}
+	if st2, fromMe2, _ := mapMessageStatus(gmproto.MessageStatusType_OUTGOING_NOT_DELIVERED_YET); st2 != "sent" || !fromMe2 {
+		t.Fatalf("expected OUTGOING_NOT_DELIVERED_YET -> (sent, true), got (%q, %v)", st2, fromMe2)
+	}
+	if st3, fromMe3, _ := mapMessageStatus(gmproto.MessageStatusType_OUTGOING_SCHEDULED); st3 != "scheduled" || !fromMe3 {
+		t.Fatalf("expected OUTGOING_SCHEDULED -> (scheduled, true), got (%q, %v)", st3, fromMe3)
+	}
+	if st4, fromMe4, _ := mapMessageStatus(gmproto.MessageStatusType_OUTGOING_REVOCATION_PENDING); st4 != "sending" || !fromMe4 {
+		t.Fatalf("expected OUTGOING_REVOCATION_PENDING -> (sending, true), got (%q, %v)", st4, fromMe4)
+	}
+
+	// Verify server-ID scheduled/sending rows ARE pruned when absent from phone window, while local tmp rows are preserved
+	_, _ = st.UpsertMessage(protocol.Message{ID: "srv-sched", ConversationID: "conv-1", Timestamp: 1700000001000, Text: "Scheduled", Status: "scheduled", IsFromMe: true})
+	_, _ = st.UpsertMessage(protocol.Message{ID: "srv-rev", ConversationID: "conv-1", Timestamp: 1700000002000, Text: "Unsending", Status: "sending", IsFromMe: true})
+	_, _ = st.UpsertMessage(protocol.Message{ID: "tmp_local_send", TmpID: "tmp_local_send", ConversationID: "conv-1", Timestamp: 1700000003000, Text: "Local", Status: "sending", IsFromMe: true})
+	pruned, err := st.DeleteMessagesNotInWindow("conv-1", 0, 0, map[string]bool{})
+	if err != nil {
+		t.Fatalf("DeleteMessagesNotInWindow: %v", err)
+	}
+	if m, _ := st.GetMessage("srv-sched"); m != nil {
+		t.Fatalf("expected server-ID scheduled message to be pruned, pruned=%v", pruned)
+	}
+	if m, _ := st.GetMessage("srv-rev"); m != nil {
+		t.Fatalf("expected server-ID sending message to be pruned, pruned=%v", pruned)
+	}
+	if m, _ := st.GetMessage("tmp_local_send"); m == nil {
+		t.Fatalf("expected local tmp sending message to be preserved")
+	}
+
+	// Verify Store.RunIfEpoch fences stale writes after ClearAll
+	oldEpoch := st.Epoch()
+	if err := st.ClearAll(); err != nil {
+		t.Fatalf("ClearAll: %v", err)
+	}
+	ran := st.RunIfEpoch(oldEpoch, func() {
+		_ = st.UpsertConversation(protocol.Conversation{ID: "stale-conv", Name: "Stale"})
+	})
+	if ran {
+		t.Fatalf("expected RunIfEpoch to reject stale epoch after ClearAll")
+	}
+	if stale, _ := st.GetConversation("stale-conv"); stale != nil {
+		t.Fatalf("stale conversation should not have been inserted after ClearAll")
 	}
 }
 
@@ -402,5 +481,298 @@ func TestDeletedMessagesConversationsAndPicturePreviews(t *testing.T) {
 	}, true)
 	if incomingPic != "Picture" {
 		t.Fatalf("expected 'Picture', got %q", incomingPic)
+	}
+}
+
+func TestSecurityCacheKeysOfflineGuardsAndDeletePreview(t *testing.T) {
+	st, err := store.Open(t.TempDir())
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer st.Close()
+	eng := New(st, zerolog.New(io.Discard))
+	defer eng.Close()
+
+	// Avatar cache keys must never allow path traversal
+	avatarKey := safeAvatarCacheKey("../../etc/passwd")
+	if strings.Contains(avatarKey, "/") || strings.Contains(avatarKey, "..") {
+		t.Fatalf("unsafe avatar cache key: %q", avatarKey)
+	}
+	// Media cache keys with glob metacharacters must be hashed, not passed through raw
+	globKey := safeMediaCacheKey("local_[a-z]*")
+	if strings.ContainsAny(globKey, "[]*?") {
+		t.Fatalf("media cache key contains glob metacharacters: %q", globKey)
+	}
+
+	// Empty rename must be rejected
+	if err := eng.UpdateConversation(context.Background(), "conv-1", protocol.UpdateConversationRequest{
+		Action: "rename",
+		Name:   "   ",
+	}); err == nil {
+		t.Fatalf("expected empty rename to fail")
+	}
+
+	// Offline SendReaction must fail without mutating stored reactions
+	_ = st.UpsertConversation(protocol.Conversation{
+		ID:                   "conv-1",
+		Name:                 "Alex",
+		PreviewText:          "Hello",
+		LastMessageID:        "m-1",
+		LastMessageTimestamp: 1700000001000,
+	})
+	_, _ = st.UpsertMessage(protocol.Message{
+		ID:             "m-1",
+		ConversationID: "conv-1",
+		Text:           "Hello",
+		Timestamp:      1700000001000,
+		Status:         "incoming",
+	})
+	if err := eng.SendReaction(context.Background(), protocol.ReactionRequest{
+		ConversationID: "conv-1",
+		MessageID:      "m-1",
+		Emoji:          "👍",
+		Action:         "add",
+	}); err == nil {
+		t.Fatalf("expected offline SendReaction to return error")
+	}
+	if m, _ := st.GetMessage("m-1"); m == nil || len(m.Reactions) != 0 {
+		t.Fatalf("expected offline SendReaction not to mutate stored message reactions, got %+v", m)
+	}
+
+	// Offline SendMedia must fail without inserting phantom failed message rows
+	if _, err := eng.SendMedia(context.Background(), "conv-1", "", "", "test.jpg", "image/jpeg", []byte{1, 2, 3}); err == nil {
+		t.Fatalf("expected offline SendMedia to return error")
+	}
+	if msgs, _ := st.ListMessages("conv-1", 20, 0); len(msgs) != 1 {
+		t.Fatalf("expected offline SendMedia not to create phantom DB rows, got %d messages", len(msgs))
+	}
+
+	// Offline DeleteMessage on a real server message must return an error without mutating SQLite
+	if err := eng.DeleteMessage(context.Background(), "conv-1", "m-1"); err == nil {
+		t.Fatalf("expected offline DeleteMessage on server message m-1 to fail")
+	}
+	if m, _ := st.GetMessage("m-1"); m == nil {
+		t.Fatalf("expected m-1 to remain in SQLite after failed offline delete")
+	}
+
+	// Offline UpdateConversation for remote actions (archive/delete) must fail without mutating SQLite; local pin succeeds
+	if err := eng.UpdateConversation(context.Background(), "conv-1", protocol.UpdateConversationRequest{Action: "archive"}); err == nil {
+		t.Fatalf("expected offline archive to fail")
+	}
+	if c, _ := st.GetConversation("conv-1"); c == nil || c.IsArchived {
+		t.Fatalf("expected conv-1 not to be archived locally after failed offline archive, got %+v", c)
+	}
+	if err := eng.UpdateConversation(context.Background(), "conv-1", protocol.UpdateConversationRequest{Action: "pin"}); err != nil {
+		t.Fatalf("expected local pin to succeed offline, got %v", err)
+	}
+
+	// Simulate paired-but-offline engine (reconnecting) for queued local send/delete checks
+	eng.mu.Lock()
+	eng.state = protocol.StateReconnecting
+	eng.mu.Unlock()
+
+	// Deleting a queued local tmp_* message succeeds offline, clears outbox, and restores preview to m-1
+	queued, err := eng.SendMessage(context.Background(), protocol.SendMessageRequest{
+		ConversationID: "conv-1",
+		Text:           "Queued text",
+	})
+	if err != nil {
+		t.Fatalf("SendMessage queued: %v", err)
+	}
+	if err := eng.DeleteMessage(context.Background(), "conv-1", queued.ID); err != nil {
+		t.Fatalf("DeleteMessage queued: %v", err)
+	}
+	if n, _ := st.CountOutbox(); n != 0 {
+		t.Fatalf("expected outbox to be cleared when deleting queued message, got %d", n)
+	}
+	if c, _ := st.GetConversation("conv-1"); c == nil || c.LastMessageID != "m-1" || c.PreviewText != "Hello" {
+		t.Fatalf("expected conversation preview restored to m-1 after deleting queued msg, got %+v", c)
+	}
+
+	// Deleting the sole local tmp_* message in a fresh conversation clears its preview cleanly
+	_ = st.UpsertConversation(protocol.Conversation{ID: "conv-empty", Name: "Solo"})
+	sole, _ := eng.SendMessage(context.Background(), protocol.SendMessageRequest{
+		ConversationID: "conv-empty",
+		Text:           "Only msg",
+	})
+	if err := eng.DeleteMessage(context.Background(), "conv-empty", sole.ID); err != nil {
+		t.Fatalf("DeleteMessage sole tmp: %v", err)
+	}
+	if c, _ := st.GetConversation("conv-empty"); c == nil || c.PreviewText != "" || c.LastMessageID != "" {
+		t.Fatalf("expected conversation preview cleared after deleting sole tmp message, got %+v", c)
+	}
+
+	// FetchMessagesPageFromPhone offline must preserve beforeID same-millisecond pagination
+	for _, id := range []string{"p1", "p2"} {
+		_, _ = st.UpsertMessage(protocol.Message{
+			ID:             id,
+			ConversationID: "conv-1",
+			Timestamp:      1700000010000,
+			Text:           "same-ms " + id,
+			Status:         "incoming",
+		})
+	}
+	paged, err := eng.FetchMessagesPageFromPhone(context.Background(), "conv-1", 10, "p2", 1700000010000)
+	if err != nil || len(paged) != 2 || paged[0].ID != "m-1" || paged[1].ID != "p1" {
+		t.Fatalf("expected FetchMessagesPageFromPhone to preserve beforeID tie-break and return [m-1, p1], got %+v err=%v", paged, err)
+	}
+
+	// Status().Paired must be false in StateAuthExpired, and Resume()/Reconnect() must be no-ops during StatePairing/StateAuthExpired
+	eng.setState(protocol.StateAuthExpired, "Expired")
+	if eng.Status().Paired {
+		t.Fatalf("expected Paired=false during StateAuthExpired")
+	}
+	if err := eng.Reconnect(context.Background()); err != nil || eng.Status().State != protocol.StateAuthExpired {
+		t.Fatalf("expected Reconnect() during StateAuthExpired to be a no-op, got state=%q err=%v", eng.Status().State, err)
+	}
+	eng.setState(protocol.StatePairing, "Pairing")
+	if err := eng.Resume(context.Background()); err != nil {
+		t.Fatalf("Resume during pairing: %v", err)
+	}
+	if err := eng.Reconnect(context.Background()); err != nil {
+		t.Fatalf("Reconnect during pairing: %v", err)
+	}
+	if eng.Status().State != protocol.StatePairing {
+		t.Fatalf("expected Resume()/Reconnect() during StatePairing to be no-ops, got %q", eng.Status().State)
+	}
+
+	// isAuthExpiredError must recognize invalid credentials, entity-not-found, and HTTP 401/403/404, but not 503
+	if !isAuthExpiredError(events.ErrInvalidCredentials) || !isAuthExpiredError(events.ErrRequestedEntityNotFound) {
+		t.Fatalf("expected ErrInvalidCredentials and ErrRequestedEntityNotFound to be treated as auth expired")
+	}
+	if !isAuthExpiredError(events.HTTPError{Action: "polling", Resp: &http.Response{StatusCode: 401}}) ||
+		!isAuthExpiredError(events.HTTPError{Action: "polling", Resp: &http.Response{StatusCode: 403}}) ||
+		!isAuthExpiredError(events.HTTPError{Action: "polling", Resp: &http.Response{StatusCode: 404}}) {
+		t.Fatalf("expected HTTP 401/403/404 to be treated as auth expired")
+	}
+	if isAuthExpiredError(events.HTTPError{Action: "polling", Resp: &http.Response{StatusCode: 503}}) {
+		t.Fatalf("expected HTTP 503 NOT to be treated as auth expired")
+	}
+
+	// saveSession must not deadlock with libgm's AuthData.MarshalJSON internal CookiesLock
+	auth := libgm.NewAuthData()
+	auth.SetCookies(map[string]string{"SID": "abc"})
+	if err := eng.saveSession(auth); err != nil {
+		t.Fatalf("saveSession failed: %v", err)
+	}
+
+	// Regression: deleting a "sending" unconfirmed tmp row must be rejected instead of silently deleting locally
+	_, _ = st.UpsertMessage(protocol.Message{
+		ID:             "tmp_in_flight_1",
+		TmpID:          "tmp_in_flight_1",
+		ConversationID: "conv-1",
+		IsFromMe:       true,
+		Timestamp:      1700000020000,
+		Text:           "In flight",
+		Status:         "sending",
+	})
+	if err := eng.DeleteMessage(context.Background(), "conv-1", "tmp_in_flight_1"); err == nil || !strings.Contains(err.Error(), "still sending") {
+		t.Fatalf("expected 'still sending' error when deleting in-flight sending msg, got %v", err)
+	}
+	if m, _ := st.GetMessage("tmp_in_flight_1"); m == nil {
+		t.Fatalf("expected in-flight sending message not to be deleted locally")
+	}
+
+	// Regression: connection/phone events during StatePairing or StateAuthExpired must NOT overwrite state,
+	// and Status().Paired must stay false (and saveSessionForClient must refuse to write) during StatePairing
+	// even if libgm's half-handshaked Gaia pairing client already reports IsLoggedIn() == true.
+	eng.removeSessionFiles()
+	halfAuth := libgm.NewAuthData()
+	halfAuth.SetCookies(map[string]string{"SID": "fake"})
+	halfAuth.Browser = &gmproto.Device{SourceID: "browser-1"}
+	halfClient := libgm.NewClient(halfAuth, nil, zerolog.New(io.Discard), exhttp.ClientSettings{})
+	eng.mu.Lock()
+	eng.client = halfClient
+	eng.state = protocol.StatePairing
+	eng.mu.Unlock()
+	if eng.Status().Paired {
+		t.Fatalf("expected Status().Paired == false during StatePairing even when half-handshaked client.IsLoggedIn() is true")
+	}
+	_ = eng.saveSessionForClient(halfClient)
+	if eng.hasSavedSession() {
+		t.Fatalf("expected saveSessionForClient to refuse writing session.json during StatePairing")
+	}
+	eng.mu.Lock()
+	eng.client = nil
+	eng.mu.Unlock()
+
+	eng.setState(protocol.StatePairing, "Pairing")
+	eng.handleEvent(&events.ListenTemporaryError{})
+	eng.handleEvent(&events.ListenRecovered{})
+	eng.handleEvent(&events.PhoneNotResponding{})
+	eng.handleEvent(&events.BrowserActive{})
+	if eng.Status().State != protocol.StatePairing {
+		t.Fatalf("expected StatePairing to survive transient connection events, got %q", eng.Status().State)
+	}
+
+	// Regression: ListenRecovered must close readyCh and clear activePairing (so Resume() doesn't stall 6s)
+	eng.mu.Lock()
+	eng.state = protocol.StateConnecting
+	eng.paused = false
+	eng.client = nil
+	eng.activePairing = &protocol.PairingStatus{Mode: "gaia", Stage: "paired"}
+	eng.readyCh = make(chan struct{})
+	readyCh := eng.readyCh
+	eng.mu.Unlock()
+	eng.handleEvent(&events.ListenRecovered{})
+	select {
+	case <-readyCh:
+	default:
+		t.Fatalf("expected ListenRecovered to close readyCh immediately")
+	}
+	if stResp := eng.Status(); stResp.State != protocol.StateConnected || stResp.ActivePairing != nil {
+		t.Fatalf("expected StateConnected and nil ActivePairing after ListenRecovered, got %+v", stResp)
+	}
+
+	// Regression: stale sessionGen passed to connectWithAuthGuarded must not overwrite StateUnpaired
+	eng.mu.Lock()
+	staleGen := eng.sessionGen
+	eng.sessionGen++
+	eng.state = protocol.StateUnpaired
+	eng.mu.Unlock()
+	_ = eng.connectWithAuthGuarded(libgm.NewAuthData(), true, staleGen)
+	if eng.Status().State != protocol.StateUnpaired {
+		t.Fatalf("expected stale connectWithAuthGuarded not to overwrite StateUnpaired, got %q", eng.Status().State)
+	}
+
+	// Regression: superseded clientCtx on the still-active client must NOT mark client retired
+	activeClient := libgm.NewClient(libgm.NewAuthData(), nil, zerolog.New(io.Discard), exhttp.ClientSettings{})
+	eng.mu.Lock()
+	eng.client = activeClient
+	eng.paused = false
+	eng.state = protocol.StateReconnecting
+	supersededCtx, cancelSuperseded := context.WithCancel(context.Background())
+	eng.mu.Unlock()
+	cancelSuperseded()
+	if eng.isClientRetired(activeClient) {
+		t.Fatalf("expected active client with superseded ctx NOT to be retired")
+	}
+	if err := eng.reconnectClient(activeClient, supersededCtx); err != context.Canceled {
+		t.Fatalf("expected reconnectClient with superseded ctx to return context.Canceled, got %v", err)
+	}
+	eng.mu.Lock()
+	eng.client = nil
+	// Regression: restoreOrFailPairingLocked must return to StateAuthExpired (no restore loop) when prePairingState was StateAuthExpired
+	eng.prePairingState = protocol.StateAuthExpired
+	eng.state = protocol.StatePairing
+	_, shouldRestore := eng.restoreOrFailPairingLocked("Auth expired")
+	if shouldRestore || eng.state != protocol.StateAuthExpired {
+		eng.mu.Unlock()
+		t.Fatalf("expected StateAuthExpired without restore, got state=%q shouldRestore=%v", eng.state, shouldRestore)
+	}
+	eng.mu.Unlock()
+
+	// Regression: SendMessage with PreserveDraft=true keeps existing conversation draft intact
+	eng.setState(protocol.StateReconnecting, "Offline")
+	_ = st.SetDraft("conv-1", "unsent draft")
+	if _, err := eng.SendMessage(context.Background(), protocol.SendMessageRequest{
+		ConversationID: "conv-1",
+		Text:           "Quick reply from notification",
+		PreserveDraft:  true,
+	}); err != nil {
+		t.Fatalf("SendMessage PreserveDraft: %v", err)
+	}
+	if c, _ := st.GetConversation("conv-1"); c == nil || c.Draft != "unsent draft" {
+		t.Fatalf("expected draft preserved when PreserveDraft=true, got %+v", c)
 	}
 }

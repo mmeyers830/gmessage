@@ -26,6 +26,7 @@ func main() {
 	dataDir := flag.String("data-dir", defaultDataDir(), "Data directory for SQLite store, media cache, and session")
 	token := flag.String("token", "", "Bearer token required for API requests")
 	debug := flag.Bool("debug", false, "Enable debug logging")
+	watchStdin := flag.Bool("watch-stdin", false, "Exit cleanly when stdin closes (parent process death detection)")
 	flag.Parse()
 
 	level := zerolog.DebugLevel
@@ -84,7 +85,20 @@ func main() {
 
 	sigCh := make(chan os.Signal, 1)
 	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
-	<-sigCh
+
+	stdinClosed := make(chan struct{})
+	if *watchStdin {
+		go func() {
+			_, _ = io.Copy(io.Discard, os.Stdin)
+			close(stdinClosed)
+		}()
+	}
+
+	select {
+	case <-sigCh:
+	case <-stdinClosed:
+		logger.Info().Msg("Parent stdin closed — exiting gmessage-core")
+	}
 
 	logger.Info().Msg("Shutting down gmessage-core")
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)

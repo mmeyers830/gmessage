@@ -489,4 +489,66 @@ struct GMessageTests {
         let threeHoursAgo = ConversationRowView.formatRelativeDate(now.addingTimeInterval(-3 * 3600), now: now)
         #expect(threeHoursAgo != "Yesterday" && !threeHoursAgo.isEmpty)
     }
+
+    @Test("Security and utility hardening: shellQuote, IPv6 SSRF, Google Photos query URLs, extensionless files, and SMS deep links")
+    @MainActor
+    func securityAndUtilityHardening() {
+        // UpdateService.shellQuote neutralizes $, backticks, and single quotes
+        let malicious = "/Applications/GMessage$(touch /tmp/pwn)`id`'test'.app"
+        let quoted = UpdateService.shellQuote(malicious)
+        #expect(quoted == "'/Applications/GMessage$(touch /tmp/pwn)`id`'\\''test'\\''.app'")
+
+        // LinkPreviewService blocks IPv6 private/link-local/loopback/mapped/NAT64 & IPv4 octal/hex/CGNAT & trailing dots while allowing public hosts
+        #expect(LinkPreviewService.isSafePublicHTTPURL(URL(string: "http://[::1]/")!) == false)
+        #expect(LinkPreviewService.isSafePublicHTTPURL(URL(string: "http://[0:0:0:0:0:0:0:1]/")!) == false)
+        #expect(LinkPreviewService.isSafePublicHTTPURL(URL(string: "http://[::0:1]/")!) == false)
+        #expect(LinkPreviewService.isSafePublicHTTPURL(URL(string: "http://[fe80::1]/")!) == false)
+        #expect(LinkPreviewService.isSafePublicHTTPURL(URL(string: "http://[fe90::1]/")!) == false)
+        #expect(LinkPreviewService.isSafePublicHTTPURL(URL(string: "http://[febf::1]/")!) == false)
+        #expect(LinkPreviewService.isSafePublicHTTPURL(URL(string: "http://[fc00::1]/")!) == false)
+        #expect(LinkPreviewService.isSafePublicHTTPURL(URL(string: "http://[fd12::1]/")!) == false)
+        #expect(LinkPreviewService.isSafePublicHTTPURL(URL(string: "http://[::ffff:127.0.0.1]/")!) == false)
+        #expect(LinkPreviewService.isSafePublicHTTPURL(URL(string: "http://[0:0:0:0:0:ffff:7f00:1]/")!) == false)
+        #expect(LinkPreviewService.isSafePublicHTTPURL(URL(string: "http://[::127.0.0.1]/")!) == false)
+        #expect(LinkPreviewService.isSafePublicHTTPURL(URL(string: "http://[64:ff9b::a00:1]/")!) == false)
+        #expect(LinkPreviewService.isSafePublicHTTPURL(URL(string: "http://localhost./")!) == false)
+        #expect(LinkPreviewService.isSafePublicHTTPURL(URL(string: "http://printer.local./")!) == false)
+        #expect(LinkPreviewService.isSafePublicHTTPURL(URL(string: "http://0177.0.0.1/")!) == false)
+        #expect(LinkPreviewService.isSafePublicHTTPURL(URL(string: "http://0x7f.0.0.1/")!) == false)
+        #expect(LinkPreviewService.isSafePublicHTTPURL(URL(string: "http://100.64.0.1/")!) == false)
+        #expect(LinkPreviewService.isSafePublicHTTPURL(URL(string: "https://[2606:4700:4700::1111]/")!) == true)
+        #expect(LinkPreviewService.isSafePublicHTTPURL(URL(string: "https://fcbarcelona.com/news")!) == true)
+        #expect(LinkPreviewService.isSafePublicHTTPURL(URL(string: "https://fdic.gov/resources")!) == true)
+
+        // Google Photos URL upgrade preserves query params like ?authuser=0
+        let withQuery = "https://lh3.googleusercontent.com/pw/AP1GczTest123=w240-h240-no?authuser=0"
+        #expect(GooglePhotosWebController.upgradeGooglePhotoURL(withQuery) == "https://lh3.googleusercontent.com/pw/AP1GczTest123=s2048-no?authuser=0")
+
+        // Extensionless filenames fall back to MIME type extension rather than returning the whole filename
+        #expect(APIClient.fileExtension(for: "image/png", fallbackName: "photo") == "png")
+        #expect(APIClient.fileExtension(for: "image/jpeg", fallbackName: "IMG_001.jpg") == "jpg")
+
+        // Multipart filenames escape quotes & backslashes and strip CR/LF
+        #expect(APIClient.sanitizeMultipartFilename("6\" Pipe\\test\r\n.jpg") == "6\\\" Pipe\\\\test.jpg")
+        #expect(APIClient.sanitizeHeaderValue("image/png\r\nX-Injected: 1") == "image/pngX-Injected: 1")
+
+        // Incoming SMS URL with uppercase scheme & body pre-fills matching conversation draft
+        let state = AppState()
+        state.conversations = [
+            Conversation(
+                id: "c-sms", name: "Alex", previewText: "", lastMessageId: nil,
+                lastMessageTimestamp: 1_700_000_000_000, unread: false, unreadCount: 0,
+                isGroupChat: false, isRcs: true, isArchived: false, isSpam: false,
+                isPinned: false, isMuted: false, readOnly: false, avatarHexColor: nil,
+                groupAvatarUrl: nil, defaultOutgoingId: nil, simNumber: nil,
+                participants: [
+                    Participant(id: "p1", firstName: "Alex", fullName: "Alex", phoneNumber: "+14155550199", formattedNumber: nil, avatarHexColor: nil, contactId: nil, isMe: false)
+                ],
+                draft: nil
+            )
+        ]
+        state.handleIncomingURL(URL(string: "SMS:+14155550199?body=Hello%20World")!)
+        #expect(state.selectedConversationId == "c-sms")
+        #expect(state.drafts["c-sms"] == "Hello World")
+    }
 }

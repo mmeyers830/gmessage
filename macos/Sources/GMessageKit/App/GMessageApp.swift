@@ -8,7 +8,7 @@ public struct GMessageApp: App {
     public init() {}
 
     public var body: some Scene {
-        WindowGroup("GMessage") {
+        Window("GMessage", id: "main") {
             MainSplitView(state: state)
                 .frame(minWidth: 820, minHeight: 540)
                 .task {
@@ -24,20 +24,17 @@ public struct GMessageApp: App {
         .commands {
             CommandGroup(after: .appInfo) {
                 Button("Check for Updates…") {
+                    state.bringMainWindowToFront()
                     Task { await UpdateService.shared.checkForUpdates(userInitiated: true) }
                 }
             }
 
             CommandGroup(replacing: .newItem) {
                 Button("New Message") {
+                    state.bringMainWindowToFront()
                     state.showNewConversationSheet = true
                 }
                 .keyboardShortcut("n", modifiers: .command)
-
-                Button("Quick Switcher…") {
-                    state.showQuickSwitcher = true
-                }
-                .keyboardShortcut("p", modifiers: .command)
             }
 
             // Free ⌘P from default macOS Print so Quick Switcher owns ⌘P cleanly
@@ -64,12 +61,12 @@ public struct GMessageApp: App {
                 Button("Previous Conversation") {
                     state.stepConversation(delta: -1)
                 }
-                .keyboardShortcut(.upArrow, modifiers: .option)
+                .keyboardShortcut(.upArrow, modifiers: [.control, .command])
 
                 Button("Next Conversation") {
                     state.stepConversation(delta: 1)
                 }
-                .keyboardShortcut(.downArrow, modifiers: .option)
+                .keyboardShortcut(.downArrow, modifiers: [.control, .command])
 
                 Divider()
 
@@ -159,6 +156,7 @@ public struct GMessageApp: App {
                 Divider()
 
                 Button("Pair Google Messages…") {
+                    state.bringMainWindowToFront()
                     state.showPairingSheet = true
                 }
             }

@@ -2,6 +2,7 @@ import AppKit
 import Foundation
 import Network
 import Observation
+import WebKit
 
 public enum StartupSelectionBehavior: String, CaseIterable, Identifiable, Sendable {
     case rememberLast = "remember_last"
@@ -130,17 +131,45 @@ public final class AppState {
     }
 
     public private(set) var api: APIClient?
+    /// Wired by the main SwiftUI scene/MenuBarExtra to `@Environment(\.openWindow)` so closing the main window never prevents reopening it.
+    @ObservationIgnored public var openMainWindow: (() -> Void)?
     private let coreManager: CoreProcessManager
+    private var hasBooted = false
+    private var accountGeneration: UInt64 = 0
+    private var isUnpairing = false
+    private var lastCoreAccountGen: UInt64? = nil
+    private var pendingPairedReset = false
+    private var cookieClearTask: Task<Void, Never>?
+    private enum SyncPowerTarget: Equatable {
+        case pause(reason: String)
+        case resume
+    }
+    private var desiredSyncPowerTarget: SyncPowerTarget?
+    private var syncPowerTask: Task<Void, Never>?
+    private var syncPowerTaskGen: UInt64 = 0
     private var sseTask: Task<Void, Never>?
     private var typingStopTasks: [String: Task<Void, Never>] = [:]
-    private var outgoingTypingTask: Task<Void, Never>?
-    private var draftSaveTask: Task<Void, Never>?
+    private struct PendingConvAction {
+        let id: UUID
+        let action: String
+        let name: String?
+        let readLastMessageId: String?
+    }
+
+    private var outgoingTypingTasks: [String: Task<Void, Never>] = [:]
+    private var lastTypingSentAt: [String: Date] = [:]
+    private var draftSaveTasks: [String: Task<Void, Never>] = [:]
+    private var pendingConversationActions: [String: [PendingConvAction]] = [:]
+    private var prewarmTask: Task<Void, Never>?
+    private var networkReconnectTask: Task<Void, Never>?
     private var searchTask: Task<Void, Never>?
     private var toastTask: Task<Void, Never>?
     private var highlightClearTask: Task<Void, Never>?
     private var jumpLoadTask: Task<Void, Never>?
     private let pathMonitor = NWPathMonitor()
     private var lastNetworkSatisfied = true
+    private var unexpectedRestartCount = 0
+    private var lastUnexpectedExitAt: Date?
 
     public init() {
         self.coreManager = CoreProcessManager()
@@ -264,7 +293,11 @@ public final class AppState {
 
     // MARK: - Lifecycle
 
-    public func boot() async {
+    public func boot(force: Bool = false) async {
+        if hasBooted && !force && api != nil {
+            return
+        }
+        hasBooted = true
         isStartingCore = true
         startupError = nil
         ContactsService.shared.loadIfAuthorized()
@@ -273,6 +306,26 @@ public final class AppState {
             self?.shutdown()
         }
         UpdateService.shared.startAutomaticChecks()
+
+        coreManager.onUnexpectedExit = { [weak self] exitCode in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                let now = Date()
+                if let last = self.lastUnexpectedExitAt, now.timeIntervalSince(last) > 60 {
+                    self.unexpectedRestartCount = 0
+                }
+                self.lastUnexpectedExitAt = now
+                self.unexpectedRestartCount += 1
+                guard self.unexpectedRestartCount <= 3 else {
+                    self.startupError = "Sync engine stopped unexpectedly (exit code \(exitCode))."
+                    return
+                }
+                self.showToast("Sync engine restarted — reconnecting…")
+                try? await Task.sleep(for: .seconds(1.5))
+                self.api = nil
+                await self.boot(force: true)
+            }
+        }
 
         PresenceMonitor.shared.onPauseNeeded = { [weak self] reason in
             Task { @MainActor in
@@ -289,11 +342,15 @@ public final class AppState {
             let endpoint = try await coreManager.start()
             let client = APIClient(endpoint: endpoint)
             self.api = client
+            // Fresh gmessage-core process starts in-memory accountGen at 0 — re-seed baseline instead of treating restart as an account switch
+            self.lastCoreAccountGen = nil
+            self.pendingPairedReset = false
             self.isStartingCore = false
 
-            await refreshAll()
             startSSE()
+            await refreshAll()
             PresenceMonitor.shared.start()
+            PresenceMonitor.shared.reapply()
 
             if status.state == .unpaired || status.state == .authExpired {
                 showPairingSheet = true
@@ -307,6 +364,14 @@ public final class AppState {
     public func shutdown() {
         PresenceMonitor.shared.stop()
         sseTask?.cancel()
+        prewarmTask?.cancel()
+        prewarmTask = nil
+        syncPowerTaskGen &+= 1
+        syncPowerTask?.cancel()
+        syncPowerTask = nil
+        desiredSyncPowerTarget = nil
+        networkReconnectTask?.cancel()
+        networkReconnectTask = nil
         pathMonitor.cancel()
         coreManager.stop()
     }
@@ -320,7 +385,7 @@ public final class AppState {
         }
         NotificationService.shared.onQuickReply = { [weak self] convId, text in
             Task { @MainActor in
-                await self?.sendText(text, in: convId)
+                await self?.sendText(text, in: convId, fromQuickReply: true)
                 await self?.markConversationRead(convId)
             }
         }
@@ -337,7 +402,7 @@ public final class AppState {
     }
 
     private func setupSystemObservers() {
-        // Reconnect instantly when Mac wakes from sleep so messages never get stale!
+        // Reconnect when Mac wakes from sleep (only if paired and not paused/connecting already!)
         NSWorkspace.shared.notificationCenter.addObserver(
             forName: NSWorkspace.didWakeNotification,
             object: nil,
@@ -346,43 +411,75 @@ public final class AppState {
             Task { @MainActor in
                 try? await Task.sleep(for: .seconds(1.5))
                 guard let self else { return }
+                guard self.status.paired,
+                      self.status.state != .pairing,
+                      self.status.state != .authExpired else { return }
                 if PresenceMonitor.shared.lastDesiredState == .connected {
-                    await self.reconnectAndSync()
+                    // Only reconnect if not already connecting/connected (PresenceMonitor may have just resumed)
+                    if self.status.state != .connecting {
+                        await self.reconnectAndSync()
+                    }
                 } else {
                     PresenceMonitor.shared.evaluateNow()
                 }
             }
         }
 
-        // Reconnect automatically when Wi-Fi / Ethernet comes back online
+        // Reconnect automatically when Wi-Fi / Ethernet comes back online (serial main queue preserves transition ordering)
         pathMonitor.pathUpdateHandler = { [weak self] path in
             let satisfied = path.status == .satisfied
-            Task { @MainActor [weak self] in
+            MainActor.assumeIsolated {
                 guard let self else { return }
-                if satisfied && !self.lastNetworkSatisfied {
+                let wasSatisfied = self.lastNetworkSatisfied
+                self.lastNetworkSatisfied = satisfied
+                if !satisfied {
+                    self.networkReconnectTask?.cancel()
+                    self.networkReconnectTask = nil
+                    return
+                }
+                // Only schedule reconnect on offline -> online transition; redundant .satisfied updates must NOT cancel a pending reconnect
+                guard !wasSatisfied else { return }
+                self.networkReconnectTask?.cancel()
+                self.networkReconnectTask = Task { @MainActor [weak self] in
                     try? await Task.sleep(for: .seconds(1))
+                    guard let self, !Task.isCancelled, self.lastNetworkSatisfied else { return }
+                    self.networkReconnectTask = nil
+                    guard self.status.paired,
+                          self.status.state != .pairing,
+                          self.status.state != .authExpired else {
+                        return
+                    }
                     if PresenceMonitor.shared.lastDesiredState == .connected {
                         await self.reconnectAndSync()
                     } else {
                         PresenceMonitor.shared.evaluateNow()
                     }
                 }
-                self.lastNetworkSatisfied = satisfied
             }
         }
-        pathMonitor.start(queue: DispatchQueue.global(qos: .utility))
+        pathMonitor.start(queue: .main)
     }
 
     public func bringMainWindowToFront() {
-        NSApp.activate(ignoringOtherApps: true)
-        if let win = NSApp.windows.first(where: { $0.canBecomeMain && !$0.title.contains("Settings") }) {
+        guard let app = NSApp else { return }
+        app.activate(ignoringOtherApps: true)
+        if let win = app.windows.first(where: { $0.canBecomeMain && !$0.title.contains("Settings") && $0.isVisible }) {
             win.makeKeyAndOrderFront(nil)
-            if searchQuery.isEmpty {
-                DispatchQueue.main.async {
-                    if win.firstResponder is NSTextView {
-                        win.makeFirstResponder(nil)
-                    }
-                }
+            clearSidebarSearchFocusIfEmpty(in: win)
+        } else if let openMainWindow {
+            openMainWindow()
+        } else if let win = app.windows.first(where: { $0.canBecomeMain && !$0.title.contains("Settings") }) {
+            win.makeKeyAndOrderFront(nil)
+            clearSidebarSearchFocusIfEmpty(in: win)
+        }
+    }
+
+    private func clearSidebarSearchFocusIfEmpty(in win: NSWindow) {
+        guard searchQuery.isEmpty else { return }
+        DispatchQueue.main.async {
+            // Only clear AppKit's field editor (used by TextField), never our Composer's NSTextView
+            if let tv = win.firstResponder as? NSTextView, tv.isFieldEditor {
+                win.makeFirstResponder(nil)
             }
         }
     }
@@ -400,16 +497,103 @@ public final class AppState {
         }
     }
 
+    private func resetLocalAccountState() {
+        accountGeneration &+= 1
+        prewarmTask?.cancel()
+        prewarmTask = nil
+        syncPowerTaskGen &+= 1
+        syncPowerTask?.cancel()
+        syncPowerTask = nil
+        desiredSyncPowerTarget = nil
+        searchTask?.cancel()
+        jumpLoadTask?.cancel()
+        for (_, t) in draftSaveTasks { t.cancel() }
+        draftSaveTasks.removeAll()
+        for (_, t) in outgoingTypingTasks { t.cancel() }
+        outgoingTypingTasks.removeAll()
+        for (_, t) in typingStopTasks { t.cancel() }
+        typingStopTasks.removeAll()
+        lastTypingSentAt.removeAll()
+
+        conversations = []
+        messagesByConversation = [:]
+        googleContacts = []
+        searchQuery = ""
+        searchResults = nil
+        drafts = [:]
+        pendingAttachments = [:]
+        replyingTo = nil
+        typingByConversation = [:]
+        pendingConversationActions = [:]
+        loadingConversationIds = []
+        showInspector = false
+        showInThreadSearch = false
+        selectedConversationId = nil
+        pendingJumpTarget = nil
+        highlightedMessageId = nil
+        UserDefaults.standard.removeObject(forKey: "gmessage.lastSelectedConversationId")
+        updateDockBadge(0)
+        NotificationService.shared.clearAllNotifications()
+        SpotlightService.shared.clearAll()
+        LinkPreviewService.shared.clearCache()
+        URLCache.shared.removeAllCachedResponses()
+        RemoteMediaImageCache.clear()
+        GIFImageCache.shared.clear()
+        cookieClearTask?.cancel()
+        cookieClearTask = Task {
+            await self.clearGoogleWebViewCookies()
+        }
+    }
+
+    private func clearGoogleWebViewCookies() async {
+        // Clear Google Photos WebView cookies so a previous Google account does not stay signed in across unpair or direct re-pair
+        let dataStore = WKWebsiteDataStore.default()
+        let types: Set<String> = [WKWebsiteDataTypeCookies, WKWebsiteDataTypeLocalStorage, WKWebsiteDataTypeSessionStorage]
+        let records = await dataStore.dataRecords(ofTypes: types)
+        let googleRecords = records.filter { $0.displayName.lowercased().contains("google") }
+        if !googleRecords.isEmpty {
+            await dataStore.removeData(ofTypes: types, for: googleRecords)
+        }
+    }
+
+    @discardableResult
+    private func syncCoreAccountGen(from st: StatusResponse) -> Bool {
+        guard let newGen = st.accountGen else { return false }
+        defer { lastCoreAccountGen = newGen }
+        if let prev = lastCoreAccountGen, prev != newGen {
+            return true
+        }
+        return false
+    }
+
     private func handleEvent(_ event: SSEEvent) {
         switch event.type {
         case "status":
             if let st = event.status {
+                if isUnpairing && st.state != .unpaired {
+                    break
+                }
                 let prevState = status.state
+                let wasPaired = status.paired
+                let accountChanged = syncCoreAccountGen(from: st)
                 status = st
-                updateDockBadge(unreadMessageCount)
-                if st.state == .connected && prevState == .pairing {
-                    showPairingSheet = false
-                    Task { await refreshAll() }
+                if accountChanged {
+                    if pendingPairedReset {
+                        pendingPairedReset = false
+                    } else {
+                        resetLocalAccountState()
+                        if st.state == .connecting || st.state == .connected {
+                            showPairingSheet = false
+                            Task { await refreshAll() }
+                        }
+                    }
+                } else if prevState != .unpaired && st.state == .unpaired {
+                    resetLocalAccountState()
+                } else {
+                    updateDockBadge(unreadMessageCount)
+                }
+                if !wasPaired && st.paired {
+                    PresenceMonitor.shared.reapply()
                 }
                 if st.state == .authExpired {
                     showPairingSheet = true
@@ -418,9 +602,19 @@ public final class AppState {
 
         case "pairing":
             if let p = event.pairing {
+                let wasPaired = status.paired
+                let nextState: ConnectionState
+                switch p.stage {
+                case "paired":
+                    nextState = .connecting
+                case "failed", "cancelled":
+                    nextState = status.state
+                default:
+                    nextState = .pairing
+                }
                 status = StatusResponse(
-                    state: p.stage == "paired" ? .connecting : (p.stage == "failed" ? .unpaired : .pairing),
-                    paired: p.stage == "paired" ? true : status.paired,
+                    state: nextState,
+                    paired: p.stage == "paired" ? true : (p.stage == "failed" || p.stage == "cancelled" ? status.paired : false),
                     connected: status.connected,
                     syncing: status.syncing,
                     phoneBatteryLow: status.phoneBatteryLow,
@@ -430,22 +624,30 @@ public final class AppState {
                     lastSyncAt: status.lastSyncAt,
                     unreadTotal: status.unreadTotal,
                     pendingOutbox: status.pendingOutbox,
+                    accountGen: status.accountGen,
                     activePairing: p,
                     simCards: status.simCards
                 )
                 if p.stage == "paired" {
+                    pendingPairedReset = true
+                    resetLocalAccountState()
                     showPairingSheet = false
                     showToast("Paired with Google Messages!")
+                    if !wasPaired {
+                        PresenceMonitor.shared.reapply()
+                    }
                     Task { await refreshAll() }
                 }
             }
 
         case "conversation":
+            guard !isUnpairing, status.state != .unpaired, status.state != .pairing else { break }
             if let conv = event.conversation {
                 upsertLocalConversation(conv)
             }
 
         case "conversation_deleted":
+            guard !isUnpairing, status.state != .unpaired, status.state != .pairing else { break }
             if let id = event.conversationId {
                 conversations.removeAll(where: { $0.id == id })
                 messagesByConversation.removeValue(forKey: id)
@@ -460,6 +662,7 @@ public final class AppState {
             }
 
         case "message":
+            guard !isUnpairing, status.state != .unpaired, status.state != .pairing else { break }
             if let msg = event.message {
                 let prevStatus = messagesByConversation[msg.conversationId]?.first(where: { $0.id == msg.id })?.status
                 upsertLocalMessage(msg)
@@ -492,11 +695,13 @@ public final class AppState {
             }
 
         case "message_deleted":
+            guard !isUnpairing, status.state != .unpaired, status.state != .pairing else { break }
             if let convId = event.conversationId, let msgId = event.messageId {
                 messagesByConversation[convId]?.removeAll(where: { $0.id == msgId })
             }
 
         case "typing":
+            guard !isUnpairing, status.state != .unpaired, status.state != .pairing else { break }
             if let t = event.typing {
                 typingStopTasks[t.conversationId]?.cancel()
                 if t.isTyping {
@@ -514,6 +719,7 @@ public final class AppState {
             }
 
         case "sync_complete", "sse_reconnected":
+            guard !isUnpairing, status.state != .unpaired, status.state != .pairing else { break }
             Task {
                 await refreshConversationsAndContacts()
                 if let sel = selectedConversationId {
@@ -528,11 +734,32 @@ public final class AppState {
 
     public func refreshAll() async {
         guard let api else { return }
+        let gen = accountGeneration
         if let st = try? await api.status() {
+            guard gen == accountGeneration else { return }
+            let accountChanged = syncCoreAccountGen(from: st)
+            let wasPaired = status.paired
             status = st
+            if accountChanged {
+                if pendingPairedReset {
+                    pendingPairedReset = false
+                } else {
+                    resetLocalAccountState()
+                    if st.state == .connecting || st.state == .connected {
+                        showPairingSheet = false
+                        Task { await refreshAll() }
+                    }
+                    return
+                }
+            }
             updateDockBadge(st.unreadTotal)
+            if !wasPaired && st.paired {
+                PresenceMonitor.shared.reapply()
+            }
         }
+        guard gen == accountGeneration else { return }
         await refreshConversationsAndContacts()
+        guard gen == accountGeneration else { return }
         if selectedConversationId == nil {
             let lastId = UserDefaults.standard.string(forKey: "gmessage.lastSelectedConversationId")
             if let restored = Self.resolveStartupConversationId(
@@ -547,6 +774,7 @@ public final class AppState {
         } else if let sel = selectedConversationId {
             await loadMessages(for: sel, refresh: false)
         }
+        guard gen == accountGeneration else { return }
         updateDockBadge(unreadMessageCount)
     }
 
@@ -571,7 +799,9 @@ public final class AppState {
 
     public func refreshConversationsAndContacts() async {
         guard let api else { return }
+        let gen = accountGeneration
         if let all = try? await api.listConversations(folder: "all", limit: 250) {
+            guard gen == accountGeneration else { return }
             conversations = all.sorted(by: conversationSort)
             for c in all where !(c.draft ?? "").isEmpty {
                 if drafts[c.id] == nil {
@@ -586,15 +816,23 @@ public final class AppState {
             // Pre-warm top 12 inbox conversations from local SQLite into memory so switching
             // between recent threads renders instantaneously on frame 1 at the bottom.
             let topIds = conversations.filter { !$0.isArchived && !$0.isSpam }.prefix(12).map(\.id)
-            Task {
-                for id in topIds where self.messagesByConversation[id] == nil {
-                    if let msgs = try? await api.listMessages(conversationId: id, limit: 80, refresh: false), !msgs.isEmpty {
+            prewarmTask?.cancel()
+            prewarmTask = Task { [weak self] in
+                for id in topIds {
+                    guard let self, !Task.isCancelled, self.accountGeneration == gen else { return }
+                    guard self.messagesByConversation[id] == nil else { continue }
+                    if let msgs = try? await api.listMessages(conversationId: id, limit: 80, refresh: false),
+                       !Task.isCancelled,
+                       self.accountGeneration == gen,
+                       !msgs.isEmpty,
+                       self.messagesByConversation[id] == nil {
                         self.messagesByConversation[id] = msgs
                     }
                 }
             }
         }
         if let contacts = try? await api.listContacts() {
+            guard gen == accountGeneration else { return }
             googleContacts = contacts
         }
     }
@@ -607,7 +845,11 @@ public final class AppState {
     }
 
     public func selectConversation(_ id: String?) {
-        let changed = selectedConversationId != id
+        let prevId = selectedConversationId
+        let changed = prevId != id
+        if changed, let prevId {
+            stopOutgoingTyping(prevId)
+        }
         selectedConversationId = id
         if let id, !id.isEmpty {
             UserDefaults.standard.set(id, forKey: "gmessage.lastSelectedConversationId")
@@ -709,25 +951,75 @@ public final class AppState {
 
     public func loadMessages(for conversationId: String, refresh: Bool = false) async {
         guard let api else { return }
-        let hadMessages = !(messagesByConversation[conversationId]?.isEmpty ?? true)
+        let gen = accountGeneration
+        let pageLimit = 80
+        let preFetchIds = Set((messagesByConversation[conversationId] ?? []).map(\.id))
+        let hadMessages = !preFetchIds.isEmpty
         if !hadMessages {
             loadingConversationIds.insert(conversationId)
         }
         defer { loadingConversationIds.remove(conversationId) }
-        if let msgs = try? await api.listMessages(conversationId: conversationId, limit: 80, refresh: refresh) {
-            messagesByConversation[conversationId] = msgs
+        if let fresh = try? await api.listMessages(conversationId: conversationId, limit: pageLimit, refresh: refresh) {
+            guard gen == accountGeneration else { return }
+            if let existing = messagesByConversation[conversationId], !existing.isEmpty {
+                // Drop stale tmp placeholders from `fresh` if SSE already confirmed them in `existing` while the fetch was in flight
+                let existingConfirmedTmpIds = Set(existing.compactMap { m -> String? in
+                    guard let tmp = m.tmpId, !tmp.isEmpty, m.id != tmp else { return nil }
+                    return tmp
+                })
+                let cleanFresh = fresh.filter { !existingConfirmedTmpIds.contains($0.id) }
+                // Only preserve older already-paged rows when SQLite returned a full page; if fewer than `pageLimit`
+                // rows were returned, `fresh` contains the entire thread and any missing older row was deleted.
+                let hasOlderPages = fresh.count >= pageLimit
+                let isLocalInFlight: (Message) -> Bool = { m in
+                    let isLocalTmp = m.id.hasPrefix("tmp_") || (m.tmpId.map { !$0.isEmpty && m.id == $0 } ?? false)
+                    return isLocalTmp && (m.status == "sending" || m.status == "queued")
+                }
+                if cleanFresh.isEmpty {
+                    let kept = existing.filter {
+                        isLocalInFlight($0) || !preFetchIds.contains($0.id)
+                    }
+                    messagesByConversation[conversationId] = kept
+                } else {
+                    // Preserve older already-paged messages (when page is full), local in-flight optimistic rows, and live SSE arrivals that landed while this fetch was in flight.
+                    // Pre-existing confirmed/server rows absent from `cleanFresh` were deleted and must be dropped.
+                    let freshIds = Set(cleanFresh.map(\.id))
+                    let freshTmpIds = Set(cleanFresh.compactMap(\.tmpId))
+                    let oldestFresh = cleanFresh.first!
+                    let kept = existing.filter { m in
+                        guard !freshIds.contains(m.id) && !freshTmpIds.contains(m.id) else { return false }
+                        if isLocalInFlight(m) { return true }
+                        if !preFetchIds.contains(m.id) { return true }
+                        if hasOlderPages && (m.timestamp < oldestFresh.timestamp || (m.timestamp == oldestFresh.timestamp && m.id < oldestFresh.id)) {
+                            return true
+                        }
+                        return false
+                    }
+                    messagesByConversation[conversationId] = (kept + cleanFresh).sorted(by: {
+                        if $0.timestamp != $1.timestamp { return $0.timestamp < $1.timestamp }
+                        return $0.id < $1.id
+                    })
+                }
+            } else {
+                messagesByConversation[conversationId] = fresh
+            }
         }
     }
 
     @discardableResult
     public func loadOlderMessages(for conversationId: String) async -> Int {
         guard let api, let oldest = messagesByConversation[conversationId]?.first else { return 0 }
+        let gen = accountGeneration
         if let older = try? await api.listMessages(conversationId: conversationId, limit: 60, before: oldest.timestamp, beforeId: oldest.id), !older.isEmpty {
+            guard gen == accountGeneration else { return 0 }
             let existing = messagesByConversation[conversationId] ?? []
             let existingIds = Set(existing.map(\.id))
             let unique = older.filter { !existingIds.contains($0.id) }
             if !unique.isEmpty {
-                messagesByConversation[conversationId] = (unique + existing).sorted(by: { $0.timestamp < $1.timestamp })
+                messagesByConversation[conversationId] = (unique + existing).sorted(by: {
+                    if $0.timestamp != $1.timestamp { return $0.timestamp < $1.timestamp }
+                    return $0.id < $1.id
+                })
             }
             return unique.count
         }
@@ -808,31 +1100,60 @@ public final class AppState {
         pendingAttachments[conversationId]?.removeAll(where: { $0.id == id })
     }
 
+    private var canSendMessages: Bool {
+        !isUnpairing && status.paired && status.state != .unpaired && status.state != .pairing && status.state != .authExpired
+    }
+
     public func sendComposedMessage(in conversationId: String) async {
         let caption = (drafts[conversationId] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         let attachments = pendingAttachments[conversationId] ?? []
         guard !caption.isEmpty || !attachments.isEmpty else { return }
 
-        let replyId = replyingTo?.id
-        replyingTo = nil
+        guard let api else {
+            showToast("Sync engine not ready — please try again")
+            return
+        }
+        guard canSendMessages else {
+            showToast("Pair Google Messages to send")
+            return
+        }
+
+        let replyId: String? = (replyingTo?.conversationId == conversationId) ? replyingTo?.id : nil
+        if replyingTo?.conversationId == conversationId {
+            replyingTo = nil
+        }
+        draftSaveTasks[conversationId]?.cancel()
+        draftSaveTasks.removeValue(forKey: conversationId)
         drafts[conversationId] = ""
         pendingAttachments[conversationId] = []
         stopOutgoingTyping(conversationId)
 
         if attachments.isEmpty {
-            await sendText(caption, in: conversationId, overrideReplyId: replyId)
+            await sendText(caption, in: conversationId, overrideReplyId: replyId, alreadyClearedDraft: true)
             return
         }
 
+        let gen = accountGeneration
         if status.state == .paused {
             await resumeSync(clearManual: true)
+            guard gen == accountGeneration else { return }
+            guard canSendMessages else {
+                pendingAttachments[conversationId, default: []].insert(contentsOf: attachments, at: 0)
+                if !caption.isEmpty && (drafts[conversationId] ?? "").isEmpty {
+                    drafts[conversationId] = caption
+                }
+                showToast("Pair Google Messages to send")
+                return
+            }
         }
-
-        guard let api else { return }
+        var failedAttachments: [PendingAttachment] = []
+        var restoreCaption = false
         for (idx, att) in attachments.enumerated() {
+            guard gen == accountGeneration else { return }
             let isLast = idx == attachments.count - 1
             let itemCaption = isLast ? caption : ""
             let itemReply = idx == 0 ? replyId : nil
+            let keepFollowUpDraft = !(drafts[conversationId] ?? "").isEmpty
             do {
                 if let data = att.data {
                     let msg = try await api.sendMediaData(
@@ -841,72 +1162,176 @@ public final class AppState {
                         fileName: att.fileName,
                         mimeType: att.mimeType,
                         caption: itemCaption,
-                        replyToId: itemReply
+                        replyToId: itemReply,
+                        preserveDraft: keepFollowUpDraft
                     )
+                    guard gen == accountGeneration else { return }
                     upsertLocalMessage(msg)
                 } else if let url = att.fileURL {
                     let msg = try await api.sendMedia(
                         conversationId: conversationId,
                         fileURL: url,
                         caption: itemCaption,
-                        replyToId: itemReply
+                        replyToId: itemReply,
+                        preserveDraft: keepFollowUpDraft
                     )
+                    guard gen == accountGeneration else { return }
                     upsertLocalMessage(msg)
                 }
             } catch {
+                guard gen == accountGeneration else { return }
+                failedAttachments.append(att)
+                if isLast && !caption.isEmpty {
+                    restoreCaption = true
+                }
                 showToast("Attachment failed: \(error.localizedDescription)")
             }
         }
+        guard gen == accountGeneration else { return }
+        if !failedAttachments.isEmpty {
+            pendingAttachments[conversationId, default: []].insert(contentsOf: failedAttachments, at: 0)
+        }
+        if restoreCaption && (drafts[conversationId] ?? "").isEmpty {
+            updateDraft(caption, for: conversationId)
+        }
     }
 
-    public func sendText(_ text: String, in conversationId: String? = nil, overrideReplyId: String? = nil) async {
+    public func sendText(
+        _ text: String,
+        in conversationId: String? = nil,
+        overrideReplyId: String? = nil,
+        fromQuickReply: Bool = false,
+        alreadyClearedDraft: Bool = false
+    ) async {
         guard let api, let convId = conversationId ?? selectedConversationId else { return }
+        guard canSendMessages else {
+            if !fromQuickReply {
+                showToast("Pair Google Messages to send")
+            }
+            return
+        }
+        let gen = accountGeneration
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
 
-        if status.state == .paused {
-            await resumeSync(clearManual: true)
+        // Resolve reply target and clear composer draft BEFORE awaiting resumeSync so any follow-up draft
+        // or reply typed while resuming is never wiped when resumeSync completes.
+        let replyId: String?
+        if fromQuickReply || alreadyClearedDraft {
+            replyId = overrideReplyId
+        } else {
+            let matchingReply = (replyingTo?.conversationId == convId) ? replyingTo?.id : nil
+            replyId = overrideReplyId ?? matchingReply
+            if replyingTo?.conversationId == convId {
+                replyingTo = nil
+            }
+            draftSaveTasks[convId]?.cancel()
+            draftSaveTasks.removeValue(forKey: convId)
+            drafts[convId] = ""
+            stopOutgoingTyping(convId)
         }
 
-        let replyId = overrideReplyId ?? replyingTo?.id
-        replyingTo = nil
-        drafts[convId] = ""
-        stopOutgoingTyping(convId)
+        if status.state == .paused {
+            await resumeSync(clearManual: true)
+            guard gen == accountGeneration else { return }
+            guard canSendMessages else {
+                if !fromQuickReply {
+                    if (drafts[convId] ?? "").isEmpty {
+                        drafts[convId] = trimmed
+                    }
+                    showToast("Pair Google Messages to send")
+                }
+                return
+            }
+        }
 
+        let keepDraft = fromQuickReply || !(drafts[convId] ?? "").isEmpty
         do {
-            let msg = try await api.sendMessage(conversationId: convId, text: trimmed, replyToId: replyId)
+            let msg = try await api.sendMessage(
+                conversationId: convId,
+                text: trimmed,
+                replyToId: replyId,
+                preserveDraft: keepDraft
+            )
+            guard gen == accountGeneration else { return }
             upsertLocalMessage(msg)
         } catch {
+            guard gen == accountGeneration else { return }
+            if !fromQuickReply && (drafts[convId] ?? "").isEmpty {
+                drafts[convId] = trimmed
+            }
             showToast("Send failed: \(error.localizedDescription)")
         }
     }
 
     public func sendAttachment(fileURL: URL, caption: String = "") async {
         guard let api, let convId = selectedConversationId else { return }
+        guard canSendMessages else {
+            showToast("Pair Google Messages to send")
+            return
+        }
+        let gen = accountGeneration
+        let replyId: String? = (replyingTo?.conversationId == convId) ? replyingTo?.id : nil
+        if replyingTo?.conversationId == convId {
+            replyingTo = nil
+        }
         if status.state == .paused {
             await resumeSync(clearManual: true)
+            guard gen == accountGeneration else { return }
+            guard canSendMessages else {
+                showToast("Pair Google Messages to send")
+                return
+            }
         }
-        let replyId = replyingTo?.id
-        replyingTo = nil
         do {
-            let msg = try await api.sendMedia(conversationId: convId, fileURL: fileURL, caption: caption, replyToId: replyId)
+            let msg = try await api.sendMedia(
+                conversationId: convId,
+                fileURL: fileURL,
+                caption: caption,
+                replyToId: replyId,
+                preserveDraft: !(drafts[convId] ?? "").isEmpty
+            )
+            guard gen == accountGeneration else { return }
             upsertLocalMessage(msg)
         } catch {
+            guard gen == accountGeneration else { return }
             showToast("Attachment failed: \(error.localizedDescription)")
         }
     }
 
     public func sendImageData(_ data: Data, fileName: String = "image.png", mimeType: String = "image/png", caption: String = "") async {
         guard let api, let convId = selectedConversationId else { return }
+        guard canSendMessages else {
+            showToast("Pair Google Messages to send")
+            return
+        }
+        let gen = accountGeneration
+        let replyId: String? = (replyingTo?.conversationId == convId) ? replyingTo?.id : nil
+        if replyingTo?.conversationId == convId {
+            replyingTo = nil
+        }
         if status.state == .paused {
             await resumeSync(clearManual: true)
+            guard gen == accountGeneration else { return }
+            guard canSendMessages else {
+                showToast("Pair Google Messages to send")
+                return
+            }
         }
-        let replyId = replyingTo?.id
-        replyingTo = nil
         do {
-            let msg = try await api.sendMediaData(conversationId: convId, data: data, fileName: fileName, mimeType: mimeType, caption: caption, replyToId: replyId)
+            let msg = try await api.sendMediaData(
+                conversationId: convId,
+                data: data,
+                fileName: fileName,
+                mimeType: mimeType,
+                caption: caption,
+                replyToId: replyId,
+                preserveDraft: !(drafts[convId] ?? "").isEmpty
+            )
+            guard gen == accountGeneration else { return }
             upsertLocalMessage(msg)
         } catch {
+            guard gen == accountGeneration else { return }
             showToast("Image upload failed: \(error.localizedDescription)")
         }
     }
@@ -926,6 +1351,11 @@ public final class AppState {
 
     public func react(to message: Message, emoji: String) async {
         guard let api else { return }
+        let gen = accountGeneration
+        if status.state == .paused {
+            await resumeSync(clearManual: true)
+            guard gen == accountGeneration else { return }
+        }
         let myIds = selfParticipantIDs(for: message.conversationId)
         let existingMine = message.reactions?.first(where: { !Set($0.participantIds).isDisjoint(with: myIds) })
         let action: String
@@ -936,39 +1366,104 @@ public final class AppState {
         } else {
             action = "add"
         }
-        try? await api.sendReaction(conversationId: message.conversationId, messageId: message.id, emoji: emoji, action: action)
+        do {
+            try await api.sendReaction(conversationId: message.conversationId, messageId: message.id, emoji: emoji, action: action)
+        } catch {
+            guard gen == accountGeneration else { return }
+            showToast("Reaction failed: \(error.localizedDescription)")
+        }
     }
 
     public func deleteMessage(_ message: Message) async {
         guard let api else { return }
-        try? await api.deleteMessage(conversationId: message.conversationId, messageId: message.id)
+        let gen = accountGeneration
+        if status.state == .paused {
+            await resumeSync(clearManual: true)
+            guard gen == accountGeneration else { return }
+        }
+        do {
+            try await api.deleteMessage(conversationId: message.conversationId, messageId: message.id)
+        } catch {
+            guard gen == accountGeneration else { return }
+            showToast("Could not delete message: \(error.localizedDescription)")
+            await loadMessages(for: message.conversationId, refresh: false)
+        }
     }
 
     public func retryFailedMessage(_ message: Message) async {
         guard let api else { return }
-        try? await api.deleteMessage(conversationId: message.conversationId, messageId: message.id)
-        if let localPath = message.attachments?.first?.localPath,
+        guard canSendMessages else {
+            showToast("Pair Google Messages to send")
+            return
+        }
+        let gen = accountGeneration
+        if status.state == .paused {
+            await resumeSync(clearManual: true)
+            guard gen == accountGeneration else { return }
+            guard canSendMessages else {
+                showToast("Pair Google Messages to send")
+                return
+            }
+        }
+        if let att = message.attachments?.first,
+           let localPath = att.localPath,
            FileManager.default.fileExists(atPath: localPath) {
             let fileURL = URL(fileURLWithPath: localPath)
             do {
-                let resent = try await api.sendMedia(
+                let fileData = try Data(contentsOf: fileURL)
+                let originalName = (att.fileName?.isEmpty == false ? att.fileName! : fileURL.lastPathComponent)
+                let originalMime = att.mimeType.isEmpty ? APIClient.mimeType(for: fileURL.pathExtension) : att.mimeType
+                let resent = try await api.sendMediaData(
                     conversationId: message.conversationId,
-                    fileURL: fileURL,
+                    data: fileData,
+                    fileName: originalName,
+                    mimeType: originalMime,
                     caption: message.text,
-                    replyToId: message.replyTo?.messageId
+                    replyToId: message.replyTo?.messageId,
+                    preserveDraft: true
                 )
+                guard gen == accountGeneration else { return }
+                try? await api.deleteMessage(conversationId: message.conversationId, messageId: message.id)
+                guard gen == accountGeneration else { return }
+                messagesByConversation[message.conversationId]?.removeAll(where: { $0.id == message.id })
                 upsertLocalMessage(resent)
             } catch {
+                guard gen == accountGeneration else { return }
                 showToast("Retry failed: \(error.localizedDescription)")
             }
         } else if !message.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            await sendText(message.text, in: message.conversationId, overrideReplyId: message.replyTo?.messageId)
+            do {
+                let resent = try await api.sendMessage(
+                    conversationId: message.conversationId,
+                    text: message.text.trimmingCharacters(in: .whitespacesAndNewlines),
+                    replyToId: message.replyTo?.messageId,
+                    preserveDraft: true
+                )
+                guard gen == accountGeneration else { return }
+                try? await api.deleteMessage(conversationId: message.conversationId, messageId: message.id)
+                guard gen == accountGeneration else { return }
+                messagesByConversation[message.conversationId]?.removeAll(where: { $0.id == message.id })
+                upsertLocalMessage(resent)
+            } catch {
+                guard gen == accountGeneration else { return }
+                showToast("Retry failed: \(error.localizedDescription)")
+            }
+        } else {
+            showToast("Cannot retry — original attachment file is no longer available")
         }
     }
 
     public func markConversationRead(_ conversationId: String) async {
         guard let api else { return }
         NotificationService.shared.clearNotifications(forConversation: conversationId)
+        let readLastMsgId = conversations.first(where: { $0.id == conversationId })?.lastMessageId
+        let token = UUID()
+        pendingConversationActions[conversationId, default: []].append(
+            PendingConvAction(id: token, action: "mark_read", name: nil, readLastMessageId: readLastMsgId)
+        )
+        defer {
+            removePendingConversationAction(token, for: conversationId)
+        }
         if let idx = conversations.firstIndex(where: { $0.id == conversationId }) {
             conversations[idx].unread = false
             conversations[idx].unreadCount = 0
@@ -979,12 +1474,26 @@ public final class AppState {
 
     public func performConversationAction(_ action: String, conversationId: String, name: String? = nil) async {
         guard let api else { return }
+        let gen = accountGeneration
+        if action != "pin" && action != "unpin" && status.state == .paused {
+            await resumeSync(clearManual: true)
+            guard gen == accountGeneration else { return }
+        }
+
+        let token = UUID()
+        pendingConversationActions[conversationId, default: []].append(
+            PendingConvAction(id: token, action: action, name: name, readLastMessageId: nil)
+        )
+        defer {
+            removePendingConversationAction(token, for: conversationId)
+        }
 
         // Apply optimistic local state update immediately so sidebar & details pane respond instantaneously
         applyLocalConversationAction(action, conversationId: conversationId, name: name)
 
         do {
             try await api.conversationAction(conversationId: conversationId, action: action, name: name)
+            guard gen == accountGeneration else { return }
             switch action {
             case "mute": showToast("Notifications muted")
             case "unmute": showToast("Notifications unmuted")
@@ -998,6 +1507,7 @@ public final class AppState {
             default: break
             }
         } catch {
+            guard gen == accountGeneration else { return }
             showToast("Action failed: \(error.localizedDescription)")
             await refreshConversationsAndContacts()
         }
@@ -1005,14 +1515,18 @@ public final class AppState {
 
     public func leaveGroup(conversationId: String) async {
         guard let api else { return }
+        let gen = accountGeneration
         if status.state == .paused {
             await resumeSync(clearManual: true)
+            guard gen == accountGeneration else { return }
         }
         do {
             try await api.leaveGroup(conversationId: conversationId)
+            guard gen == accountGeneration else { return }
             showToast("Left RCS group")
             await refreshConversationsAndContacts()
         } catch {
+            guard gen == accountGeneration else { return }
             showToast("Could not leave group: \(error.localizedDescription)")
         }
     }
@@ -1063,45 +1577,72 @@ public final class AppState {
         updateDockBadge(unreadMessageCount)
     }
 
-    public func createConversation(numbers: [String], groupName: String? = nil) async {
-        guard let api, !numbers.isEmpty else { return }
+    @discardableResult
+    public func createConversation(numbers: [String], groupName: String? = nil, initialDraft: String? = nil) async -> String? {
+        guard let api, !numbers.isEmpty else { return "Enter at least one recipient." }
+        let gen = accountGeneration
+        if status.state == .paused {
+            await resumeSync(clearManual: true)
+            guard gen == accountGeneration else { return "Account changed" }
+        }
         do {
             let conv = try await api.createConversation(numbers: numbers, groupName: groupName, createRcsGroup: numbers.count > 1)
+            guard gen == accountGeneration else { return nil }
             upsertLocalConversation(conv)
+            if let initialDraft, !initialDraft.isEmpty {
+                drafts[conv.id] = initialDraft
+            }
             selectConversation(conv.id)
             showNewConversationSheet = false
+            return nil
         } catch {
-            showToast("Could not create conversation: \(error.localizedDescription)")
+            guard gen == accountGeneration else { return nil }
+            let msg = "Could not create conversation: \(error.localizedDescription)"
+            showToast(msg)
+            return error.localizedDescription
         }
     }
 
     public func updateDraft(_ text: String, for conversationId: String) {
         drafts[conversationId] = text
-        draftSaveTask?.cancel()
-        draftSaveTask = Task {
+        draftSaveTasks[conversationId]?.cancel()
+        draftSaveTasks[conversationId] = Task {
             try? await Task.sleep(for: .milliseconds(450))
             if !Task.isCancelled {
                 try? await api?.saveDraft(conversationId: conversationId, text: text)
             }
         }
-        if sendTypingIndicators && !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            sendOutgoingTyping(conversationId)
+        if sendTypingIndicators {
+            if !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                sendOutgoingTyping(conversationId)
+            } else {
+                stopOutgoingTyping(conversationId)
+            }
         }
     }
 
     private func sendOutgoingTyping(_ conversationId: String) {
-        outgoingTypingTask?.cancel()
-        Task { try? await api?.setTyping(conversationId: conversationId, typing: true) }
-        outgoingTypingTask = Task {
+        let now = Date()
+        if let last = lastTypingSentAt[conversationId], now.timeIntervalSince(last) < 3.0 {
+            // Reset inactivity stop timer without spamming SetTyping(true) every keystroke
+        } else {
+            lastTypingSentAt[conversationId] = now
+            Task { try? await api?.setTyping(conversationId: conversationId, typing: true) }
+        }
+        outgoingTypingTasks[conversationId]?.cancel()
+        outgoingTypingTasks[conversationId] = Task {
             try? await Task.sleep(for: .seconds(4))
             if !Task.isCancelled {
+                lastTypingSentAt.removeValue(forKey: conversationId)
                 try? await api?.setTyping(conversationId: conversationId, typing: false)
             }
         }
     }
 
     private func stopOutgoingTyping(_ conversationId: String) {
-        outgoingTypingTask?.cancel()
+        outgoingTypingTasks[conversationId]?.cancel()
+        outgoingTypingTasks.removeValue(forKey: conversationId)
+        guard lastTypingSentAt.removeValue(forKey: conversationId) != nil else { return }
         Task { try? await api?.setTyping(conversationId: conversationId, typing: false) }
     }
 
@@ -1110,6 +1651,9 @@ public final class AppState {
     public func runSearch(_ query: String) async {
         searchTask?.cancel()
         guard let api else { return }
+        if searchQuery != query {
+            searchQuery = query
+        }
         let q = query.trimmingCharacters(in: .whitespacesAndNewlines)
         if q.isEmpty {
             searchResults = nil
@@ -1136,58 +1680,143 @@ public final class AppState {
 
     public func startGaiaPairing(rawCookies: String? = nil, cookies: [String: String]? = nil) async throws -> PairingStatus {
         guard let api else { throw APIError(statusCode: 0, message: "Sync core not ready") }
+        PresenceMonitor.shared.setManuallyPaused(false, notify: false)
         return try await api.startGaiaPairing(rawCookies: rawCookies, cookies: cookies)
     }
 
     public func startQRPairing() async throws -> PairingStatus {
         guard let api else { throw APIError(statusCode: 0, message: "Sync core not ready") }
+        PresenceMonitor.shared.setManuallyPaused(false, notify: false)
         return try await api.startQRPairing()
     }
 
     public func cancelPairing() async {
+        if let stage = status.activePairing?.stage, stage == "failed" || stage == "cancelled" {
+            status = StatusResponse(
+                state: status.state,
+                paired: status.paired,
+                connected: status.connected,
+                syncing: status.syncing,
+                phoneBatteryLow: status.phoneBatteryLow,
+                phoneConnection: status.phoneConnection,
+                rcsEnabled: status.rcsEnabled,
+                statusMessage: status.statusMessage,
+                lastSyncAt: status.lastSyncAt,
+                unreadTotal: status.unreadTotal,
+                pendingOutbox: status.pendingOutbox,
+                accountGen: status.accountGen,
+                activePairing: nil,
+                simCards: status.simCards
+            )
+        }
         try? await api?.cancelPairing()
     }
 
     public func unpair() async {
         guard let api else { return }
-        PresenceMonitor.shared.isManuallyPaused = false
+        isUnpairing = true
+        defer { isUnpairing = false }
+        resetLocalAccountState()
+        PresenceMonitor.shared.setManuallyPaused(false, notify: false)
         if let st = try? await api.unpair() {
+            _ = syncCoreAccountGen(from: st)
+            pendingPairedReset = false
             status = st
-            conversations = []
-            messagesByConversation = [:]
-            selectedConversationId = nil
-            UserDefaults.standard.removeObject(forKey: "gmessage.lastSelectedConversationId")
-            updateDockBadge(0)
-            SpotlightService.shared.clearAll()
+            resetLocalAccountState()
+            await cookieClearTask?.value
             showPairingSheet = true
         }
     }
 
     public func pauseSync(reason: String = "manual", manual: Bool = false) async {
-        guard let api else { return }
+        guard api != nil else { return }
         guard status.paired && status.state != .unpaired && status.state != .pairing && status.state != .authExpired else { return }
-        if manual && !PresenceMonitor.shared.isManuallyPaused {
-            PresenceMonitor.shared.isManuallyPaused = true
+        if manual {
+            PresenceMonitor.shared.setManuallyPaused(true, notify: false)
         }
-        if let st = try? await api.pauseSession(reason: reason) {
-            status = st
-        }
+        desiredSyncPowerTarget = .pause(reason: reason)
+        await drainSyncPowerTransitions()
     }
 
     public func resumeSync(clearManual: Bool = false) async {
-        guard let api else { return }
-        if clearManual && PresenceMonitor.shared.isManuallyPaused {
-            PresenceMonitor.shared.isManuallyPaused = false
+        guard api != nil else { return }
+        if clearManual {
+            PresenceMonitor.shared.setManuallyPaused(false, notify: false)
         }
         guard status.paired || status.state == .paused else { return }
-        if let st = try? await api.resumeSession() {
-            status = st
+        desiredSyncPowerTarget = .resume
+        await drainSyncPowerTransitions()
+    }
+
+    /// Coalesces and serializes `/api/pause` and `/api/resume` RPCs so at most one transition is in flight
+    /// at a time and the latest desired state always wins (preventing out-of-order HTTP arrival races).
+    private func drainSyncPowerTransitions() async {
+        while true {
+            if let running = syncPowerTask {
+                await running.value
+                if desiredSyncPowerTarget == nil {
+                    return
+                }
+                continue
+            }
+            guard desiredSyncPowerTarget != nil else { return }
+            syncPowerTaskGen &+= 1
+            let myTaskGen = syncPowerTaskGen
+            let task = Task { [weak self] in
+                guard let self else { return }
+                defer {
+                    if self.syncPowerTaskGen == myTaskGen {
+                        self.syncPowerTask = nil
+                    }
+                }
+                while !Task.isCancelled, let target = self.desiredSyncPowerTarget {
+                    self.desiredSyncPowerTarget = nil
+                    guard let api = self.api else { return }
+                    let gen = self.accountGeneration
+                    switch target {
+                    case .pause(let reason):
+                        guard self.status.paired && self.status.state != .unpaired && self.status.state != .pairing && self.status.state != .authExpired else {
+                            continue
+                        }
+                        if let st = try? await api.pauseSession(reason: reason) {
+                            guard gen == self.accountGeneration, !Task.isCancelled else { return }
+                            self.status = st
+                        }
+                    case .resume:
+                        guard self.status.paired || self.status.state == .paused else {
+                            continue
+                        }
+                        if let st = try? await api.resumeSession() {
+                            guard gen == self.accountGeneration, !Task.isCancelled else { return }
+                            self.status = st
+                        }
+                        guard gen == self.accountGeneration, !Task.isCancelled else { return }
+                        if self.desiredSyncPowerTarget == nil {
+                            await self.refreshConversationsAndContacts()
+                        }
+                    }
+                }
+            }
+            syncPowerTask = task
+            await task.value
+            if desiredSyncPowerTarget == nil {
+                return
+            }
         }
-        await refreshConversationsAndContacts()
     }
 
     public func toggleManualPause() async {
-        if status.state == .paused || PresenceMonitor.shared.isManuallyPaused {
+        let currentlyPaused: Bool
+        if let pending = desiredSyncPowerTarget {
+            if case .pause = pending {
+                currentlyPaused = true
+            } else {
+                currentlyPaused = false
+            }
+        } else {
+            currentlyPaused = status.state == .paused || PresenceMonitor.shared.isManuallyPaused
+        }
+        if currentlyPaused {
             await resumeSync(clearManual: true)
             showToast("Sync resumed")
         } else {
@@ -1198,18 +1827,23 @@ public final class AppState {
 
     public func reconnectAndSync() async {
         guard let api else { return }
+        let gen = accountGeneration
         if PresenceMonitor.shared.isManuallyPaused {
-            PresenceMonitor.shared.isManuallyPaused = false
+            PresenceMonitor.shared.setManuallyPaused(false, notify: false)
         }
         if let st = try? await api.reconnect() {
+            guard gen == accountGeneration else { return }
             status = st
         }
+        guard gen == accountGeneration else { return }
         await refreshConversationsAndContacts()
     }
 
     public func takeoverSession() async {
         guard let api else { return }
+        let gen = accountGeneration
         if let st = try? await api.takeoverSession() {
+            guard gen == accountGeneration else { return }
             status = st
             showToast("Resumed Google Messages here")
         }
@@ -1258,20 +1892,47 @@ public final class AppState {
     }
 
     public func handleIncomingURL(_ url: URL) {
-        // Supports sms:+14155550142 or gmessage://conversation/<id>
+        // Supports sms:+14155550142?body=Hello, SMSTO:..., or gmessage://conversation/<id>
         let scheme = url.scheme?.lowercased()
         if scheme == "sms" || scheme == "smsto" {
-            let target = url.absoluteString
-                .replacingOccurrences(of: "smsto:", with: "")
-                .replacingOccurrences(of: "sms:", with: "")
-                .replacingOccurrences(of: "//", with: "")
-                .trimmingCharacters(in: .whitespacesAndNewlines)
+            let comps = URLComponents(url: url, resolvingAgainstBaseURL: false)
+            let bodyText = comps?.queryItems?.first(where: { $0.name.lowercased() == "body" })?.value
+            let rawPath: String = {
+                if let comps {
+                    let pathPart = comps.path.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+                    if !pathPart.isEmpty {
+                        return pathPart
+                    }
+                    if let host = comps.host, !host.isEmpty {
+                        return host
+                    }
+                }
+                let s = url.absoluteString
+                let withoutScheme: String
+                if let colon = s.firstIndex(of: ":") {
+                    withoutScheme = String(s[s.index(after: colon)...])
+                } else {
+                    withoutScheme = s
+                }
+                return withoutScheme.split(separator: "?", maxSplits: 1).first.map(String.init) ?? ""
+            }()
+            let target = (rawPath.removingPercentEncoding ?? rawPath)
+                .trimmingCharacters(in: CharacterSet(charactersIn: "/ \t\r\n"))
             if !target.isEmpty {
-                Task { await createConversation(numbers: [target]) }
+                let targetDigits = PhoneNormalizer.digitsOnly(target)
+                if !targetDigits.isEmpty,
+                   let existing = conversations.first(where: { !$0.isGroupChat && PhoneNormalizer.digitsOnly($0.primaryPhoneNumber ?? "") == targetDigits }) {
+                    if let bodyText, !bodyText.isEmpty {
+                        drafts[existing.id] = bodyText
+                    }
+                    selectConversation(existing.id)
+                } else {
+                    Task { await createConversation(numbers: [target], initialDraft: bodyText) }
+                }
             }
-        } else if scheme == "gmessage", url.host == "conversation" {
+        } else if scheme == "gmessage", url.host?.lowercased() == "conversation" {
             let convId = url.path.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
-            if !convId.isEmpty {
+            if !convId.isEmpty, conversations.contains(where: { $0.id == convId }) {
                 selectConversation(convId)
             }
         }
@@ -1279,7 +1940,47 @@ public final class AppState {
 
     // MARK: - Local Mutations
 
-    private func upsertLocalConversation(_ conv: Conversation) {
+    private func removePendingConversationAction(_ id: UUID, for conversationId: String) {
+        guard var list = pendingConversationActions[conversationId] else { return }
+        list.removeAll(where: { $0.id == id })
+        if list.isEmpty {
+            pendingConversationActions.removeValue(forKey: conversationId)
+        } else {
+            pendingConversationActions[conversationId] = list
+        }
+    }
+
+    private func upsertLocalConversation(_ incoming: Conversation) {
+        var conv = incoming
+        // Apply incoming SSE updates (new previews, timestamps, participants) while preserving in-flight optimistic action fields
+        if let actions = pendingConversationActions[conv.id], !actions.isEmpty {
+            if actions.contains(where: { $0.action == "delete" }) {
+                return
+            }
+            for pending in actions {
+                switch pending.action {
+                case "mute": conv.isMuted = true
+                case "unmute": conv.isMuted = false
+                case "pin": conv.isPinned = true
+                case "unpin": conv.isPinned = false
+                case "archive": conv.isArchived = true
+                case "unarchive": conv.isArchived = false
+                case "mark_read":
+                    if pending.readLastMessageId == nil || conv.lastMessageId == pending.readLastMessageId {
+                        conv.unread = false
+                        conv.unreadCount = 0
+                    }
+                case "mark_unread":
+                    conv.unread = true
+                    conv.unreadCount = max(conv.unreadCount, 1)
+                case "rename":
+                    if let name = pending.name, !name.isEmpty {
+                        conv.name = name
+                    }
+                default: break
+                }
+            }
+        }
         if let idx = conversations.firstIndex(where: { $0.id == conv.id }) {
             conversations[idx] = conv
         } else {
@@ -1294,14 +1995,29 @@ public final class AppState {
 
     private func upsertLocalMessage(_ msg: Message) {
         var list = messagesByConversation[msg.conversationId] ?? []
+        // If this is a stale optimistic placeholder returned after the phone's confirmed echo already arrived, ignore it
+        let isOptimisticPlaceholder = (msg.tmpId != nil && msg.id == msg.tmpId) || msg.id.hasPrefix("tmp_")
+        if isOptimisticPlaceholder && list.contains(where: { $0.id != msg.id && $0.tmpId == msg.id }) {
+            return
+        }
         if let tmpId = msg.tmpId, !tmpId.isEmpty, tmpId != msg.id {
             list.removeAll(where: { $0.id == tmpId })
         }
         if let idx = list.firstIndex(where: { $0.id == msg.id }) {
+            let timestampChanged = list[idx].timestamp != msg.timestamp
             list[idx] = msg
+            if timestampChanged {
+                list.sort(by: {
+                    if $0.timestamp != $1.timestamp { return $0.timestamp < $1.timestamp }
+                    return $0.id < $1.id
+                })
+            }
         } else {
             list.append(msg)
-            list.sort(by: { $0.timestamp < $1.timestamp })
+            list.sort(by: {
+                if $0.timestamp != $1.timestamp { return $0.timestamp < $1.timestamp }
+                return $0.id < $1.id
+            })
         }
         messagesByConversation[msg.conversationId] = list
     }

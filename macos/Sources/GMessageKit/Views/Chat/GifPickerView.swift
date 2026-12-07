@@ -125,11 +125,16 @@ public struct GifPickerView: View {
                 }
             }
         }
+        .onDisappear {
+            searchTask?.cancel()
+            searchTask = nil
+        }
     }
 
     private func performSearch(_ text: String) async {
         isLoading = true
         let results = await GifSearchService.shared.search(query: text, limit: 24)
+        guard !Task.isCancelled, text == query else { return }
         gifs = results
         isLoading = false
     }

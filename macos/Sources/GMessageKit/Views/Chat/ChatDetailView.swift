@@ -21,6 +21,7 @@ public struct ChatDetailView: View {
                 .background(Color(nsColor: .textBackgroundColor))
 
             ComposerView(state: state, conversation: conversation)
+                .id(conversation.id)
         }
         .overlay {
             if isDropTargeted {
@@ -106,7 +107,7 @@ private struct ConversationTimelineView: View {
                 // for the conversation window so .defaultScrollAnchor(.bottom) lands pixel-perfect
                 // at the bottom with zero height-estimation wobble or top-to-bottom sweep.
                 VStack(spacing: 2) {
-                    if msgs.count >= 40 {
+                    if msgs.count >= 25 {
                         Button {
                             guard !isLoadingOlder else { return }
                             isLoadingOlder = true
@@ -347,11 +348,11 @@ private struct InThreadSearchBar: View {
                         stepMatch(by: 1)
                     }
                     .onKeyPress(.upArrow) {
-                        stepMatch(by: -1)
+                        stepMatch(by: 1)
                         return .handled
                     }
                     .onKeyPress(.downArrow) {
-                        stepMatch(by: 1)
+                        stepMatch(by: -1)
                         return .handled
                     }
                     .onKeyPress(.escape) {

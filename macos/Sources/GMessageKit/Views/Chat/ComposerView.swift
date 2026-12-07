@@ -6,12 +6,12 @@ public struct ComposerView: View {
     @Bindable public var state: AppState
     public let conversation: Conversation
 
-    @State private var showPlusMenu = false
     @State private var showGifPicker = false
     @State private var showFileImporter = false
     @State private var showGooglePhotosSheet = false
     @State private var isLoadingGif = false
     @State private var textHeight: CGFloat = 20
+    @State private var textViewBox = ComposerTextViewBox()
 
     private var stagedAttachments: [PendingAttachment] {
         state.pendingAttachments[conversation.id] ?? []
@@ -93,21 +93,37 @@ public struct ComposerView: View {
 
             // Compact iMessage-style composer row
             HStack(alignment: .bottom, spacing: 8) {
-                Button {
-                    showPlusMenu.toggle()
+                Menu {
+                    Button {
+                        showFileImporter = true
+                    } label: {
+                        Label("Upload from Mac…", systemImage: "arrow.up.doc")
+                    }
+
+                    Button {
+                        showGooglePhotosSheet = true
+                    } label: {
+                        Label("Google Photos…", systemImage: "photo.stack")
+                    }
+
+                    Button {
+                        showGifPicker = true
+                    } label: {
+                        Label("Search GIFs…", systemImage: "magnifyingglass")
+                    }
                 } label: {
                     Image(systemName: "plus")
                         .font(.system(size: 13.5, weight: .semibold))
                         .foregroundStyle(.secondary)
                         .frame(width: 28, height: 28)
                         .background(Color.primary.opacity(0.08), in: Circle())
+                        .contentShape(Circle())
                 }
-                .buttonStyle(.plain)
-                .help("Photos & GIFs")
+                .menuStyle(.borderlessButton)
+                .menuIndicator(.hidden)
+                .fixedSize()
+                .help("Attachments, Photos & GIFs")
                 .padding(.bottom, 2)
-                .popover(isPresented: $showPlusMenu, arrowEdge: .top) {
-                    plusMenuPopover
-                }
 
                 // Expanding pill text field
                 HStack(alignment: .bottom, spacing: 4) {
@@ -126,9 +142,13 @@ public struct ComposerView: View {
                             measuredHeight: $textHeight,
                             minHeight: minTextHeight,
                             maxHeight: maxTextHeight,
+                            textViewBox: textViewBox,
                             onSubmit: { sendCurrent() },
-                            onPasteImage: { data, _ in
-                                state.addPendingImageData(data, fileName: "clipboard.png", mimeType: "image/png", to: conversation.id)
+                            onPasteImage: { data, fileName, mimeType in
+                                state.addPendingImageData(data, fileName: fileName, mimeType: mimeType, to: conversation.id)
+                            },
+                            onPasteFile: { url in
+                                state.addPendingFile(url, to: conversation.id)
                             }
                         )
                         .frame(height: min(max(textHeight, minTextHeight), maxTextHeight) + 12)
@@ -166,6 +186,9 @@ public struct ComposerView: View {
                     }
 
                     Button {
+                        if let tv = textViewBox.textView {
+                            tv.window?.makeFirstResponder(tv)
+                        }
                         NSApp.orderFrontCharacterPalette(nil)
                     } label: {
                         Image(systemName: "face.smiling")
@@ -216,7 +239,7 @@ public struct ComposerView: View {
         }
         .fileImporter(
             isPresented: $showFileImporter,
-            allowedContentTypes: [.image, .movie, .gif],
+            allowedContentTypes: [.image, .movie, .gif, .pdf, .audio, .data],
             allowsMultipleSelection: true
         ) { result in
             if case .success(let urls) = result {
@@ -306,102 +329,6 @@ public struct ComposerView: View {
         .padding(.trailing, 4)
     }
 
-    private var plusMenuPopover: some View {
-        VStack(alignment: .leading, spacing: 4) {
-            Button {
-                showPlusMenu = false
-                DispatchQueue.main.async {
-                    showFileImporter = true
-                }
-            } label: {
-                HStack(spacing: 11) {
-                    ZStack {
-                        Circle()
-                            .fill(LinearGradient(
-                                colors: [Color(red: 0.20, green: 0.68, blue: 1.0), Color(red: 0.32, green: 0.44, blue: 0.98)],
-                                startPoint: .topLeading,
-                                endPoint: .bottomTrailing
-                            ))
-                            .frame(width: 26, height: 26)
-                        Image(systemName: "arrow.up.doc.fill")
-                            .font(.system(size: 12, weight: .semibold))
-                            .foregroundStyle(.white)
-                    }
-                    Text("Upload from Mac")
-                        .font(.system(size: 13.5, weight: .medium))
-                        .foregroundStyle(.primary)
-                    Spacer()
-                }
-                .padding(.horizontal, 10)
-                .padding(.vertical, 7)
-                .contentShape(RoundedRectangle(cornerRadius: 8))
-            }
-            .buttonStyle(.plain)
-
-            Button {
-                showPlusMenu = false
-                DispatchQueue.main.async {
-                    showGooglePhotosSheet = true
-                }
-            } label: {
-                HStack(spacing: 11) {
-                    ZStack {
-                        Circle()
-                            .fill(LinearGradient(
-                                colors: [Color(red: 0.26, green: 0.52, blue: 0.96), Color(red: 0.20, green: 0.66, blue: 0.33), Color(red: 0.98, green: 0.74, blue: 0.02)],
-                                startPoint: .topLeading,
-                                endPoint: .bottomTrailing
-                            ))
-                            .frame(width: 26, height: 26)
-                        Image(systemName: "photo.stack.fill")
-                            .font(.system(size: 12, weight: .semibold))
-                            .foregroundStyle(.white)
-                    }
-                    Text("Google Photos")
-                        .font(.system(size: 13.5, weight: .medium))
-                        .foregroundStyle(.primary)
-                    Spacer()
-                }
-                .padding(.horizontal, 10)
-                .padding(.vertical, 7)
-                .contentShape(RoundedRectangle(cornerRadius: 8))
-            }
-            .buttonStyle(.plain)
-
-            Button {
-                showPlusMenu = false
-                DispatchQueue.main.async {
-                    showGifPicker = true
-                }
-            } label: {
-                HStack(spacing: 11) {
-                    ZStack {
-                        Circle()
-                            .fill(LinearGradient(
-                                colors: [Color(red: 1.0, green: 0.26, blue: 0.45), Color(red: 0.90, green: 0.16, blue: 0.56)],
-                                startPoint: .topLeading,
-                                endPoint: .bottomTrailing
-                            ))
-                            .frame(width: 26, height: 26)
-                        Image(systemName: "magnifyingglass")
-                            .font(.system(size: 12.5, weight: .bold))
-                            .foregroundStyle(.white)
-                    }
-                    Text("GIFs")
-                        .font(.system(size: 13.5, weight: .medium))
-                        .foregroundStyle(.primary)
-                    Spacer()
-                }
-                .padding(.horizontal, 10)
-                .padding(.vertical, 7)
-                .contentShape(RoundedRectangle(cornerRadius: 8))
-            }
-            .buttonStyle(.plain)
-        }
-        .padding(6)
-        .frame(width: 196)
-    }
-
     private func stageSelectedGIF(_ gif: GIFItem) {
         isLoadingGif = true
         let convId = conversation.id
@@ -428,6 +355,10 @@ public struct ComposerView: View {
     }
 }
 
+private final class ComposerTextViewBox {
+    weak var textView: NSTextView?
+}
+
 /// Auto-growing NSTextView inside NSScrollView that starts at a compact single line (20pt)
 /// and grows smoothly up to maxHeight as the user types or inserts Shift+Return newlines.
 private struct GrowingMessageTextView: NSViewRepresentable {
@@ -435,8 +366,10 @@ private struct GrowingMessageTextView: NSViewRepresentable {
     @Binding var measuredHeight: CGFloat
     let minHeight: CGFloat
     let maxHeight: CGFloat
+    let textViewBox: ComposerTextViewBox
     var onSubmit: () -> Void
-    var onPasteImage: (Data, NSImage) -> Void
+    var onPasteImage: (Data, String, String) -> Void
+    var onPasteFile: (URL) -> Void
 
     func makeCoordinator() -> Coordinator {
         Coordinator(self)
@@ -453,10 +386,16 @@ private struct GrowingMessageTextView: NSViewRepresentable {
         let tv = PasteAwareTextView()
         tv.delegate = context.coordinator
         tv.onSubmit = { context.coordinator.parent.onSubmit() }
-        tv.onPasteImage = { data, img in context.coordinator.parent.onPasteImage(data, img) }
+        tv.onPasteImage = { data, fileName, mimeType in
+            context.coordinator.parent.onPasteImage(data, fileName, mimeType)
+        }
+        tv.onPasteFile = { url in
+            context.coordinator.parent.onPasteFile(url)
+        }
         tv.onLayoutWidthChange = { [weak coordinator = context.coordinator, weak tv] in
             if let tv { coordinator?.recalculateHeight(for: tv) }
         }
+        textViewBox.textView = tv
 
         tv.isRichText = false
         tv.importsGraphics = false
@@ -484,6 +423,7 @@ private struct GrowingMessageTextView: NSViewRepresentable {
     func updateNSView(_ nsView: NSScrollView, context: Context) {
         context.coordinator.parent = self
         guard let tv = nsView.documentView as? PasteAwareTextView else { return }
+        textViewBox.textView = tv
         if tv.string != text {
             tv.string = text
             context.coordinator.recalculateHeight(for: tv)
@@ -530,7 +470,8 @@ private struct GrowingMessageTextView: NSViewRepresentable {
 
 private final class PasteAwareTextView: NSTextView {
     var onSubmit: (() -> Void)?
-    var onPasteImage: ((Data, NSImage) -> Void)?
+    var onPasteImage: ((Data, String, String) -> Void)?
+    var onPasteFile: ((URL) -> Void)?
     var onLayoutWidthChange: (() -> Void)?
     private var lastWidth: CGFloat = 0
 
@@ -554,14 +495,51 @@ private final class PasteAwareTextView: NSTextView {
 
     override func paste(_ sender: Any?) {
         let pb = NSPasteboard.general
-        if let img = NSImage(pasteboard: pb),
-           pb.string(forType: .string) == nil,
-           let tiff = img.tiffRepresentation,
-           let rep = NSBitmapImageRep(data: tiff),
-           let png = rep.representation(using: .png, properties: [:]) {
-            onPasteImage?(png, img)
+
+        // 1. Pasted local file URLs from Finder (photos, videos, PDFs, GIFs, etc.)
+        if let urls = pb.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL],
+           !urls.isEmpty {
+            let regularFiles = urls.filter { url in
+                var isDir: ObjCBool = false
+                return FileManager.default.fileExists(atPath: url.path, isDirectory: &isDir) && !isDir.boolValue
+            }
+            if !regularFiles.isEmpty {
+                for url in regularFiles {
+                    onPasteFile?(url)
+                }
+                return
+            }
+        }
+
+        // 2. Preserve raw animated GIF bytes before flattening through NSImage/TIFF
+        let gifType = NSPasteboard.PasteboardType("com.compuserve.gif")
+        if let gifData = pb.data(forType: gifType), !gifData.isEmpty {
+            onPasteImage?(gifData, "clipboard.gif", "image/gif")
             return
         }
+
+        // 3. Explicit raster image types on pasteboard (works even when browsers also put a URL/filename string)
+        let types = pb.types ?? []
+        let jpegType = NSPasteboard.PasteboardType("public.jpeg")
+        let hasExplicitImage = types.contains(.png) || types.contains(.tiff) || types.contains(jpegType)
+        if hasExplicitImage {
+            if let pngData = pb.data(forType: .png), !pngData.isEmpty {
+                onPasteImage?(pngData, "clipboard.png", "image/png")
+                return
+            }
+            if let jpgData = pb.data(forType: jpegType), !jpgData.isEmpty {
+                onPasteImage?(jpgData, "clipboard.jpg", "image/jpeg")
+                return
+            }
+            if let img = NSImage(pasteboard: pb),
+               let tiff = img.tiffRepresentation,
+               let rep = NSBitmapImageRep(data: tiff),
+               let png = rep.representation(using: .png, properties: [:]) {
+                onPasteImage?(png, "clipboard.png", "image/png")
+                return
+            }
+        }
+
         super.paste(sender)
     }
 }

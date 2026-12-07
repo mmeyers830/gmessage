@@ -19,6 +19,10 @@ final class GIFImageCache {
     func store(_ image: NSImage, for url: URL, cost: Int) {
         cache.setObject(image, forKey: url as NSURL, cost: cost)
     }
+
+    func clear() {
+        cache.removeAllObjects()
+    }
 }
 
 /// Native NSImageView wrapper that actually animates GIFs (`animates = true`),
@@ -26,13 +30,15 @@ final class GIFImageCache {
 public struct AnimatedGIFView: View {
     public let url: URL?
     public let localPath: String?
+    public let retryToken: Bool
 
     @State private var image: NSImage?
     @State private var failed = false
 
-    public init(url: URL? = nil, localPath: String? = nil) {
+    public init(url: URL? = nil, localPath: String? = nil, retryToken: Bool = true) {
         self.url = url
         self.localPath = localPath
+        self.retryToken = retryToken
     }
 
     public var body: some View {
@@ -47,12 +53,13 @@ public struct AnimatedGIFView: View {
                     .overlay(ProgressView().controlSize(.small))
             }
         }
-        .task(id: localPath ?? url?.absoluteString) {
+        .task(id: "\(localPath ?? url?.absoluteString ?? "")-\(retryToken)") {
             await loadImage()
         }
     }
 
     private func loadImage() async {
+        failed = false
         if let localPath, let img = NSImage(contentsOfFile: localPath) {
             self.image = img
             return
@@ -66,7 +73,11 @@ public struct AnimatedGIFView: View {
             return
         }
         do {
-            let (data, _) = try await URLSession.shared.data(from: url)
+            let (data, resp) = try await URLSession.shared.data(from: url)
+            if let http = resp as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
+                failed = true
+                return
+            }
             if let img = NSImage(data: data) {
                 GIFImageCache.shared.store(img, for: url, cost: data.count)
                 self.image = img

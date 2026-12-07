@@ -7,6 +7,9 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
+	"sync/atomic"
+	"unicode"
 
 	_ "modernc.org/sqlite"
 
@@ -16,6 +19,12 @@ import (
 type Store struct {
 	db      *sql.DB
 	dataDir string
+
+	// epochMu + epoch fence all account-scoped writes (DB + media/avatar files) against ClearAll():
+	// writers take epochMu.RLock via RunIfEpoch; ClearAll takes epochMu.Lock, bumps epoch, and wipes
+	// SQLite + media/avatar directories atomically so no stale goroutine can resurrect old rows or files.
+	epochMu sync.RWMutex
+	epoch   atomic.Uint64
 }
 
 func Open(dataDir string) (*Store, error) {
@@ -152,16 +161,59 @@ func (s *Store) migrate() error {
 	return err
 }
 
+func (s *Store) Epoch() uint64 {
+	return s.epoch.Load()
+}
+
+// RunIfEpoch executes fn under a shared epoch read lock if the store's current epoch still matches expected.
+// It returns false without invoking fn if ClearAll() has bumped the epoch since expected was captured.
+// Callers must never call ClearAll or RunIfEpoch recursively inside fn.
+func (s *Store) RunIfEpoch(expected uint64, fn func()) bool {
+	s.epochMu.RLock()
+	defer s.epochMu.RUnlock()
+	if s.epoch.Load() != expected {
+		return false
+	}
+	fn()
+	return true
+}
+
 func (s *Store) ClearAll() error {
-	_, err := s.db.Exec(`
-		DELETE FROM conversations;
-		DELETE FROM messages;
-		DELETE FROM messages_fts;
-		DELETE FROM contacts;
-		DELETE FROM outbox;
-		DELETE FROM kv;
-	`)
+	s.epochMu.Lock()
+	defer s.epochMu.Unlock()
+	s.epoch.Add(1)
+
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	for _, stmt := range []string{
+		`DELETE FROM conversations`,
+		`DELETE FROM messages`,
+		`DELETE FROM messages_fts`,
+		`DELETE FROM contacts`,
+		`DELETE FROM outbox`,
+		`DELETE FROM kv`,
+	} {
+		if _, err := tx.Exec(stmt); err != nil {
+			_ = tx.Rollback()
+			return err
+		}
+	}
+	err = tx.Commit()
+	clearDirectoryContents(s.MediaDir())
+	clearDirectoryContents(s.AvatarsDir())
 	return err
+}
+
+func clearDirectoryContents(dir string) {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return
+	}
+	for _, entry := range entries {
+		_ = os.RemoveAll(filepath.Join(dir, entry.Name()))
+	}
 }
 
 func (s *Store) UpsertConversation(c protocol.Conversation) error {
@@ -204,6 +256,14 @@ func (s *Store) UpsertConversation(c protocol.Conversation) error {
 
 func (s *Store) SetDraft(conversationID, draft string) error {
 	_, err := s.db.Exec(`UPDATE conversations SET draft = ? WHERE id = ?`, draft, conversationID)
+	return err
+}
+
+func (s *Store) SetConversationPreview(conversationID, lastMessageID, previewText string, lastMessageTimestamp int64) error {
+	_, err := s.db.Exec(
+		`UPDATE conversations SET last_message_id = ?, preview_text = ?, last_message_timestamp = ? WHERE id = ?`,
+		lastMessageID, previewText, lastMessageTimestamp, conversationID,
+	)
 	return err
 }
 
@@ -259,6 +319,9 @@ func (s *Store) DeleteConversation(conversationID string) error {
 		return err
 	}
 	if _, err := tx.Exec(`DELETE FROM conversations WHERE id = ?`, conversationID); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`DELETE FROM kv WHERE key = ?`, "history_synced:"+conversationID); err != nil {
 		return err
 	}
 	return tx.Commit()
@@ -333,16 +396,30 @@ func (s *Store) CountUnread() (int, error) {
 	return total, err
 }
 
-// UpsertMessage inserts or updates a message and returns true if this is a brand-new message ID.
+// UpsertMessage inserts or updates a message atomically and returns true if this is a brand-new message ID.
 func (s *Store) UpsertMessage(m protocol.Message) (bool, error) {
-	// If a real server message matches a previous optimistic message's tmpID, replace the optimistic row.
+	tx, err := s.db.Begin()
+	if err != nil {
+		return false, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	// If a real server message matches a previous optimistic message's tmpID, replace the optimistic row and clear outbox.
 	if m.TmpID != "" && m.ID != m.TmpID {
-		_, _ = s.db.Exec(`DELETE FROM messages WHERE id = ?`, m.TmpID)
-		_, _ = s.db.Exec(`DELETE FROM messages_fts WHERE message_id = ?`, m.TmpID)
+		_, _ = tx.Exec(`DELETE FROM messages WHERE id = ?`, m.TmpID)
+		_, _ = tx.Exec(`DELETE FROM messages_fts WHERE message_id = ?`, m.TmpID)
+		_, _ = tx.Exec(`DELETE FROM outbox WHERE tmp_id = ?`, m.TmpID)
+	} else if m.TmpID != "" && m.ID == m.TmpID {
+		// Never re-insert a stale optimistic/tmp row if a confirmed server row with the same tmpID already exists.
+		var confirmed int
+		_ = tx.QueryRow(`SELECT COUNT(*) FROM messages WHERE tmp_id = ? AND id != ?`, m.TmpID, m.TmpID).Scan(&confirmed)
+		if confirmed > 0 {
+			return false, nil
+		}
 	}
 
 	var existing int
-	_ = s.db.QueryRow(`SELECT COUNT(*) FROM messages WHERE id = ?`, m.ID).Scan(&existing)
+	_ = tx.QueryRow(`SELECT COUNT(*) FROM messages WHERE id = ?`, m.ID).Scan(&existing)
 	isNew := existing == 0
 
 	attBytes, _ := json.Marshal(m.Attachments)
@@ -357,7 +434,7 @@ func (s *Store) UpsertMessage(m protocol.Message) (bool, error) {
 		linkStr = string(b)
 	}
 
-	_, err := s.db.Exec(`
+	_, err = tx.Exec(`
 		INSERT INTO messages (
 			id, tmp_id, conversation_id, sender_id, sender_name, sender_number,
 			is_from_me, timestamp, text, subject, status, status_text,
@@ -392,13 +469,16 @@ func (s *Store) UpsertMessage(m protocol.Message) (bool, error) {
 		return false, err
 	}
 
-	// Update FTS index
-	_, _ = s.db.Exec(`DELETE FROM messages_fts WHERE message_id = ?`, m.ID)
-	if strings.TrimSpace(m.Text) != "" {
-		_, _ = s.db.Exec(`INSERT INTO messages_fts (message_id, conversation_id, sender_name, text) VALUES (?, ?, ?, ?)`,
-			m.ID, m.ConversationID, m.SenderName, m.Text)
-	}
+	// Update FTS index atomically from the committed messages row so partial updates with empty m.Text preserve searchable text
+	_, _ = tx.Exec(`DELETE FROM messages_fts WHERE message_id = ?`, m.ID)
+	_, _ = tx.Exec(`
+		INSERT INTO messages_fts (message_id, conversation_id, sender_name, text)
+		SELECT id, conversation_id, sender_name, text FROM messages WHERE id = ? AND trim(text) != ''
+	`, m.ID)
 
+	if err := tx.Commit(); err != nil {
+		return false, err
+	}
 	return isNew, nil
 }
 
@@ -420,19 +500,109 @@ func (s *Store) GetMessage(id string) (*protocol.Message, error) {
 	return &m, nil
 }
 
+// GetConfirmedMessageByTmpID returns the server-confirmed message that replaced tmpID, if already echoed.
+func (s *Store) GetConfirmedMessageByTmpID(tmpID string) (*protocol.Message, error) {
+	if tmpID == "" {
+		return nil, nil
+	}
+	row := s.db.QueryRow(`
+		SELECT id, tmp_id, conversation_id, sender_id, sender_name, sender_number,
+			is_from_me, timestamp, text, subject, status, status_text,
+			is_rcs, is_system, attachments_json, reactions_json, reply_json,
+			link_preview_json, otp_code
+		FROM messages WHERE tmp_id = ? AND id != ? LIMIT 1
+	`, tmpID, tmpID)
+	m, err := scanMessage(row)
+	if err == sql.ErrNoRows {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	return &m, nil
+}
+
 func (s *Store) DeleteMessage(id string) error {
 	_, _ = s.db.Exec(`DELETE FROM messages_fts WHERE message_id = ?`, id)
 	_, err := s.db.Exec(`DELETE FROM messages WHERE id = ?`, id)
 	return err
 }
 
-// DeleteMessagesNotInWindow deletes cached messages in a conversation at or after minTimestamp
-// that are no longer present in keepIDs (skipping queued/sending outgoing messages).
-func (s *Store) DeleteMessagesNotInWindow(conversationID string, minTimestamp int64, keepIDs map[string]bool) ([]string, error) {
+// MarkInterruptedSendingAsFailed sweeps any optimistic local "sending" rows left behind
+// by a previous crash/quit/relaunch (that are not in the outbox) so users can Retry or Delete them.
+func (s *Store) MarkInterruptedSendingAsFailed() error {
+	_, err := s.db.Exec(`
+		UPDATE messages
+		SET status = 'failed', status_text = 'Not Delivered — interrupted'
+		WHERE status = 'sending'
+		  AND (id LIKE 'tmp_%' OR (tmp_id != '' AND id = tmp_id))
+		  AND id NOT IN (SELECT tmp_id FROM outbox)
+	`)
+	return err
+}
+
+// MarkStaleSendingInConversationAsFailed marks local "sending" tmp rows in convID older than cutoffMs
+// (not in outbox and not in skip) as "failed" and returns the updated messages so the caller can broadcast them.
+func (s *Store) MarkStaleSendingInConversationAsFailed(convID string, cutoffMs int64, skip map[string]struct{}) ([]protocol.Message, error) {
 	rows, err := s.db.Query(`
 		SELECT id FROM messages
-		WHERE conversation_id = ? AND timestamp >= ? AND status NOT IN ('queued', 'sending')
-	`, conversationID, minTimestamp)
+		WHERE conversation_id = ?
+		  AND status = 'sending'
+		  AND timestamp < ?
+		  AND (id LIKE 'tmp_%' OR (tmp_id != '' AND id = tmp_id))
+		  AND id NOT IN (SELECT tmp_id FROM outbox)
+	`, convID, cutoffMs)
+	if err != nil {
+		return nil, err
+	}
+	var ids []string
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err == nil {
+			if _, protected := skip[id]; !protected {
+				ids = append(ids, id)
+			}
+		}
+	}
+	_ = rows.Close()
+	if len(ids) == 0 {
+		return nil, nil
+	}
+	var updated []protocol.Message
+	for _, id := range ids {
+		_, _ = s.db.Exec(`UPDATE messages SET status = 'failed', status_text = 'Not Delivered — phone did not confirm send' WHERE id = ? AND status = 'sending'`, id)
+		if m, err := s.GetMessage(id); err == nil && m != nil {
+			updated = append(updated, *m)
+		}
+	}
+	return updated, nil
+}
+
+// localOptimisticMessageClause matches local unsent/failed optimistic rows that must survive sync pruning
+// (both at the message level and at the owning conversation level).
+const localOptimisticMessageClause = `status IN ('queued', 'sending', 'failed') AND (id LIKE 'tmp_%' OR (tmp_id != '' AND id = tmp_id))`
+
+// DeleteMessagesNotInWindow deletes cached messages in a conversation in [minTimestamp, maxTimestamp]
+// that are no longer present in keepIDs (skipping local optimistic queued/sending/failed rows only;
+// server-ID rows such as scheduled/revocation-pending/sending messages prune normally if deleted on phone).
+func (s *Store) DeleteMessagesNotInWindow(conversationID string, minTimestamp, maxTimestamp int64, keepIDs map[string]bool) ([]string, error) {
+	var (
+		rows *sql.Rows
+		err  error
+	)
+	if maxTimestamp > 0 {
+		rows, err = s.db.Query(`
+			SELECT id FROM messages
+			WHERE conversation_id = ? AND timestamp >= ? AND timestamp <= ?
+			  AND NOT (`+localOptimisticMessageClause+`)
+		`, conversationID, minTimestamp, maxTimestamp)
+	} else {
+		rows, err = s.db.Query(`
+			SELECT id FROM messages
+			WHERE conversation_id = ? AND timestamp >= ?
+			  AND NOT (`+localOptimisticMessageClause+`)
+		`, conversationID, minTimestamp)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -452,12 +622,14 @@ func (s *Store) DeleteMessagesNotInWindow(conversationID string, minTimestamp in
 }
 
 // DeleteInboxConversationsNotInWindow removes local non-archived, non-spam conversations
-// at or after minTimestamp that disappeared from the phone's inbox/archive lists.
+// at or after minTimestamp that disappeared from the phone's inbox/archive lists,
+// while protecting any conversation holding an outbox item or local optimistic queued/sending/failed message.
 func (s *Store) DeleteInboxConversationsNotInWindow(minTimestamp int64, keepIDs map[string]bool) ([]string, error) {
 	rows, err := s.db.Query(`
 		SELECT id FROM conversations
 		WHERE is_archived = 0 AND is_spam = 0 AND last_message_timestamp >= ?
 		  AND id NOT IN (SELECT DISTINCT conversation_id FROM outbox)
+		  AND id NOT IN (SELECT DISTINCT conversation_id FROM messages WHERE `+localOptimisticMessageClause+`)
 	`, minTimestamp)
 	if err != nil {
 		return nil, err
@@ -520,13 +692,28 @@ func (s *Store) ListSystemMessages() ([]protocol.Message, error) {
 	return out, rows.Err()
 }
 
-func (s *Store) ListMessages(conversationID string, limit int, beforeTimestamp int64) ([]protocol.Message, error) {
+func (s *Store) ListMessages(conversationID string, limit int, beforeTimestamp int64, beforeID ...string) ([]protocol.Message, error) {
 	if limit <= 0 {
 		limit = 100
 	}
+	bID := ""
+	if len(beforeID) > 0 {
+		bID = beforeID[0]
+	}
 	var rows *sql.Rows
 	var err error
-	if beforeTimestamp > 0 {
+	if beforeTimestamp > 0 && bID != "" {
+		rows, err = s.db.Query(`
+			SELECT id, tmp_id, conversation_id, sender_id, sender_name, sender_number,
+				is_from_me, timestamp, text, subject, status, status_text,
+				is_rcs, is_system, attachments_json, reactions_json, reply_json,
+				link_preview_json, otp_code
+			FROM messages
+			WHERE conversation_id = ? AND (timestamp < ? OR (timestamp = ? AND id < ?))
+			ORDER BY timestamp DESC, id DESC
+			LIMIT ?
+		`, conversationID, beforeTimestamp, beforeTimestamp, bID, limit)
+	} else if beforeTimestamp > 0 {
 		rows, err = s.db.Query(`
 			SELECT id, tmp_id, conversation_id, sender_id, sender_name, sender_number,
 				is_from_me, timestamp, text, subject, status, status_text,
@@ -534,7 +721,7 @@ func (s *Store) ListMessages(conversationID string, limit int, beforeTimestamp i
 				link_preview_json, otp_code
 			FROM messages
 			WHERE conversation_id = ? AND timestamp < ?
-			ORDER BY timestamp DESC
+			ORDER BY timestamp DESC, id DESC
 			LIMIT ?
 		`, conversationID, beforeTimestamp, limit)
 	} else {
@@ -545,7 +732,7 @@ func (s *Store) ListMessages(conversationID string, limit int, beforeTimestamp i
 				link_preview_json, otp_code
 			FROM messages
 			WHERE conversation_id = ?
-			ORDER BY timestamp DESC
+			ORDER BY timestamp DESC, id DESC
 			LIMIT ?
 		`, conversationID, limit)
 	}
@@ -587,36 +774,45 @@ func (s *Store) Search(query string, limit int) (protocol.SearchResult, error) {
 		}, nil
 	}
 
-	like := "%" + q + "%"
+	like := "%" + escapeLike(q) + "%"
+	qLower := strings.ToLower(q)
+	// Match conversations safely in Go against name, preview, and actual participant values
+	// (never against raw participants_json keys like "phoneNumber" or "true"!)
 	cRows, err := s.db.Query(`
 		SELECT id, name, preview_text, last_message_id, last_message_timestamp,
 			unread, unread_count, is_group_chat, is_rcs, is_archived, is_spam,
 			is_pinned, is_muted, read_only, avatar_hex_color, group_avatar_url,
 			default_outgoing_id, sim_number, participants_json, draft
 		FROM conversations
-		WHERE name LIKE ? OR preview_text LIKE ? OR participants_json LIKE ?
+		WHERE is_spam = 0
 		ORDER BY last_message_timestamp DESC
-		LIMIT ?
-	`, like, like, like, limit)
+	`)
 	if err != nil {
 		return protocol.SearchResult{}, err
 	}
-	defer cRows.Close()
 
 	var convs []protocol.Conversation
 	for cRows.Next() {
 		c, err := scanConversation(cRows)
-		if err == nil {
+		if err != nil {
+			continue
+		}
+		if conversationMatchesQuery(c, qLower) {
 			convs = append(convs, c)
+			if len(convs) >= limit {
+				break
+			}
 		}
 	}
+	// Close cRows BEFORE issuing the next query — MaxOpenConns(1) will deadlock if an unclosed row holds the sole connection!
+	_ = cRows.Close()
 
 	// Build FTS5 prefix query safely
 	ftsTerms := sanitizeFTSQuery(q)
 	var msgs []protocol.Message
 	if ftsTerms != "" {
 		mRows, err := s.db.Query(`
-			SELECT m.id, m.tmp_id, m.conversation_id, m.sender_id, m.sender_name, m.sender_number,
+			SELECT DISTINCT m.id, m.tmp_id, m.conversation_id, m.sender_id, m.sender_name, m.sender_number,
 				m.is_from_me, m.timestamp, m.text, m.subject, m.status, m.status_text,
 				m.is_rcs, m.is_system, m.attachments_json, m.reactions_json, m.reply_json,
 				m.link_preview_json, m.otp_code
@@ -627,13 +823,13 @@ func (s *Store) Search(query string, limit int) (protocol.SearchResult, error) {
 			LIMIT ?
 		`, ftsTerms, limit)
 		if err == nil {
-			defer mRows.Close()
 			for mRows.Next() {
 				m, err := scanMessage(mRows)
 				if err == nil {
 					msgs = append(msgs, m)
 				}
 			}
+			_ = mRows.Close()
 		}
 	}
 
@@ -645,18 +841,18 @@ func (s *Store) Search(query string, limit int) (protocol.SearchResult, error) {
 				is_rcs, is_system, attachments_json, reactions_json, reply_json,
 				link_preview_json, otp_code
 			FROM messages
-			WHERE text LIKE ? OR sender_name LIKE ?
+			WHERE text LIKE ? ESCAPE '\' OR sender_name LIKE ? ESCAPE '\'
 			ORDER BY timestamp DESC
 			LIMIT ?
 		`, like, like, limit)
 		if err == nil {
-			defer mRows.Close()
 			for mRows.Next() {
 				m, err := scanMessage(mRows)
 				if err == nil {
 					msgs = append(msgs, m)
 				}
 			}
+			_ = mRows.Close()
 		}
 	}
 
@@ -736,6 +932,23 @@ func (s *Store) ListContacts(query string) ([]protocol.Contact, error) {
 	return out, rows.Err()
 }
 
+func (s *Store) MarkConversationHistorySynced(conversationID string) error {
+	if conversationID == "" {
+		return nil
+	}
+	_, err := s.db.Exec(`INSERT INTO kv (key, value) VALUES (?, '1') ON CONFLICT(key) DO UPDATE SET value = '1'`, "history_synced:"+conversationID)
+	return err
+}
+
+func (s *Store) IsConversationHistorySynced(conversationID string) bool {
+	if conversationID == "" {
+		return false
+	}
+	var val string
+	err := s.db.QueryRow(`SELECT value FROM kv WHERE key = ?`, "history_synced:"+conversationID).Scan(&val)
+	return err == nil && val == "1"
+}
+
 // Outbox Queue
 
 func (s *Store) EnqueueOutbox(item protocol.OutboxItem) error {
@@ -772,6 +985,17 @@ func (s *Store) ListOutbox() ([]protocol.OutboxItem, error) {
 
 func (s *Store) RemoveOutbox(tmpID string) error {
 	_, err := s.db.Exec(`DELETE FROM outbox WHERE tmp_id = ?`, tmpID)
+	return err
+}
+
+func (s *Store) HasOutbox(tmpID string) bool {
+	var exists int
+	err := s.db.QueryRow(`SELECT 1 FROM outbox WHERE tmp_id = ? LIMIT 1`, tmpID).Scan(&exists)
+	return err == nil && exists == 1
+}
+
+func (s *Store) UpdateOutboxAttempt(tmpID string, attempts int, lastError string) error {
+	_, err := s.db.Exec(`UPDATE outbox SET attempts = ?, last_error = ? WHERE tmp_id = ?`, attempts, lastError, tmpID)
 	return err
 }
 
@@ -860,19 +1084,46 @@ func boolToInt(b bool) int {
 	return 0
 }
 
-func sanitizeFTSQuery(q string) string {
-	words := strings.Fields(q)
-	var cleaned []string
-	for _, w := range words {
-		var b strings.Builder
-		for _, r := range w {
-			if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') {
-				b.WriteRune(r)
-			}
-		}
-		if b.Len() > 0 {
-			cleaned = append(cleaned, b.String()+"*")
+func escapeLike(q string) string {
+	r := strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`)
+	return r.Replace(q)
+}
+
+func conversationMatchesQuery(c protocol.Conversation, qLower string) bool {
+	if strings.Contains(strings.ToLower(c.Name), qLower) ||
+		strings.Contains(strings.ToLower(c.PreviewText), qLower) {
+		return true
+	}
+	for _, p := range c.Participants {
+		if strings.Contains(strings.ToLower(p.FullName), qLower) ||
+			strings.Contains(strings.ToLower(p.FirstName), qLower) ||
+			strings.Contains(strings.ToLower(p.PhoneNumber), qLower) ||
+			strings.Contains(strings.ToLower(p.FormattedNumber), qLower) {
+			return true
 		}
 	}
-	return strings.Join(cleaned, " ")
+	return false
+}
+
+func sanitizeFTSQuery(q string) string {
+	// Split on any non-letter/non-digit rune (so apostrophes like "test's" split into "test" + "s",
+	// and Unicode letters like "café" are preserved), and quote each token so FTS5 keywords
+	// (AND, OR, NOT, NEAR) never cause syntax errors.
+	var tokens []string
+	var cur strings.Builder
+	flush := func() {
+		if cur.Len() > 0 {
+			tokens = append(tokens, `"`+cur.String()+`"*`)
+			cur.Reset()
+		}
+	}
+	for _, r := range q {
+		if unicode.IsLetter(r) || unicode.IsNumber(r) {
+			cur.WriteRune(r)
+		} else {
+			flush()
+		}
+	}
+	flush()
+	return strings.Join(tokens, " ")
 }

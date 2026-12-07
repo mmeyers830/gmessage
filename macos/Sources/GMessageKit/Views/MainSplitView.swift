@@ -3,6 +3,7 @@ import SwiftUI
 public struct MainSplitView: View {
     @Bindable public var state: AppState
     @Bindable private var updater = UpdateService.shared
+    @Environment(\.openWindow) private var openWindow
 
     public init(state: AppState) {
         self.state = state
@@ -196,6 +197,9 @@ public struct MainSplitView: View {
         .sheet(isPresented: $updater.showUpdateSheet) {
             UpdateSheetView(updater: updater)
         }
+        .onAppear {
+            state.openMainWindow = { openWindow(id: "main") }
+        }
     }
 
     @ViewBuilder
@@ -220,7 +224,7 @@ public struct MainSplitView: View {
                     .multilineTextAlignment(.center)
                     .frame(maxWidth: 420)
                 Button("Retry") {
-                    Task { await state.boot() }
+                    Task { await state.boot(force: true) }
                 }
                 .buttonStyle(.borderedProminent)
             }

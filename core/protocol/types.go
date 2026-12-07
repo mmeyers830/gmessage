@@ -33,6 +33,7 @@ type StatusResponse struct {
 	LastSyncAt       int64           `json:"lastSyncAt,omitempty"` // unix ms
 	UnreadTotal      int             `json:"unreadTotal"`
 	PendingOutbox    int             `json:"pendingOutbox"`
+	AccountGen       uint64          `json:"accountGen"`
 	ActivePairing    *PairingStatus  `json:"activePairing,omitempty"`
 	SIMCards         []SIMInfo       `json:"simCards,omitempty"`
 }
@@ -185,6 +186,7 @@ type SendMessageRequest struct {
 	ReplyToID      string `json:"replyToId,omitempty"`
 	ForceRCS       bool   `json:"forceRcs,omitempty"`
 	SIMNumber      int32  `json:"simNumber,omitempty"`
+	PreserveDraft  bool   `json:"preserveDraft,omitempty"`
 }
 
 type ReactionRequest struct {

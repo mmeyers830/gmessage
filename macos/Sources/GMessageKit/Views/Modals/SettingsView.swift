@@ -8,9 +8,9 @@ public struct SettingsView: View {
     @Bindable private var otpService = OTPAutoFillService.shared
     @Bindable private var linkPreviewService = LinkPreviewService.shared
     @Bindable private var presence = PresenceMonitor.shared
+    @Bindable private var contactsService = ContactsService.shared
     @State private var launchAtLogin: Bool = LoginItemService.shared.isEnabled
     @State private var loginItemError: String?
-    @State private var contactsGranted: Bool = ContactsService.shared.authorizationStatus == .authorized
     @State private var confirmUnpair = false
 
     public init(state: AppState) {
@@ -30,6 +30,10 @@ public struct SettingsView: View {
         }
         .frame(width: 520, height: 520)
         .padding(16)
+        .onAppear {
+            launchAtLogin = LoginItemService.shared.isEnabled
+            contactsService.refreshAuthorizationStatus()
+        }
     }
 
     private var generalTab: some View {
@@ -91,6 +95,7 @@ public struct SettingsView: View {
                         .foregroundStyle(.secondary)
                     Spacer()
                     Button("Check for Updates…") {
+                        state.bringMainWindowToFront()
                         Task { await updater.checkForUpdates(userInitiated: true) }
                     }
                 }
@@ -160,6 +165,7 @@ public struct SettingsView: View {
             Section("System Integrations") {
                 Toggle("Index conversations in macOS Spotlight", isOn: $state.spotlightIndexingEnabled)
 
+                let contactsGranted = contactsService.authorizationStatus == .authorized
                 HStack {
                     VStack(alignment: .leading, spacing: 2) {
                         Text("macOS Contacts")
@@ -170,13 +176,13 @@ public struct SettingsView: View {
                     Spacer()
                     if contactsGranted {
                         Button("Refresh") {
-                            ContactsService.shared.refreshContacts()
+                            contactsService.refreshContacts()
                             state.showToast("Refreshed macOS Contacts")
                         }
                     } else {
                         Button("Connect") {
                             Task {
-                                contactsGranted = await ContactsService.shared.requestAccessAndLoad()
+                                _ = await contactsService.requestAccessAndLoad()
                             }
                         }
                         .buttonStyle(.borderedProminent)
@@ -235,6 +241,7 @@ public struct SettingsView: View {
                         }
                     } else {
                         Button("Pair Phone") {
+                            state.bringMainWindowToFront()
                             state.showPairingSheet = true
                         }
                         .buttonStyle(.borderedProminent)

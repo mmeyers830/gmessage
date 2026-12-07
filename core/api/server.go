@@ -266,8 +266,8 @@ func (s *Server) handleListMessages(w http.ResponseWriter, r *http.Request) {
 	if refresh {
 		msgs, err = s.engine.FetchMessagesFromPhone(r.Context(), id, int64(limit))
 	} else {
-		msgs, err = s.engine.Store().ListMessages(id, limit, before)
-		if err == nil && len(msgs) == 0 && before == 0 {
+		msgs, err = s.engine.Store().ListMessages(id, limit, before, beforeID)
+		if err == nil && before == 0 && (len(msgs) == 0 || !s.engine.Store().IsConversationHistorySynced(id)) {
 			msgs, err = s.engine.FetchMessagesFromPhone(r.Context(), id, int64(limit))
 		} else if err == nil && before > 0 && beforeID != "" && len(msgs) < limit/2 {
 			// Pull older page directly from the paired phone when local SQLite runs out
@@ -379,7 +379,8 @@ func (s *Server) handleSendMedia(w http.ResponseWriter, r *http.Request) {
 	if mimeType == "" {
 		mimeType = header.Header.Get("Content-Type")
 	}
-	msg, err := s.engine.SendMedia(r.Context(), convID, caption, replyToID, header.Filename, mimeType, data)
+	preserveDraft := r.FormValue("preserveDraft") == "1" || r.FormValue("preserveDraft") == "true"
+	msg, err := s.engine.SendMedia(r.Context(), convID, caption, replyToID, header.Filename, mimeType, data, preserveDraft)
 	if err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return

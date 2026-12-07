@@ -123,8 +123,12 @@ public final class UpdateService {
     }
 
     public func checkForUpdates(userInitiated: Bool) async {
-        if case .downloading = status { return }
-        if case .installing = status { return }
+        switch status {
+        case .checking, .downloading, .verifying, .installing:
+            return
+        default:
+            break
+        }
 
         status = .checking
         if userInitiated {
@@ -227,19 +231,21 @@ public final class UpdateService {
             let downloadedZipURL = try await downloadFileWithProgress(from: update.downloadURL, expectedBytes: update.assetSize)
             defer { try? FileManager.default.removeItem(at: downloadedZipURL) }
 
-            // 2. Verify SHA-256 if checksum manifest is published
+            // 2. Verify SHA-256 whenever a checksum manifest is published (never silently bypass!)
             status = .verifying
             if let checksumURL = update.checksumURL {
                 let (sumData, sumResp) = try await URLSession.shared.data(from: checksumURL)
-                if let http = sumResp as? HTTPURLResponse, (200...299).contains(http.statusCode),
-                   let sumText = String(data: sumData, encoding: .utf8),
-                   let expectedHash = Self.parseSHA256(from: sumText, forAsset: update.assetName) {
-                    let actualHash = try await Task.detached(priority: .userInitiated) {
-                        try UpdateService.sha256Hex(fileAt: downloadedZipURL)
-                    }.value
-                    guard actualHash.caseInsensitiveCompare(expectedHash) == .orderedSame else {
-                        throw UpdateError.checksumMismatch
-                    }
+                guard let http = sumResp as? HTTPURLResponse,
+                      (200...299).contains(http.statusCode),
+                      let sumText = String(data: sumData, encoding: .utf8),
+                      let expectedHash = Self.parseSHA256(from: sumText, forAsset: update.assetName) else {
+                    throw UpdateError.checksumMismatch
+                }
+                let actualHash = try await Task.detached(priority: .userInitiated) {
+                    try UpdateService.sha256Hex(fileAt: downloadedZipURL)
+                }.value
+                guard actualHash.caseInsensitiveCompare(expectedHash) == .orderedSame else {
+                    throw UpdateError.checksumMismatch
                 }
             }
 
@@ -271,10 +277,10 @@ public final class UpdateService {
             let script = """
             #!/bin/sh
             set -e
-            OLD_PID="\(pid)"
-            TARGET="\(shellEscape(appURL.path))"
-            NEW_APP="\(shellEscape(newAppURL.path))"
-            STAGING="\(shellEscape(stagingDir.path))"
+            OLD_PID='\(pid)'
+            TARGET=\(Self.shellQuote(appURL.path))
+            NEW_APP=\(Self.shellQuote(newAppURL.path))
+            STAGING=\(Self.shellQuote(stagingDir.path))
             BACKUP_CONTENTS="${STAGING}/Contents.previous"
 
             # Wait up to 4s for graceful exit, then ensure old instance terminates cleanly
@@ -321,7 +327,7 @@ public final class UpdateService {
 
             let launcher = Process()
             launcher.executableURL = URL(fileURLWithPath: "/bin/sh")
-            launcher.arguments = ["-c", "nohup \"\(scriptURL.path)\" >/dev/null 2>&1 &"]
+            launcher.arguments = ["-c", "nohup \"$1\" >/dev/null 2>&1 &", "_", scriptURL.path]
             try launcher.run()
 
             // Force clean exit immediately so the updater swaps and relaunches without stalling
@@ -348,7 +354,8 @@ public final class UpdateService {
         return try await withCheckedThrowingContinuation { continuation in
             let delegate = UpdateDownloadDelegate(expectedBytes: expectedBytes) { [weak self] frac in
                 Task { @MainActor in
-                    self?.status = .downloading(progress: frac)
+                    guard let self, case .downloading = self.status else { return }
+                    self.status = .downloading(progress: frac)
                 }
             } onFinish: { result in
                 continuation.resume(with: result)
@@ -383,16 +390,19 @@ public final class UpdateService {
             let errPipe = Pipe()
             proc.standardError = errPipe
             try proc.run()
+            // Drain stderr BEFORE waitUntilExit so tools writing >64KB never deadlock on pipe buffer
+            let errData = errPipe.fileHandleForReading.readDataToEndOfFile()
             proc.waitUntilExit()
             if proc.terminationStatus != 0 {
-                let errText = String(data: errPipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
+                let errText = String(data: errData, encoding: .utf8) ?? ""
                 throw UpdateError.extractionFailed(errText.isEmpty ? "\(path) exited with \(proc.terminationStatus)" : errText.trimmingCharacters(in: .whitespacesAndNewlines))
             }
         }.value
     }
 
-    private func shellEscape(_ s: String) -> String {
-        s.replacingOccurrences(of: "\"", with: "\\\"")
+    /// POSIX single-quote escaping safe against $, backticks, quotes, and spaces.
+    public nonisolated static func shellQuote(_ s: String) -> String {
+        "'" + s.replacingOccurrences(of: "'", with: "'\\''") + "'"
     }
 
     // MARK: - Pure Static Helpers (Unit Tested)

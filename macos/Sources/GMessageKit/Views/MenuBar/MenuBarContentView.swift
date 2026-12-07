@@ -3,6 +3,7 @@ import SwiftUI
 
 public struct MenuBarContentView: View {
     @Bindable public var state: AppState
+    @Environment(\.openWindow) private var openWindow
 
     public init(state: AppState) {
         self.state = state
@@ -110,5 +111,8 @@ public struct MenuBarContentView: View {
         }
         .padding(.bottom, 6)
         .frame(width: 280)
+        .onAppear {
+            state.openMainWindow = { openWindow(id: "main") }
+        }
     }
 }

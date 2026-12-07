@@ -76,7 +76,21 @@ public final class PresenceMonitor {
     }
 
     public var isManuallyPaused: Bool = false {
-        didSet { evaluateNow() }
+        didSet {
+            if !suppressManualNotify {
+                evaluateNow()
+            }
+        }
+    }
+    @ObservationIgnored private var suppressManualNotify = false
+
+    public func setManuallyPaused(_ paused: Bool, notify: Bool = true) {
+        suppressManualNotify = !notify
+        isManuallyPaused = paused
+        suppressManualNotify = false
+        if !notify {
+            lastDesiredState = paused ? .paused(reason: "manual") : .connected
+        }
     }
     public private(set) var isScreenLocked: Bool = false
     public private(set) var isDisplayAsleep: Bool = false
@@ -111,7 +125,7 @@ public final class PresenceMonitor {
     public func start() {
         isStarted = true
         installObserversIfNeeded()
-        if !NSApp.isActive {
+        if let app = NSApp, !app.isActive {
             backgroundSince = Date()
         }
         pollTask?.cancel()
@@ -143,10 +157,15 @@ public final class PresenceMonitor {
         return Self.systemIdleSeconds() <= Double(autoReadIdleSeconds)
     }
 
-    public func evaluateNow() {
-        guard isStarted else { return }
-        let hasVisibleWindow = NSApp.windows.contains { $0.isVisible && $0.canBecomeMain && !$0.isMiniaturized }
-        let isFocused = NSApp.isActive && hasVisibleWindow
+    /// Forces re-evaluation even if the desired state hasn't changed (e.g. after core crash-restart or completing pairing).
+    public func reapply() {
+        evaluateNow(force: true)
+    }
+
+    public func evaluateNow(force: Bool = false) {
+        guard isStarted, let app = NSApp else { return }
+        let hasVisibleWindow = app.windows.contains { $0.isVisible && $0.canBecomeMain && !$0.isMiniaturized }
+        let isFocused = app.isActive && hasVisibleWindow
         if isFocused {
             backgroundSince = nil
         } else if backgroundSince == nil {
@@ -169,13 +188,17 @@ public final class PresenceMonitor {
             backgroundDisconnectSeconds: backgroundDisconnectSeconds
         )
 
-        guard desired != lastDesiredState else { return }
+        let changed = (desired != lastDesiredState)
         lastDesiredState = desired
         switch desired {
         case .paused(let reason):
-            onPauseNeeded?(reason)
+            if changed || force {
+                onPauseNeeded?(reason)
+            }
         case .connected:
-            onResumeNeeded?()
+            if changed {
+                onResumeNeeded?()
+            }
         }
     }
 

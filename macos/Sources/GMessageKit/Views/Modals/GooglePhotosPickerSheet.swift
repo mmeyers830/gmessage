@@ -219,6 +219,10 @@ final class GooglePhotosWebController {
                 if let (data, detectedMime) = await fetchViaWebView(webView: webView, urlString: upgraded) {
                     imageData = data
                     mimeType = detectedMime
+                } else if upgraded != rawURL,
+                          let (data, detectedMime) = await fetchViaWebView(webView: webView, urlString: rawURL) {
+                    imageData = data
+                    mimeType = detectedMime
                 }
             }
 
@@ -316,22 +320,27 @@ final class GooglePhotosWebController {
         }
     }
 
-    /// Rewrites a Google Photos thumbnail URL (e.g. `https://lh3.googleusercontent.com/...=w240-h240-no`)
-    /// into a crisp high-resolution image URL (`=s2048-no`) suitable for RCS/MMS sharing.
+    /// Rewrites a Google Photos thumbnail URL (e.g. `https://lh3.googleusercontent.com/...=w240-h240-no`
+    /// or `...=w240-h240-no?authuser=0`) into a crisp high-resolution image URL (`=s2048-no`) suitable for RCS/MMS sharing.
     public nonisolated static func upgradeGooglePhotoURL(_ raw: String) -> String {
         guard raw.contains("googleusercontent.com") else { return raw }
-        if let eqRange = raw.range(of: "=", options: .backwards) {
-            let base = String(raw[..<eqRange.lowerBound])
-            let suffix = String(raw[eqRange.upperBound...])
-            // Only replace Google image sizing parameters (avoid mangling query params like ?foo=bar)
-            if !suffix.contains("/") && !suffix.contains("?") && !base.contains("?") {
-                return base + "=s2048-no"
+        let querySuffix: String
+        let pathPart: String
+        if let qIdx = raw.firstIndex(of: "?") {
+            pathPart = String(raw[..<qIdx])
+            querySuffix = String(raw[qIdx...])
+        } else {
+            pathPart = raw
+            querySuffix = ""
+        }
+        if let eqRange = pathPart.range(of: "=", options: .backwards) {
+            let base = String(pathPart[..<eqRange.lowerBound])
+            let suffix = String(pathPart[eqRange.upperBound...])
+            if !suffix.contains("/") {
+                return base + "=s2048-no" + querySuffix
             }
         }
-        if !raw.contains("?") {
-            return raw + "=s2048-no"
-        }
-        return raw
+        return pathPart + "=s2048-no" + querySuffix
     }
 }
 
@@ -460,6 +469,14 @@ private struct GooglePhotosWebView: NSViewRepresentable {
     }
 
     func updateNSView(_ nsView: WKWebView, context: Context) {}
+
+    static func dismantleNSView(_ nsView: WKWebView, coordinator: Coordinator) {
+        nsView.stopLoading()
+        nsView.navigationDelegate = nil
+        nsView.configuration.userContentController.removeScriptMessageHandler(forName: "gmessagePhotos")
+        nsView.configuration.userContentController.removeAllUserScripts()
+        nsView.loadHTMLString("", baseURL: nil)
+    }
 
     @MainActor
     private func seedGoogleCookiesIfNeeded(in webView: WKWebView) async {
