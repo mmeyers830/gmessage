@@ -32,10 +32,15 @@ fi
 
 if [ "$UNIVERSAL" = "1" ]; then
     (cd "$ROOT_DIR/macos" && swift build -c "$CONFIG" --arch arm64)
-    (cd "$ROOT_DIR/macos" && swift build -c "$CONFIG" --arch x86_64)
     ARM_BIN="$(cd "$ROOT_DIR/macos" && swift build -c "$CONFIG" --arch arm64 --show-bin-path)/GMessage"
+    cp "$ARM_BIN" "$BUILD_DIR/GMessage-arm64"
+
+    (cd "$ROOT_DIR/macos" && swift build -c "$CONFIG" --arch x86_64)
     X64_BIN="$(cd "$ROOT_DIR/macos" && swift build -c "$CONFIG" --arch x86_64 --show-bin-path)/GMessage"
-    lipo -create -output "$BUILD_DIR/GMessage-universal" "$ARM_BIN" "$X64_BIN"
+    cp "$X64_BIN" "$BUILD_DIR/GMessage-x86_64"
+
+    lipo -create -output "$BUILD_DIR/GMessage-universal" "$BUILD_DIR/GMessage-arm64" "$BUILD_DIR/GMessage-x86_64"
+    rm -f "$BUILD_DIR/GMessage-arm64" "$BUILD_DIR/GMessage-x86_64"
     SWIFT_BIN="$BUILD_DIR/GMessage-universal"
 else
     (cd "$ROOT_DIR/macos" && swift build -c "$CONFIG")
