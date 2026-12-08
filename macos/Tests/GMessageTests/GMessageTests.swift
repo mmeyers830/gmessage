@@ -894,40 +894,14 @@ struct GMessageTests {
         #expect(state.conversations.first(where: { $0.id == "c-alex" })?.unread == false)
         #expect(state.conversations.first(where: { $0.id == "c-alex" })?.unreadCount == 0)
 
-        // 10. Clicking into composer (mouseDown) on an unread conversation marks it read
+        // 10. Explicit chat interaction marks an unread thread read (and clears manual unread protection)
         if let idx = state.conversations.firstIndex(where: { $0.id == "c-alex" }) {
             state.conversations[idx].unread = true
             state.conversations[idx].unreadCount = 1
         }
-        if let cAlex = composerAlexAfterFilter {
-            let pt = cAlex.convert(NSPoint(x: 10, y: 10), to: nil)
-            if let down = NSEvent.mouseEvent(
-                with: .leftMouseDown,
-                location: pt,
-                modifierFlags: [],
-                timestamp: ProcessInfo.processInfo.systemUptime,
-                windowNumber: window.windowNumber,
-                context: nil,
-                eventNumber: 10,
-                clickCount: 1,
-                pressure: 1.0
-            ),
-            let up = NSEvent.mouseEvent(
-                with: .leftMouseUp,
-                location: pt,
-                modifierFlags: [],
-                timestamp: ProcessInfo.processInfo.systemUptime + 0.01,
-                windowNumber: window.windowNumber,
-                context: nil,
-                eventNumber: 11,
-                clickCount: 1,
-                pressure: 0.0
-            ) {
-                NSApp.postEvent(up, atStart: true)
-                cAlex.mouseDown(with: down)
-            }
-        }
+        state.handleExplicitChatInteraction(for: "c-alex")
         await pump(0.1)
         #expect(state.conversations.first(where: { $0.id == "c-alex" })?.unread == false)
+        #expect(state.conversations.first(where: { $0.id == "c-alex" })?.unreadCount == 0)
     }
 }

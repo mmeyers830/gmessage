@@ -38,21 +38,23 @@ public struct ConversationRowView: View {
         let primaryColor: Color = isEmphasizedSelection ? .white : .primary
         let secondaryColor: Color = isEmphasizedSelection ? Color.white.opacity(0.84) : .secondary
 
-        HStack(spacing: 8) {
-            Circle()
-                .fill(conversation.unread ? (isEmphasizedSelection ? Color.white : Color.accentColor) : Color.clear)
-                .frame(width: 8, height: 8)
+        HStack(spacing: 9) {
+            HStack(spacing: 4) {
+                Circle()
+                    .fill(conversation.unread ? (isEmphasizedSelection ? Color.white : Color.accentColor) : Color.clear)
+                    .frame(width: 6.5, height: 6.5)
 
-            AvatarView(
-                name: displayName,
-                phoneNumber: conversation.primaryPhoneNumber,
-                participantId: conversation.primaryOtherParticipant?.id,
-                hexColor: conversation.avatarHexColor,
-                isGroup: conversation.isGroupChat,
-                participants: conversation.participants,
-                size: 38,
-                api: api
-            )
+                AvatarView(
+                    name: displayName,
+                    phoneNumber: conversation.primaryPhoneNumber,
+                    participantId: conversation.primaryOtherParticipant?.id,
+                    hexColor: conversation.avatarHexColor,
+                    isGroup: conversation.isGroupChat,
+                    participants: conversation.participants,
+                    size: 38,
+                    api: api
+                )
+            }
 
             VStack(alignment: .leading, spacing: 2.5) {
                 HStack(spacing: 4) {

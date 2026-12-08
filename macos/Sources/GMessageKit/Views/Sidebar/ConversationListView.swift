@@ -152,6 +152,7 @@ public struct ConversationListView: View {
                                 .contentShape(Rectangle())
                             }
                             .buttonStyle(.plain)
+                            .listRowInsets(EdgeInsets(top: 1, leading: 2, bottom: 1, trailing: 6))
                             .listRowBackground(selectedRowBackground(isSelected: state.selectedConversationId == liveConv.id))
                         }
                     }
@@ -266,6 +267,7 @@ public struct ConversationListView: View {
             }
         )
         .tag(conv.id)
+        .listRowInsets(EdgeInsets(top: 1, leading: 2, bottom: 1, trailing: 6))
         .listRowBackground(selectedRowBackground(isSelected: state.selectedConversationId == conv.id))
         .swipeActions(edge: .leading, allowsFullSwipe: true) {
             Button {
@@ -469,7 +471,7 @@ public struct ConversationListView: View {
         if isSelected {
             RoundedRectangle(cornerRadius: 8, style: .continuous)
                 .fill(controlActiveState == .key ? Color.accentColor : Color.primary.opacity(0.11))
-                .padding(.horizontal, 8)
+                .padding(.horizontal, 6)
                 .padding(.vertical, 1)
         } else {
             Color.clear
