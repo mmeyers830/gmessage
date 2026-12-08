@@ -896,4 +896,82 @@ func TestSyncHelpersAndReactionChangeDetection(t *testing.T) {
 	if !messageMateriallyChanged(withReaction, switchedReactor) {
 		t.Fatalf("expected changed reaction participants to be detected as material change")
 	}
+	rehomedMsg := filledMMS
+	rehomedMsg.ConversationID = "c-group-92"
+	if !messageMateriallyChanged(filledMMS, rehomedMsg) {
+		t.Fatalf("expected conversation_id change (group MMS re-homing) to be detected as material change")
+	}
+}
+
+func TestGroupMMSRehomingAndSkippingEmptyDownloadingStub(t *testing.T) {
+	st, err := store.Open(t.TempDir())
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer st.Close()
+	eng := New(st, zerolog.Nop())
+	defer eng.Close()
+
+	nowMs := protocol.NowMs()
+	_ = st.UpsertConversation(protocol.Conversation{ID: "dm-3", Name: "Mike Meyers", LastMessageID: "old-dm", LastMessageTimestamp: nowMs - 60_000, PreviewText: "Earlier DM"})
+	_ = st.UpsertConversation(protocol.Conversation{ID: "grp-92", Name: "Meyers Family", IsGroupChat: true, LastMessageTimestamp: nowMs - 30_000})
+
+	// 1. A brand-new empty INCOMING_AUTO_DOWNLOADING MMS stub in dm-3 must NOT be persisted into dm-3
+	eng.handleEvent(&libgm.WrappedMessage{
+		Message: &gmproto.Message{
+			MessageID:      "113016",
+			ConversationID: "dm-3",
+			Timestamp:      nowMs * 1000,
+			MessageStatus:  &gmproto.MessageStatus{Status: gmproto.MessageStatusType_INCOMING_AUTO_DOWNLOADING},
+		},
+	})
+	if m, _ := st.GetMessage("113016"); m != nil {
+		t.Fatalf("expected brand-new empty INCOMING_AUTO_DOWNLOADING stub not to be persisted into dm-3, got %+v", m)
+	}
+
+	// 2. If an older stub/message was previously stored under dm-3, a downloaded update for grp-92
+	// must move it to grp-92 and emit message_deleted for dm-3
+	_, _ = st.UpsertMessage(protocol.Message{
+		ID:             "113010",
+		ConversationID: "dm-3",
+		SenderName:     "Mike Meyers",
+		Timestamp:      nowMs - 5_000,
+		Text:           "",
+		Status:         "incoming",
+	})
+	sub := eng.Subscribe()
+	defer eng.Unsubscribe(sub)
+
+	eng.handleEvent(&libgm.WrappedMessage{
+		Message: &gmproto.Message{
+			MessageID:      "113010",
+			ConversationID: "grp-92",
+			Timestamp:      nowMs * 1000,
+			MessageStatus:  &gmproto.MessageStatus{Status: gmproto.MessageStatusType_INCOMING_COMPLETE},
+			MessageInfo: []*gmproto.MessageInfo{{
+				Data: &gmproto.MessageInfo_MessageContent{
+					MessageContent: &gmproto.MessageContent{Content: "That was my understanding too."},
+				},
+			}},
+		},
+	})
+
+	moved, _ := st.GetMessage("113010")
+	if moved == nil || moved.ConversationID != "grp-92" || moved.Text != "That was my understanding too." {
+		t.Fatalf("expected 113010 re-homed to grp-92, got %+v", moved)
+	}
+	sawDeletedFromDM := false
+	sawMsgInGroup := false
+	for len(sub) > 0 {
+		ev := <-sub
+		if ev.Type == "message_deleted" && ev.ConversationID == "dm-3" && ev.MessageID == "113010" {
+			sawDeletedFromDM = true
+		}
+		if ev.Type == "message" && ev.ConversationID == "grp-92" && ev.Message != nil && ev.Message.ID == "113010" {
+			sawMsgInGroup = true
+		}
+	}
+	if !sawDeletedFromDM || !sawMsgInGroup {
+		t.Fatalf("expected both message_deleted(dm-3) and message(grp-92) SSE events, got deleted=%v msg=%v", sawDeletedFromDM, sawMsgInGroup)
+	}
 }

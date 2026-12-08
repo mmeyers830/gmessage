@@ -443,6 +443,7 @@ func (s *Store) UpsertMessage(m protocol.Message) (bool, error) {
 		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(id) DO UPDATE SET
 			tmp_id = CASE WHEN excluded.tmp_id != '' THEN excluded.tmp_id ELSE messages.tmp_id END,
+			conversation_id = CASE WHEN excluded.conversation_id != '' THEN excluded.conversation_id ELSE messages.conversation_id END,
 			sender_id = CASE WHEN excluded.sender_id != '' THEN excluded.sender_id ELSE messages.sender_id END,
 			sender_name = CASE WHEN excluded.sender_name != '' THEN excluded.sender_name ELSE messages.sender_name END,
 			sender_number = CASE WHEN excluded.sender_number != '' THEN excluded.sender_number ELSE messages.sender_number END,

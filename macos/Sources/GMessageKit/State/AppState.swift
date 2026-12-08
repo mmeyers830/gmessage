@@ -2500,6 +2500,13 @@ public final class AppState {
     }
 
     private func upsertLocalMessage(_ msg: Message) {
+        // If Android re-homed an incoming group MMS from the sender's 1:1 DM into a group thread,
+        // evict any stale copy from other conversations in memory.
+        for (otherConvId, otherMsgs) in messagesByConversation where otherConvId != msg.conversationId {
+            if otherMsgs.contains(where: { $0.id == msg.id }) {
+                messagesByConversation[otherConvId] = otherMsgs.filter { $0.id != msg.id }
+            }
+        }
         var list = messagesByConversation[msg.conversationId] ?? []
         // If this is a stale optimistic placeholder returned after the phone's confirmed echo already arrived, ignore it
         let isOptimisticPlaceholder = (msg.tmpId != nil && msg.id == msg.tmpId) || msg.id.hasPrefix("tmp_")

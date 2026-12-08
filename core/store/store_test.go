@@ -453,4 +453,40 @@ func TestPaginationTieBreakAndSafeSearch(t *testing.T) {
 	if st.ConversationHasSyncGap(gapConv) {
 		t.Fatalf("expected gap to clear once mid-thread MMS text arrives")
 	}
+
+	// Regression: Android initially files incoming group MMS notifications under the sender's 1:1 DM
+	// while auto-downloading, then moves the same message ID into the group thread.
+	// UpsertMessage must update conversation_id (and FTS5 conversation_id) on conflict!
+	_ = st.UpsertConversation(protocol.Conversation{ID: "dm-mike", Name: "Mike Meyers", LastMessageTimestamp: nowMs})
+	_ = st.UpsertConversation(protocol.Conversation{ID: "grp-fam", Name: "Family", IsGroupChat: true, LastMessageTimestamp: nowMs})
+	_, _ = st.UpsertMessage(protocol.Message{
+		ID:             "mms-rehome-1",
+		ConversationID: "dm-mike",
+		SenderName:     "Mike Meyers",
+		IsFromMe:       false,
+		Timestamp:      nowMs,
+		Text:           "",
+		Status:         "incoming",
+	})
+	_, _ = st.UpsertMessage(protocol.Message{
+		ID:             "mms-rehome-1",
+		ConversationID: "grp-fam",
+		SenderName:     "Mike Meyers",
+		IsFromMe:       false,
+		Timestamp:      nowMs,
+		Text:           "Rehomed family dinner plan",
+		Status:         "incoming",
+	})
+	dmMsgs, _ := st.ListMessages("dm-mike", 20, 0)
+	if len(dmMsgs) != 0 {
+		t.Fatalf("expected re-homed MMS to be removed from dm-mike, still found %d rows", len(dmMsgs))
+	}
+	grpMsgs, _ := st.ListMessages("grp-fam", 20, 0)
+	if len(grpMsgs) != 1 || grpMsgs[0].ID != "mms-rehome-1" || grpMsgs[0].ConversationID != "grp-fam" || grpMsgs[0].Text != "Rehomed family dinner plan" {
+		t.Fatalf("expected re-homed MMS in grp-fam with updated conversation_id and text, got %+v", grpMsgs)
+	}
+	searchRes, _ := st.Search("Rehomed", 10)
+	if len(searchRes.Messages) != 1 || searchRes.Messages[0].ConversationID != "grp-fam" {
+		t.Fatalf("expected FTS5 search to reflect updated conversation_id grp-fam, got %+v", searchRes.Messages)
+	}
 }

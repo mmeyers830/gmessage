@@ -1904,7 +1904,10 @@ func (e *Engine) handleEventWithClient(src *libgm.Client, rawEvt any) {
 			msg                 protocol.Message
 			isNew               bool
 			becameVisible       bool
+			rehomed             bool
+			movedFromConvID     string
 			nowEmptyPlaceholder bool
+			skippedStub         bool
 			upsertErr           error
 			updatedConv         *protocol.Conversation
 		)
@@ -1913,7 +1916,18 @@ func (e *Engine) handleEventWithClient(src *libgm.Client, rawEvt any) {
 			msg = e.convertMessage(evt.Message, conv)
 			nowEmptyPlaceholder = isEmptyIncomingMessage(msg)
 			prevMsg, _ := e.store.GetMessage(msg.ID)
+			// Android initially files incoming group MMS notifications under the sender's 1:1 DM
+			// while INCOMING_AUTO_DOWNLOADING before moving them to the group thread after download.
+			// Skip persisting brand-new empty downloading stubs so they never pollute the wrong DM.
+			if isDownloading && nowEmptyPlaceholder && prevMsg == nil {
+				skippedStub = true
+				return
+			}
 			wasEmptyPlaceholder := prevMsg != nil && isEmptyIncomingMessage(*prevMsg)
+			if prevMsg != nil && prevMsg.ConversationID != "" && msg.ConversationID != "" && prevMsg.ConversationID != msg.ConversationID {
+				movedFromConvID = prevMsg.ConversationID
+				rehomed = true
+			}
 			e.recordLiveMessage(msg.ID)
 			if msg.ConversationID != "" {
 				e.recordLiveConversation(msg.ConversationID)
@@ -1931,7 +1945,7 @@ func (e *Engine) handleEventWithClient(src *libgm.Client, rawEvt any) {
 				if preview := formatMessagePreview(msg); preview != "" {
 					conv.PreviewText = preview
 				}
-				if (isNew || becameVisible) && !alreadyCounted && !msg.IsFromMe && !evt.IsOld {
+				if (isNew || becameVisible || rehomed) && !alreadyCounted && !msg.IsFromMe && !evt.IsOld {
 					conv.Unread = true
 					conv.UnreadCount++
 				}
@@ -1942,9 +1956,24 @@ func (e *Engine) handleEventWithClient(src *libgm.Client, rawEvt any) {
 		}) {
 			return
 		}
+		if skippedStub {
+			if msg.ConversationID != "" {
+				e.scheduleConversationReconcile(src, msg.ConversationID, 3*time.Second, true)
+			}
+			return
+		}
 		if upsertErr != nil {
 			e.logger.Warn().Err(upsertErr).Msg("Failed to upsert incoming message")
 			return
+		}
+		if movedFromConvID != "" {
+			e.broadcast(protocol.Event{
+				Type:           "message_deleted",
+				Timestamp:      protocol.NowMs(),
+				ConversationID: movedFromConvID,
+				MessageID:      msg.ID,
+			})
+			e.refreshConversationPreviewAfterDelete(movedFromConvID, msg.ID, msgEpoch)
 		}
 		if updatedConv != nil {
 			e.broadcast(protocol.Event{
@@ -1963,7 +1992,7 @@ func (e *Engine) handleEventWithClient(src *libgm.Client, rawEvt any) {
 
 		// Only trigger desktop notification for genuinely new, visible, non-old, incoming messages from the last 5 minutes
 		isRecent := time.Since(time.UnixMilli(msg.Timestamp)) < 5*time.Minute
-		notify := (isNew || becameVisible) && !nowEmptyPlaceholder && !isDownloading && !evt.IsOld && !msg.IsFromMe && !msg.IsSystem && isRecent
+		notify := (isNew || becameVisible || rehomed) && !nowEmptyPlaceholder && !isDownloading && !evt.IsOld && !msg.IsFromMe && !msg.IsSystem && isRecent
 
 		e.broadcast(protocol.Event{
 			Type:           "message",
@@ -2467,9 +2496,20 @@ func (e *Engine) FetchMessagesPageFromPhone(ctx context.Context, convID string, 
 	}
 
 	fetchStartedAt := time.Now()
-	resp, err := c.FetchMessages(ctx, convID, count, cursor)
+	fetchCount := count
+	resp, err := c.FetchMessages(ctx, convID, fetchCount, cursor)
 	if err != nil {
-		return e.store.ListMessages(convID, int(count), beforeTS, beforeID)
+		e.logger.Warn().Err(err).Str("conv_id", convID).Int64("count", fetchCount).Msg("FetchMessages failed")
+		if fetchCount > 25 && ctx.Err() == nil && e.isClientActive(c, ctx) {
+			fetchCount = 25
+			resp, err = c.FetchMessages(ctx, convID, fetchCount, cursor)
+			if err != nil {
+				e.logger.Warn().Err(err).Str("conv_id", convID).Int64("count", fetchCount).Msg("FetchMessages fallback retry failed")
+			}
+		}
+		if err != nil {
+			return e.store.ListMessages(convID, int(count), beforeTS, beforeID)
+		}
 	}
 	if !e.isClientActive(c, ctx) || e.currentAccountGen() != fetchAccountGen {
 		return e.store.ListMessages(convID, int(count), beforeTS, beforeID)
@@ -2478,6 +2518,11 @@ func (e *Engine) FetchMessagesPageFromPhone(ctx context.Context, convID string, 
 	// Insert oldest-first so quoted replies can resolve earlier parent messages in the same batch
 	rawMsgs := resp.GetMessages()
 	fetchedIDs := make(map[string]bool, len(rawMsgs))
+	type rehomedMsg struct {
+		oldConvID string
+		msgID     string
+	}
+	var rehomed []rehomedMsg
 	var minFetchedTS int64
 	changed := false
 	for i := len(rawMsgs) - 1; i >= 0; i-- {
@@ -2499,15 +2544,25 @@ func (e *Engine) FetchMessagesPageFromPhone(ctx context.Context, convID string, 
 		}
 		var msg protocol.Message
 		var msgChanged bool
+		var movedFrom string
 		if !e.store.RunIfEpoch(fetchEpoch, func() {
 			msg = e.convertMessage(rm, conv)
+			if msg.ConversationID == "" {
+				msg.ConversationID = convID
+			}
 			prev, _ := e.store.GetMessage(msg.ID)
+			if prev != nil && prev.ConversationID != "" && msg.ConversationID != "" && prev.ConversationID != msg.ConversationID {
+				movedFrom = prev.ConversationID
+			}
 			isNew, err := e.store.UpsertMessage(msg)
 			if err == nil && (isNew || prev == nil || messageMateriallyChanged(*prev, msg)) {
 				msgChanged = true
 			}
 		}) {
 			return e.store.ListMessages(convID, int(count), beforeTS, beforeID)
+		}
+		if movedFrom != "" {
+			rehomed = append(rehomed, rehomedMsg{oldConvID: movedFrom, msgID: msg.ID})
 		}
 		if msgChanged {
 			changed = true
@@ -2516,6 +2571,15 @@ func (e *Engine) FetchMessagesPageFromPhone(ctx context.Context, convID string, 
 		if msg.Timestamp > 0 && (minFetchedTS == 0 || msg.Timestamp < minFetchedTS) {
 			minFetchedTS = msg.Timestamp
 		}
+	}
+	for _, r := range rehomed {
+		e.broadcast(protocol.Event{
+			Type:           "message_deleted",
+			Timestamp:      protocol.NowMs(),
+			ConversationID: r.oldConvID,
+			MessageID:      r.msgID,
+		})
+		e.refreshConversationPreviewAfterDelete(r.oldConvID, r.msgID, fetchEpoch)
 	}
 	if !e.isClientActive(c, ctx) || e.currentAccountGen() != fetchAccountGen {
 		return e.store.ListMessages(convID, int(count), beforeTS, beforeID)
@@ -2527,9 +2591,9 @@ func (e *Engine) FetchMessagesPageFromPhone(ctx context.Context, convID string, 
 			fetchedIDs[liveID] = true
 		}
 		inFlight := e.snapshotInFlightSends()
-		// If the phone returned the entire thread (< count messages and no next-page cursor), prune from timestamp 0 so deleted oldest messages prune too.
+		// If the phone returned the entire thread (< fetchCount messages and no next-page cursor), prune from timestamp 0 so deleted oldest messages prune too.
 		// If the page is truncated (more pages exist), start pruning at minFetchedTS+1 so an un-fetched page-2 message sharing exact ms minFetchedTS is never deleted.
-		hasMorePages := len(rawMsgs) >= int(count) || (resp.GetCursor() != nil && resp.GetCursor().GetLastItemID() != "")
+		hasMorePages := len(rawMsgs) >= int(fetchCount) || (resp.GetCursor() != nil && resp.GetCursor().GetLastItemID() != "")
 		shouldPrune := !hasMorePages || minFetchedTS > 0
 		pruneMinTS := int64(0)
 		if hasMorePages {
@@ -2653,7 +2717,8 @@ func isEmptyIncomingMessage(m protocol.Message) bool {
 }
 
 func messageMateriallyChanged(prev, next protocol.Message) bool {
-	if prev.Text != next.Text ||
+	if prev.ConversationID != next.ConversationID ||
+		prev.Text != next.Text ||
 		prev.Subject != next.Subject ||
 		prev.Status != next.Status ||
 		prev.StatusText != next.StatusText ||
@@ -4588,10 +4653,15 @@ func (e *Engine) convertMessage(rm *gmproto.Message, conv *protocol.Conversation
 		otpCode = ExtractOTPCode(text)
 	}
 
+	convID := rm.GetConversationID()
+	if convID == "" && conv != nil {
+		convID = conv.ID
+	}
+
 	return protocol.Message{
 		ID:             rm.GetMessageID(),
 		TmpID:          rm.GetTmpID(),
-		ConversationID: rm.GetConversationID(),
+		ConversationID: convID,
 		SenderID:       senderID,
 		SenderName:     senderName,
 		SenderNumber:   senderNumber,
