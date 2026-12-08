@@ -670,6 +670,60 @@ func (s *Store) LatestNonSystemMessage(conversationID string) (*protocol.Message
 	return &m, nil
 }
 
+// HasRecentEmptyIncomingPlaceholder returns true if the conversation has any recent incoming
+// non-system message row with no visible content (e.g. an MMS received while still auto-downloading).
+func (s *Store) HasRecentEmptyIncomingPlaceholder(conversationID string, sinceMs int64) bool {
+	if conversationID == "" {
+		return false
+	}
+	var count int
+	err := s.db.QueryRow(`
+		SELECT COUNT(*)
+		FROM messages
+		WHERE conversation_id = ?
+		  AND is_from_me = 0
+		  AND is_system = 0
+		  AND timestamp >= ?
+		  AND trim(text) = ''
+		  AND trim(subject) = ''
+		  AND (attachments_json = '' OR attachments_json = '[]' OR attachments_json = 'null')
+		  AND (link_preview_json = '' OR link_preview_json = 'null')
+	`, conversationID, sinceMs).Scan(&count)
+	return err == nil && count > 0
+}
+
+// ConversationHasSyncGap reports whether local SQLite appears to be missing the conversation's
+// latest message or holds an empty downloading MMS placeholder that needs phone reconciliation.
+func (s *Store) ConversationHasSyncGap(conv protocol.Conversation) bool {
+	if conv.ID == "" {
+		return false
+	}
+	if !s.IsConversationHistorySynced(conv.ID) {
+		return true
+	}
+	if conv.LastMessageID != "" {
+		m, err := s.GetMessage(conv.LastMessageID)
+		if err != nil || m == nil {
+			return true
+		}
+		if !m.IsSystem &&
+			strings.TrimSpace(m.Text) == "" &&
+			strings.TrimSpace(m.Subject) == "" &&
+			len(m.Attachments) == 0 &&
+			m.LinkPreview == nil &&
+			strings.TrimSpace(conv.PreviewText) != "" {
+			return true
+		}
+	}
+	if conv.LastMessageTimestamp > 0 {
+		latest, err := s.LatestNonSystemMessage(conv.ID)
+		if err == nil && (latest == nil || conv.LastMessageTimestamp > latest.Timestamp+1000) {
+			return true
+		}
+	}
+	return s.HasRecentEmptyIncomingPlaceholder(conv.ID, protocol.NowMs()-15*60*1000)
+}
+
 func (s *Store) ListSystemMessages() ([]protocol.Message, error) {
 	rows, err := s.db.Query(`
 		SELECT id, tmp_id, conversation_id, sender_id, sender_name, sender_number,

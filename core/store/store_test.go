@@ -386,4 +386,71 @@ func TestPaginationTieBreakAndSafeSearch(t *testing.T) {
 	if !foundWifey {
 		t.Fatalf("expected ListContacts(\"\") to include Wifey beyond 500 contacts, got %d contacts", len(allContacts))
 	}
+
+	// Regression: ConversationHasSyncGap detects unsynced threads, missing LastMessageID,
+	// newer LastMessageTimestamp, and empty auto-downloading MMS placeholders.
+	nowMs := protocol.NowMs()
+	gapConv := protocol.Conversation{
+		ID:                   "conv-gap",
+		Name:                 "Family Group",
+		LastMessageID:        "m-10",
+		LastMessageTimestamp: nowMs,
+		PreviewText:          "We could get pizza",
+	}
+	_ = st.UpsertConversation(gapConv)
+	if !st.ConversationHasSyncGap(gapConv) {
+		t.Fatalf("expected unsynced conversation to report sync gap")
+	}
+	_ = st.MarkConversationHistorySynced("conv-gap")
+	if !st.ConversationHasSyncGap(gapConv) {
+		t.Fatalf("expected synced conversation missing LastMessageID to report sync gap")
+	}
+	// Empty auto-downloading MMS placeholder with same ID still counts as a gap
+	_, _ = st.UpsertMessage(protocol.Message{
+		ID:             "m-10",
+		ConversationID: "conv-gap",
+		IsFromMe:       false,
+		Timestamp:      nowMs,
+		Text:           "",
+		Status:         "incoming",
+	})
+	if !st.ConversationHasSyncGap(gapConv) {
+		t.Fatalf("expected empty incoming MMS placeholder to report sync gap")
+	}
+	// Once real text lands, gap clears
+	_, _ = st.UpsertMessage(protocol.Message{
+		ID:             "m-10",
+		ConversationID: "conv-gap",
+		IsFromMe:       false,
+		Timestamp:      nowMs,
+		Text:           "We could get pizza",
+		Status:         "incoming",
+	})
+	if st.ConversationHasSyncGap(gapConv) {
+		t.Fatalf("expected healthy synced conversation to report no sync gap")
+	}
+	// If another earlier MMS in the same thread is still an empty recent placeholder, gap is detected
+	_, _ = st.UpsertMessage(protocol.Message{
+		ID:             "m-9",
+		ConversationID: "conv-gap",
+		IsFromMe:       false,
+		Timestamp:      nowMs - 30_000,
+		Text:           "",
+		Status:         "incoming",
+	})
+	if !st.ConversationHasSyncGap(gapConv) {
+		t.Fatalf("expected recent empty mid-thread MMS placeholder to report sync gap")
+	}
+	// Once that mid-thread MMS fills in, gap clears again
+	_, _ = st.UpsertMessage(protocol.Message{
+		ID:             "m-9",
+		ConversationID: "conv-gap",
+		IsFromMe:       false,
+		Timestamp:      nowMs - 30_000,
+		Text:           "That was my understanding too.",
+		Status:         "incoming",
+	})
+	if st.ConversationHasSyncGap(gapConv) {
+		t.Fatalf("expected gap to clear once mid-thread MMS text arrives")
+	}
 }

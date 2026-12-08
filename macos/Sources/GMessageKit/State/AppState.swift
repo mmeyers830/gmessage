@@ -166,6 +166,8 @@ public final class AppState {
     private var manuallyMarkedUnreadIds: Set<String> = []
     private var appActivatedReadTask: Task<Void, Never>?
     private var prewarmTask: Task<Void, Never>?
+    private var lastPhoneRefreshAt: [String: Date] = [:]
+    private var phoneRefreshTasks: [String: Task<Void, Never>] = [:]
     private var networkReconnectTask: Task<Void, Never>?
     private var searchTask: Task<Void, Never>?
     private var toastTask: Task<Void, Never>?
@@ -321,6 +323,138 @@ public final class AppState {
         )
     }
 
+    /// Resolves participant IDs on a reaction into readable display names ("You", contact names, etc.).
+    public func resolvedReactorNames(for reaction: Reaction, in conversation: Conversation) -> [String] {
+        var myIds = selfParticipantIDs(for: conversation.id)
+        if let outId = conversation.defaultOutgoingId, !outId.isEmpty {
+            myIds.insert(outId)
+        }
+        for p in conversation.participants where p.isMe && !p.id.isEmpty {
+            myIds.insert(p.id)
+        }
+
+        let threadMessages = messagesByConversation[conversation.id] ?? []
+        var names: [String] = []
+        var seen: Set<String> = []
+        var includesMe = false
+
+        func appendUnique(_ rawName: String) {
+            let trimmed = rawName.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { return }
+            let key = trimmed.lowercased()
+            guard !seen.contains(key) else { return }
+            seen.insert(key)
+            names.append(trimmed)
+        }
+
+        for rawPid in reaction.participantIds {
+            let pid = rawPid.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !pid.isEmpty else { continue }
+            if myIds.contains(pid) {
+                includesMe = true
+                continue
+            }
+
+            let pidDigits = PhoneNormalizer.digitsOnly(pid)
+            // Internal Google Messages participant IDs are often short numeric strings (e.g. "42" or "987654"),
+            // so only treat a participantId as a phone number if it has a "+" prefix or at least 10 digits.
+            let looksLikePhone = (pid.hasPrefix("+") && pidDigits.count >= 7)
+                || (AvatarView.looksLikePhoneNumber(pid) && pidDigits.count >= 10)
+
+            // 1. Match conversation participants by ID or normalized phone number
+            if let match = conversation.participants.first(where: { p in
+                if p.id == pid { return true }
+                if looksLikePhone && !pidDigits.isEmpty {
+                    let pDigits = PhoneNormalizer.digitsOnly(p.phoneNumber ?? p.formattedNumber ?? "")
+                    return !pDigits.isEmpty && pDigits == pidDigits
+                }
+                return false
+            }) {
+                if match.isMe {
+                    includesMe = true
+                    continue
+                }
+                let phone = match.phoneNumber ?? match.formattedNumber
+                let macName = ContactsService.shared.resolvedName(forPhone: phone, fallback: "")
+                if !macName.isEmpty {
+                    appendUnique(macName)
+                    continue
+                }
+                if let full = match.fullName?.trimmingCharacters(in: .whitespacesAndNewlines), !full.isEmpty {
+                    appendUnique(full)
+                    continue
+                }
+                if let first = match.firstName?.trimmingCharacters(in: .whitespacesAndNewlines), !first.isEmpty {
+                    appendUnique(first)
+                    continue
+                }
+                if let phone, !phone.isEmpty {
+                    appendUnique(phone)
+                    continue
+                }
+            }
+
+            // 2. Match a message sender already present in this conversation
+            if let senderMsg = threadMessages.first(where: { $0.senderId == pid && !$0.isFromMe }) {
+                let resolved = resolvedSenderName(for: senderMsg)
+                if !resolved.isEmpty && resolved != "Unknown" {
+                    appendUnique(resolved)
+                    continue
+                }
+            }
+
+            // 3. Match Google Contacts by participantId or phone digits
+            if let gc = googleContacts.first(where: { c in
+                if let cpid = c.participantId, !cpid.isEmpty, cpid == pid { return true }
+                if looksLikePhone && !pidDigits.isEmpty {
+                    let cDigits = PhoneNormalizer.digitsOnly(c.phoneNumber)
+                    return !cDigits.isEmpty && cDigits == pidDigits
+                }
+                return false
+            }) {
+                let macName = ContactsService.shared.resolvedName(forPhone: gc.phoneNumber, fallback: "")
+                if !macName.isEmpty {
+                    appendUnique(macName)
+                    continue
+                }
+                let gName = gc.name.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !gName.isEmpty {
+                    appendUnique(gName)
+                    continue
+                }
+            }
+
+            // 4. In a 1:1 thread, any non-self reactor is the other party
+            if !conversation.isGroupChat {
+                let convName = resolvedConversationName(conversation)
+                if !convName.isEmpty && convName != "Unknown" {
+                    appendUnique(convName)
+                    continue
+                }
+            }
+
+            // 5. Phone number lookup or safe fallback (never expose raw internal numeric participant IDs)
+            if looksLikePhone {
+                let macName = ContactsService.shared.resolvedName(forPhone: pid, fallback: pid)
+                appendUnique(macName)
+            } else {
+                appendUnique("Someone")
+            }
+        }
+
+        if includesMe {
+            names.insert("You", at: 0)
+        }
+        return names.isEmpty ? ["Someone"] : names
+    }
+
+    public func reactionTooltipSummary(for reactions: [Reaction], in conversation: Conversation) -> String {
+        reactions.map { r in
+            let people = resolvedReactorNames(for: r, in: conversation).joined(separator: ", ")
+            return "\(r.emoji) \(people)"
+        }.joined(separator: "\n")
+    }
+
     /// Returns true if the message sender is saved in macOS Contacts or Google Contacts
     /// (excluding unknown raw phone numbers and marketing short codes).
     public func isKnownContact(for message: Message, in conversation: Conversation) -> Bool {
@@ -438,6 +572,9 @@ public final class AppState {
         sseTask?.cancel()
         prewarmTask?.cancel()
         prewarmTask = nil
+        for (_, t) in phoneRefreshTasks { t.cancel() }
+        phoneRefreshTasks.removeAll()
+        lastPhoneRefreshAt.removeAll()
         appActivatedReadTask?.cancel()
         appActivatedReadTask = nil
         syncPowerTaskGen &+= 1
@@ -575,6 +712,9 @@ public final class AppState {
         accountGeneration &+= 1
         prewarmTask?.cancel()
         prewarmTask = nil
+        for (_, t) in phoneRefreshTasks { t.cancel() }
+        phoneRefreshTasks.removeAll()
+        lastPhoneRefreshAt.removeAll()
         appActivatedReadTask?.cancel()
         appActivatedReadTask = nil
         manuallyMarkedUnreadIds.removeAll()
@@ -673,6 +813,10 @@ public final class AppState {
                 }
                 if !wasPaired && st.paired {
                     PresenceMonitor.shared.reapply()
+                }
+                if prevState != .connected && st.state == .connected,
+                   let sel = selectedConversationId {
+                    revalidateConversationFromPhone(sel, force: true)
                 }
                 if st.state == .authExpired {
                     showPairingSheet = true
@@ -805,12 +949,29 @@ public final class AppState {
                 }
             }
 
+        case "messages_synced":
+            guard !isUnpairing, status.state != .unpaired, status.state != .pairing else { break }
+            if let convId = event.conversationId, !convId.isEmpty {
+                if convId == selectedConversationId || messagesByConversation[convId] != nil {
+                    Task {
+                        await loadMessages(for: convId, refresh: false)
+                    }
+                }
+            }
+
         case "sync_complete", "sse_reconnected":
             guard !isUnpairing, status.state != .unpaired, status.state != .pairing else { break }
+            // Drop cached arrays for non-selected threads so prewarm & future clicks read fresh SQLite data
+            if let sel = selectedConversationId, let existingSel = messagesByConversation[sel] {
+                messagesByConversation = [sel: existingSel]
+            } else {
+                messagesByConversation = [:]
+            }
             Task {
                 await refreshConversationsAndContacts()
                 if let sel = selectedConversationId {
                     await loadMessages(for: sel, refresh: false)
+                    revalidateConversationFromPhone(sel, force: event.type == "sse_reconnected")
                 }
             }
 
@@ -863,9 +1024,11 @@ public final class AppState {
                 // Restore conversation without silently clearing unread badges on launch
                 selectedConversationId = restored
                 await loadMessages(for: restored, refresh: false)
+                revalidateConversationFromPhone(restored, force: false)
             }
         } else if let sel = selectedConversationId {
             await loadMessages(for: sel, refresh: false)
+            revalidateConversationFromPhone(sel, force: false)
         }
         guard gen == accountGeneration else { return }
         updateDockBadge(unreadMessageCount)
@@ -1065,6 +1228,41 @@ public final class AppState {
             await loadMessages(for: id, refresh: false)
             if conversations.first(where: { $0.id == id })?.unread == true {
                 await markConversationRead(id)
+            }
+            revalidateConversationFromPhone(id, force: false)
+        }
+    }
+
+    /// Reconciles a conversation's recent messages directly against the paired phone in the background
+    /// (stale-while-revalidate) so missed live pushes or late MMS downloads self-heal immediately.
+    public func revalidateConversationFromPhone(_ conversationId: String, force: Bool = false) {
+        guard !conversationId.isEmpty, api != nil, status.connected, status.state == .connected else { return }
+        let hasLocalGap: Bool = {
+            guard let conv = conversations.first(where: { $0.id == conversationId }) else { return false }
+            let loaded = messagesByConversation[conversationId] ?? []
+            if let lastId = conv.lastMessageId, !lastId.isEmpty, !loaded.contains(where: { $0.id == lastId }) {
+                return true
+            }
+            if conv.lastMessageTimestamp > 0 {
+                let latestLoadedTS = loaded.filter { !$0.isSystem }.map(\.timestamp).max() ?? 0
+                if conv.lastMessageTimestamp > latestLoadedTS + 1000 {
+                    return true
+                }
+            }
+            return false
+        }()
+        let minInterval: TimeInterval = hasLocalGap ? 3 : 15
+        if !force, let last = lastPhoneRefreshAt[conversationId], Date().timeIntervalSince(last) < minInterval {
+            return
+        }
+        lastPhoneRefreshAt[conversationId] = Date()
+        phoneRefreshTasks[conversationId]?.cancel()
+        let gen = accountGeneration
+        phoneRefreshTasks[conversationId] = Task { [weak self] in
+            guard let self else { return }
+            await self.loadMessages(for: conversationId, refresh: true)
+            if self.accountGeneration == gen {
+                self.phoneRefreshTasks.removeValue(forKey: conversationId)
             }
         }
     }

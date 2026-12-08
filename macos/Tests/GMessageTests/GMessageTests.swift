@@ -904,4 +904,61 @@ struct GMessageTests {
         #expect(state.conversations.first(where: { $0.id == "c-alex" })?.unread == false)
         #expect(state.conversations.first(where: { $0.id == "c-alex" })?.unreadCount == 0)
     }
+
+    @Test("Reaction hover attribution resolves You, group participants, sender fallback, 1:1 fallback, and hides raw IDs")
+    @MainActor
+    func reactionAttributionResolvesParticipantsAndTooltipSummary() {
+        let state = AppState()
+        let groupConv = Conversation(
+            id: "c-fam", name: "Family", previewText: "Sounds grand", lastMessageId: "m1",
+            lastMessageTimestamp: 1_700_000_200_000, unread: false, unreadCount: 0,
+            isGroupChat: true, isRcs: false, isArchived: false, isSpam: false,
+            isPinned: false, isMuted: false, readOnly: false, avatarHexColor: nil,
+            groupAvatarUrl: nil, defaultOutgoingId: "p-me", simNumber: nil,
+            participants: [
+                Participant(id: "p-me", firstName: "Matt", fullName: "Matt Meyers", phoneNumber: "+14155550000", formattedNumber: nil, avatarHexColor: nil, contactId: nil, isMe: true),
+                Participant(id: "p-mike", firstName: "Mike", fullName: "Mike Meyers", phoneNumber: "+14155551111", formattedNumber: nil, avatarHexColor: nil, contactId: nil, isMe: false),
+                Participant(id: "p-wifey", firstName: "Wifey", fullName: "Wifey", phoneNumber: "+14155552222", formattedNumber: nil, avatarHexColor: nil, contactId: nil, isMe: false)
+            ],
+            draft: nil
+        )
+        let dmConv = Conversation(
+            id: "c-dm", name: "Alex Chen", previewText: "Hi", lastMessageId: "m2",
+            lastMessageTimestamp: 1_700_000_100_000, unread: false, unreadCount: 0,
+            isGroupChat: false, isRcs: true, isArchived: false, isSpam: false,
+            isPinned: false, isMuted: false, readOnly: false, avatarHexColor: nil,
+            groupAvatarUrl: nil, defaultOutgoingId: "p-me", simNumber: nil,
+            participants: [
+                Participant(id: "p-me", firstName: "Matt", fullName: "Matt Meyers", phoneNumber: "+14155550000", formattedNumber: nil, avatarHexColor: nil, contactId: nil, isMe: true)
+            ],
+            draft: nil
+        )
+        state.conversations = [groupConv, dmConv]
+        // Message sender fallback for a participant missing from conversation.participants
+        state.messagesByConversation["c-fam"] = [
+            Message(
+                id: "m-missy", tmpId: nil, conversationId: "c-fam",
+                senderId: "p-missy", senderName: "Missy Miller", senderNumber: "+14155553333",
+                isFromMe: false, timestamp: 1_700_000_150_000, text: "Hi",
+                subject: nil, status: "incoming", statusText: nil, isRcs: false,
+                isSystem: false, attachments: nil, reactions: nil, replyTo: nil,
+                linkPreview: nil, otpCode: nil
+            )
+        ]
+
+        let qReaction = Reaction(emoji: "❓", participantIds: ["p-mike"])
+        #expect(state.resolvedReactorNames(for: qReaction, in: groupConv) == ["Mike Meyers"])
+
+        let multiReaction = Reaction(emoji: "❤️", participantIds: ["p-wifey", "p-me", "p-missy", "p-wifey"])
+        #expect(state.resolvedReactorNames(for: multiReaction, in: groupConv) == ["You", "Wifey", "Missy Miller"])
+
+        let unknownGroupReaction = Reaction(emoji: "👍", participantIds: ["987654"])
+        #expect(state.resolvedReactorNames(for: unknownGroupReaction, in: groupConv) == ["Someone"])
+
+        let dmReaction = Reaction(emoji: "😂", participantIds: ["999"])
+        #expect(state.resolvedReactorNames(for: dmReaction, in: dmConv) == ["Alex Chen"])
+
+        let summary = state.reactionTooltipSummary(for: [qReaction, multiReaction], in: groupConv)
+        #expect(summary == "❓ Mike Meyers\n❤️ You, Wifey, Missy Miller")
+    }
 }

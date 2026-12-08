@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -55,6 +56,7 @@ type Engine struct {
 	inFlightSends      map[string]string
 	liveRecentMsgs     map[string]time.Time
 	liveRecentConvs    map[string]time.Time
+	reconcilePending   map[string]time.Time
 	pendingMarkRead    map[string]string // convID -> messageID to mark read on next connected sync
 	activePairing      *protocol.PairingStatus
 	pairingCancel      context.CancelFunc
@@ -97,6 +99,7 @@ func New(st *store.Store, logger zerolog.Logger) *Engine {
 		inFlightSends:      make(map[string]string),
 		liveRecentMsgs:     make(map[string]time.Time),
 		liveRecentConvs:    make(map[string]time.Time),
+		reconcilePending:   make(map[string]time.Time),
 		pendingMarkRead:    make(map[string]string),
 		draftSeq:           make(map[string]uint64),
 		subscribers:        make(map[chan protocol.Event]struct{}),
@@ -355,6 +358,7 @@ func (e *Engine) resetAccountStateLocked() {
 	e.inFlightSends = make(map[string]string)
 	e.liveRecentMsgs = make(map[string]time.Time)
 	e.liveRecentConvs = make(map[string]time.Time)
+	e.reconcilePending = make(map[string]time.Time)
 	e.pendingMarkRead = make(map[string]string)
 	e.draftSeq = make(map[string]uint64)
 }
@@ -1850,8 +1854,10 @@ func (e *Engine) handleEventWithClient(src *libgm.Client, rawEvt any) {
 			return
 		}
 		e.recordLiveConversation(conv.ID)
+		var hasGap bool
 		if !e.store.RunIfEpoch(convEpoch, func() {
 			_ = e.store.UpsertConversation(conv)
+			hasGap = e.store.ConversationHasSyncGap(conv)
 		}) {
 			return
 		}
@@ -1862,6 +1868,9 @@ func (e *Engine) handleEventWithClient(src *libgm.Client, rawEvt any) {
 			Conversation:   &conv,
 		})
 		e.broadcastStatus()
+		if hasGap {
+			e.scheduleConversationReconcile(src, conv.ID, 600*time.Millisecond, true)
+		}
 
 	case *libgm.WrappedMessage:
 		msgEpoch := e.store.Epoch()
@@ -1889,16 +1898,22 @@ func (e *Engine) handleEventWithClient(src *libgm.Client, rawEvt any) {
 			}
 			return
 		}
+		isDownloading := isIncomingDownloadingStatus(rawStatus)
 		var (
-			conv         *protocol.Conversation
-			msg          protocol.Message
-			isNew        bool
-			upsertErr    error
-			updatedConv  *protocol.Conversation
+			conv                *protocol.Conversation
+			msg                 protocol.Message
+			isNew               bool
+			becameVisible       bool
+			nowEmptyPlaceholder bool
+			upsertErr           error
+			updatedConv         *protocol.Conversation
 		)
 		if !e.store.RunIfEpoch(msgEpoch, func() {
 			conv, _ = e.store.GetConversation(evt.Message.GetConversationID())
 			msg = e.convertMessage(evt.Message, conv)
+			nowEmptyPlaceholder = isEmptyIncomingMessage(msg)
+			prevMsg, _ := e.store.GetMessage(msg.ID)
+			wasEmptyPlaceholder := prevMsg != nil && isEmptyIncomingMessage(*prevMsg)
 			e.recordLiveMessage(msg.ID)
 			if msg.ConversationID != "" {
 				e.recordLiveConversation(msg.ConversationID)
@@ -1907,15 +1922,16 @@ func (e *Engine) handleEventWithClient(src *libgm.Client, rawEvt any) {
 			if upsertErr != nil {
 				return
 			}
-			// Keep conversation preview & timestamp up-to-date immediately
-			if conv != nil && !msg.IsSystem && msg.Timestamp >= conv.LastMessageTimestamp {
+			becameVisible = wasEmptyPlaceholder && !nowEmptyPlaceholder
+			// Keep conversation preview & timestamp up-to-date immediately (skip empty downloading MMS stubs)
+			if conv != nil && !msg.IsSystem && !nowEmptyPlaceholder && !isDownloading && msg.Timestamp >= conv.LastMessageTimestamp {
 				alreadyCounted := conv.LastMessageID == msg.ID
 				conv.LastMessageID = msg.ID
 				conv.LastMessageTimestamp = msg.Timestamp
 				if preview := formatMessagePreview(msg); preview != "" {
 					conv.PreviewText = preview
 				}
-				if isNew && !alreadyCounted && !msg.IsFromMe && !evt.IsOld {
+				if (isNew || becameVisible) && !alreadyCounted && !msg.IsFromMe && !evt.IsOld {
 					conv.Unread = true
 					conv.UnreadCount++
 				}
@@ -1939,9 +1955,15 @@ func (e *Engine) handleEventWithClient(src *libgm.Client, rawEvt any) {
 			})
 		}
 
-		// Only trigger desktop notification for genuinely new, non-old, incoming messages from the last 5 minutes
+		if (isDownloading || nowEmptyPlaceholder) && msg.ConversationID != "" {
+			// MMS messages in group chats often arrive first as empty INCOMING_AUTO_DOWNLOADING stubs;
+			// reconcile from the phone shortly afterward in case Android omits the post-download push.
+			e.scheduleConversationReconcile(src, msg.ConversationID, 3*time.Second, true)
+		}
+
+		// Only trigger desktop notification for genuinely new, visible, non-old, incoming messages from the last 5 minutes
 		isRecent := time.Since(time.UnixMilli(msg.Timestamp)) < 5*time.Minute
-		notify := isNew && !evt.IsOld && !msg.IsFromMe && !msg.IsSystem && isRecent
+		notify := (isNew || becameVisible) && !nowEmptyPlaceholder && !isDownloading && !evt.IsOld && !msg.IsFromMe && !msg.IsSystem && isRecent
 
 		e.broadcast(protocol.Event{
 			Type:           "message",
@@ -2158,6 +2180,7 @@ func (e *Engine) FullSync(ctx context.Context) error {
 		defer stop()
 	}
 
+	var inboxSynced bool
 	e.broadcastStatus()
 	defer func() {
 		e.mu.Lock()
@@ -2168,7 +2191,7 @@ func (e *Engine) FullSync(ctx context.Context) error {
 			e.fullSyncSessionCtx = nil
 		}
 		clientAlive := e.client == c && !e.paused
-		active := clientAlive && syncCtx.Err() == nil
+		active := clientAlive && (syncCtx.Err() == nil || inboxSynced)
 		if active {
 			e.lastSyncAt = protocol.NowMs()
 		}
@@ -2199,7 +2222,13 @@ func (e *Engine) FullSync(ctx context.Context) error {
 	if !e.isClientActive(c, syncCtx) {
 		return nil
 	}
-	var topConvIDs []string
+	inboxSynced = true
+	type backfillCandidate struct {
+		id     string
+		lastTS int64
+		hasGap bool
+	}
+	var candidates []backfillCandidate
 	seenConvIDs := make(map[string]bool)
 	var minUnpinnedInboxTS int64
 	for _, rc := range inboxResp.GetConversations() {
@@ -2218,13 +2247,19 @@ func (e *Engine) FullSync(ctx context.Context) error {
 			continue
 		}
 		conv := e.mergeExistingConversation(convertConversation(rc))
+		var hasGap bool
 		if !e.store.RunIfEpoch(syncEpoch, func() {
 			_ = e.store.UpsertConversation(conv)
+			hasGap = e.store.ConversationHasSyncGap(conv)
 		}) {
 			return nil
 		}
 		seenConvIDs[conv.ID] = true
-		topConvIDs = append(topConvIDs, conv.ID)
+		candidates = append(candidates, backfillCandidate{
+			id:     conv.ID,
+			lastTS: conv.LastMessageTimestamp,
+			hasGap: hasGap,
+		})
 		// Only compute the pruning floor across UNPINNED threads so an old pinned chat never wipes threads #76+
 		if !conv.IsPinned && conv.LastMessageTimestamp > 0 && (minUnpinnedInboxTS == 0 || conv.LastMessageTimestamp < minUnpinnedInboxTS) {
 			minUnpinnedInboxTS = conv.LastMessageTimestamp
@@ -2271,7 +2306,7 @@ func (e *Engine) FullSync(ctx context.Context) error {
 
 	// Prune local inbox threads within the synced unpinned window that Android deleted (e.g. auto-deleted OTPs),
 	// protecting any brand-new/active conversations that arrived live or have in-flight sends while FullSync was in flight.
-	if archiveSynced && minUnpinnedInboxTS > 0 && len(topConvIDs) > 0 {
+	if archiveSynced && minUnpinnedInboxTS > 0 && len(candidates) > 0 {
 		for _, liveID := range e.liveConversationsSince(syncStartedAt.Add(-5 * time.Second)) {
 			seenConvIDs[liveID] = true
 		}
@@ -2315,13 +2350,38 @@ func (e *Engine) FullSync(ctx context.Context) error {
 	}
 	go e.syncContacts(contactCtx, c)
 
-	// 4. Backfill recent messages for the top 20 inbox conversations so FTS5 search & thread switching are instant
-	limit := min(len(topConvIDs), 20)
-	for i := 0; i < limit; i++ {
-		if !e.isClientActive(c, syncCtx) {
-			break
+	// 4. Backfill recent messages prioritizing threads with detected sync gaps first,
+	// then most recently active conversations (sorted by LastMessageTimestamp DESC, not pinned-first).
+	sort.SliceStable(candidates, func(i, j int) bool {
+		if candidates[i].hasGap != candidates[j].hasGap {
+			return candidates[i].hasGap
 		}
-		_, _ = e.FetchMessagesFromPhone(syncCtx, topConvIDs[i], 35)
+		return candidates[i].lastTS > candidates[j].lastTS
+	})
+	limit := min(len(candidates), 25)
+	if limit > 0 {
+		workCh := make(chan string, limit)
+		for i := 0; i < limit; i++ {
+			workCh <- candidates[i].id
+		}
+		close(workCh)
+		workers := min(2, limit)
+		var wg sync.WaitGroup
+		wg.Add(workers)
+		for w := 0; w < workers; w++ {
+			go func() {
+				defer wg.Done()
+				for convID := range workCh {
+					if !e.isClientActive(c, syncCtx) {
+						return
+					}
+					perConvCtx, perConvCancel := context.WithTimeout(syncCtx, 12*time.Second)
+					_, _ = e.FetchMessagesFromPhone(perConvCtx, convID, 40)
+					perConvCancel()
+				}
+			}()
+		}
+		wg.Wait()
 	}
 
 	return nil
@@ -2419,6 +2479,7 @@ func (e *Engine) FetchMessagesPageFromPhone(ctx context.Context, convID string, 
 	rawMsgs := resp.GetMessages()
 	fetchedIDs := make(map[string]bool, len(rawMsgs))
 	var minFetchedTS int64
+	changed := false
 	for i := len(rawMsgs) - 1; i >= 0; i-- {
 		if !e.isClientActive(c, ctx) || e.currentAccountGen() != fetchAccountGen {
 			return e.store.ListMessages(convID, int(count), beforeTS, beforeID)
@@ -2431,16 +2492,25 @@ func (e *Engine) FetchMessagesPageFromPhone(ctx context.Context, convID string, 
 				}) {
 					return e.store.ListMessages(convID, int(count), beforeTS, beforeID)
 				}
+				changed = true
 				e.broadcast(protocol.Event{Type: "message_deleted", Timestamp: protocol.NowMs(), ConversationID: convID, MessageID: id})
 			}
 			continue
 		}
 		var msg protocol.Message
+		var msgChanged bool
 		if !e.store.RunIfEpoch(fetchEpoch, func() {
 			msg = e.convertMessage(rm, conv)
-			_, _ = e.store.UpsertMessage(msg)
+			prev, _ := e.store.GetMessage(msg.ID)
+			isNew, err := e.store.UpsertMessage(msg)
+			if err == nil && (isNew || prev == nil || messageMateriallyChanged(*prev, msg)) {
+				msgChanged = true
+			}
 		}) {
 			return e.store.ListMessages(convID, int(count), beforeTS, beforeID)
+		}
+		if msgChanged {
+			changed = true
 		}
 		fetchedIDs[msg.ID] = true
 		if msg.Timestamp > 0 && (minFetchedTS == 0 || msg.Timestamp < minFetchedTS) {
@@ -2481,18 +2551,126 @@ func (e *Engine) FetchMessagesPageFromPhone(ctx context.Context, convID string, 
 			return e.store.ListMessages(convID, int(count), beforeTS, beforeID)
 		}
 		if shouldPrune && pruneErr == nil {
+			if len(pruned) > 0 {
+				changed = true
+			}
 			for _, id := range pruned {
 				e.broadcast(protocol.Event{Type: "message_deleted", Timestamp: protocol.NowMs(), ConversationID: convID, MessageID: id})
 			}
 		}
 		if staleErr == nil {
+			if len(stale) > 0 {
+				changed = true
+			}
 			for i := range stale {
 				m := stale[i]
 				e.broadcast(protocol.Event{Type: "message", Timestamp: protocol.NowMs(), ConversationID: convID, Message: &m})
 			}
 		}
+		if changed {
+			e.broadcast(protocol.Event{Type: "messages_synced", Timestamp: protocol.NowMs(), ConversationID: convID})
+		}
 	}
 	return e.store.ListMessages(convID, int(count), beforeTS, beforeID)
+}
+
+func (e *Engine) scheduleConversationReconcile(src *libgm.Client, convID string, delay time.Duration, onlyIfGap bool) {
+	if convID == "" {
+		return
+	}
+	e.mu.Lock()
+	c := e.client
+	clientCtx := e.clientCtx
+	if e.paused || c == nil || clientCtx == nil || (src != nil && c != src) {
+		e.mu.Unlock()
+		return
+	}
+	minInterval := max(delay, 3*time.Second)
+	if last, ok := e.reconcilePending[convID]; ok && time.Since(last) < minInterval {
+		e.mu.Unlock()
+		return
+	}
+	e.reconcilePending[convID] = time.Now()
+	if len(e.reconcilePending) > 256 {
+		cutoff := time.Now().Add(-1 * time.Minute)
+		for k, ts := range e.reconcilePending {
+			if ts.Before(cutoff) {
+				delete(e.reconcilePending, k)
+			}
+		}
+	}
+	e.mu.Unlock()
+
+	go func() {
+		if delay > 0 {
+			timer := time.NewTimer(delay)
+			defer timer.Stop()
+			select {
+			case <-clientCtx.Done():
+				return
+			case <-e.ctx.Done():
+				return
+			case <-timer.C:
+			}
+		}
+		if !e.isClientActive(c, clientCtx) {
+			return
+		}
+		if onlyIfGap {
+			conv, err := e.store.GetConversation(convID)
+			if err == nil && conv != nil && !e.store.ConversationHasSyncGap(*conv) {
+				return
+			}
+		}
+		fetchCtx, cancel := context.WithTimeout(clientCtx, 15*time.Second)
+		_, _ = e.FetchMessagesFromPhone(fetchCtx, convID, 40)
+		cancel()
+
+		// If an MMS is still auto-downloading on Android after the first 3s check, schedule one final 8s follow-up
+		if onlyIfGap && delay < 8*time.Second && e.isClientActive(c, clientCtx) &&
+			e.store.HasRecentEmptyIncomingPlaceholder(convID, protocol.NowMs()-15*60*1000) {
+			e.scheduleConversationReconcile(c, convID, 8*time.Second, true)
+		}
+	}()
+}
+
+func isIncomingDownloadingStatus(st gmproto.MessageStatusType) bool {
+	return st == gmproto.MessageStatusType_INCOMING_AUTO_DOWNLOADING ||
+		st == gmproto.MessageStatusType_INCOMING_RETRYING_AUTO_DOWNLOAD ||
+		st == gmproto.MessageStatusType_INCOMING_AWAITING_AUTO_DOWNLOAD ||
+		st == gmproto.MessageStatusType_INCOMING_MANUAL_DOWNLOADING ||
+		st == gmproto.MessageStatusType_INCOMING_RETRYING_MANUAL_DOWNLOAD ||
+		st == gmproto.MessageStatusType_INCOMING_YET_TO_MANUAL_DOWNLOAD
+}
+
+func isEmptyIncomingMessage(m protocol.Message) bool {
+	return !m.IsFromMe &&
+		!m.IsSystem &&
+		strings.TrimSpace(m.Text) == "" &&
+		strings.TrimSpace(m.Subject) == "" &&
+		len(m.Attachments) == 0 &&
+		m.LinkPreview == nil
+}
+
+func messageMateriallyChanged(prev, next protocol.Message) bool {
+	if prev.Text != next.Text ||
+		prev.Subject != next.Subject ||
+		prev.Status != next.Status ||
+		prev.StatusText != next.StatusText ||
+		prev.Timestamp != next.Timestamp ||
+		len(prev.Attachments) != len(next.Attachments) ||
+		len(prev.Reactions) != len(next.Reactions) ||
+		(prev.LinkPreview == nil) != (next.LinkPreview == nil) {
+		return true
+	}
+	if len(prev.Reactions) > 0 {
+		pb, _ := json.Marshal(prev.Reactions)
+		nb, _ := json.Marshal(next.Reactions)
+		if string(pb) != string(nb) {
+			return true
+		}
+	}
+	return false
 }
 
 func (e *Engine) periodicSyncWorker() {
@@ -2509,7 +2687,7 @@ func (e *Engine) periodicSyncWorker() {
 			connected := e.state == protocol.StateConnected && e.client != nil
 			e.mu.RUnlock()
 			if connected {
-				ctx, cancel := context.WithTimeout(e.ctx, 30*time.Second)
+				ctx, cancel := context.WithTimeout(e.ctx, 90*time.Second)
 				_ = e.FullSync(ctx)
 				cancel()
 			}

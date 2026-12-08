@@ -857,3 +857,43 @@ func TestSecurityCacheKeysOfflineGuardsAndDeletePreview(t *testing.T) {
 		t.Fatalf("expected mark_unread to clear pendingMarkRead")
 	}
 }
+
+func TestSyncHelpersAndReactionChangeDetection(t *testing.T) {
+	if !isIncomingDownloadingStatus(gmproto.MessageStatusType_INCOMING_AUTO_DOWNLOADING) {
+		t.Fatalf("expected INCOMING_AUTO_DOWNLOADING to be recognized as downloading")
+	}
+	if isIncomingDownloadingStatus(gmproto.MessageStatusType_INCOMING_COMPLETE) {
+		t.Fatalf("expected INCOMING_COMPLETE not to be treated as downloading")
+	}
+	emptyMMS := protocol.Message{
+		ID:             "m-empty",
+		ConversationID: "c-1",
+		IsFromMe:       false,
+		Text:           "   ",
+		Status:         "incoming",
+	}
+	if !isEmptyIncomingMessage(emptyMMS) {
+		t.Fatalf("expected whitespace-only incoming message without media to be empty placeholder")
+	}
+	filledMMS := emptyMMS
+	filledMMS.Text = "That was my understanding too."
+	if isEmptyIncomingMessage(filledMMS) {
+		t.Fatalf("expected message with text not to be empty placeholder")
+	}
+	if !messageMateriallyChanged(emptyMMS, filledMMS) {
+		t.Fatalf("expected empty -> text update to be detected as material change")
+	}
+	if messageMateriallyChanged(filledMMS, filledMMS) {
+		t.Fatalf("expected identical messages not to report material change")
+	}
+	withReaction := filledMMS
+	withReaction.Reactions = []protocol.Reaction{{Emoji: "❓", ParticipantIDs: []string{"p-mike"}}}
+	if !messageMateriallyChanged(filledMMS, withReaction) {
+		t.Fatalf("expected new reaction to be detected as material change")
+	}
+	switchedReactor := filledMMS
+	switchedReactor.Reactions = []protocol.Reaction{{Emoji: "❓", ParticipantIDs: []string{"p-wifey"}}}
+	if !messageMateriallyChanged(withReaction, switchedReactor) {
+		t.Fatalf("expected changed reaction participants to be detected as material change")
+	}
+}

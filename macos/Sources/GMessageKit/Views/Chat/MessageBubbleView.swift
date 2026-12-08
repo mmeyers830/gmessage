@@ -10,10 +10,13 @@ public struct MessageBubbleView: View {
     public let connectBottom: Bool
     public let isLastFromMe: Bool
     public let state: AppState
+    public var onReactionHoverChange: ((Bool) -> Void)?
 
     @Environment(\.colorScheme) private var colorScheme
     @Bindable private var linkPreviewService = LinkPreviewService.shared
     @State private var isHovered = false
+    @State private var isHoveringReactions = false
+    @State private var hoveredReactionEmoji: String?
     @State private var showReactionPopover = false
 
     private var detectedURL: URL? {
@@ -633,6 +636,12 @@ public struct MessageBubbleView: View {
         let isSingleBadge = reactions.count == 1 && totalCount == 1
         let pillBg = colorScheme == .dark ? Color(white: 0.16) : Color.white
         let anyMine = reactions.contains(where: { !Set($0.participantIds).isDisjoint(with: myIds) })
+        let tooltipSummary = state.reactionTooltipSummary(for: reactions, in: conversation)
+        let tooltipAlignment: Alignment = {
+            if message.isFromMe { return .bottomTrailing }
+            let isShortIncoming = message.text.count < 24 && visualMediaAttachments.isEmpty && message.linkPreview == nil
+            return isShortIncoming ? .bottomLeading : .bottomTrailing
+        }()
 
         return HStack(spacing: 3) {
             ForEach(reactions) { r in
@@ -650,6 +659,13 @@ public struct MessageBubbleView: View {
                     }
                 }
                 .buttonStyle(.plain)
+                .onHover { hovering in
+                    if hovering {
+                        hoveredReactionEmoji = r.emoji
+                    } else if hoveredReactionEmoji == r.emoji {
+                        hoveredReactionEmoji = nil
+                    }
+                }
             }
         }
         .padding(.horizontal, isSingleBadge ? 4.5 : 6.5)
@@ -660,6 +676,65 @@ public struct MessageBubbleView: View {
             Capsule().strokeBorder(Color(nsColor: .textBackgroundColor), lineWidth: 2)
         )
         .shadow(color: .black.opacity(colorScheme == .dark ? 0.45 : 0.14), radius: 3, y: 1)
+        .onHover { hovering in
+            isHoveringReactions = hovering
+            if !hovering {
+                hoveredReactionEmoji = nil
+            }
+            onReactionHoverChange?(hovering)
+        }
+        .overlay(alignment: tooltipAlignment) {
+            if isHoveringReactions {
+                reactionTooltipCard(reactions)
+                    .offset(y: -26)
+                    .transition(.opacity.combined(with: .scale(scale: 0.96, anchor: .bottom)))
+            }
+        }
+        .animation(.easeOut(duration: 0.12), value: isHoveringReactions)
+        .help(tooltipSummary)
+    }
+
+    private func reactionTooltipCard(_ reactions: [Reaction]) -> some View {
+        let displayReactions: [Reaction] = {
+            if let emoji = hoveredReactionEmoji,
+               let match = reactions.first(where: { $0.emoji == emoji }) {
+                return [match]
+            }
+            return reactions
+        }()
+
+        return VStack(alignment: .leading, spacing: 4) {
+            ForEach(displayReactions) { r in
+                let names = state.resolvedReactorNames(for: r, in: conversation)
+                HStack(alignment: .top, spacing: 6) {
+                    Text(r.emoji)
+                        .font(.system(size: 12))
+                    if names.count <= 2 {
+                        Text(names.joined(separator: ", "))
+                            .font(.system(size: 11.5, weight: .medium))
+                            .foregroundStyle(.primary)
+                    } else {
+                        VStack(alignment: .leading, spacing: 1.5) {
+                            ForEach(names, id: \.self) { name in
+                                Text(name)
+                                    .font(.system(size: 11.5, weight: .medium))
+                                    .foregroundStyle(.primary)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        .padding(.horizontal, 9)
+        .padding(.vertical, 6)
+        .fixedSize()
+        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .strokeBorder(Color.primary.opacity(0.14), lineWidth: 0.75)
+        )
+        .shadow(color: .black.opacity(colorScheme == .dark ? 0.5 : 0.16), radius: 6, y: 2)
+        .allowsHitTesting(false)
     }
 
     private var hoverActions: some View {

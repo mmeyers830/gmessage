@@ -131,6 +131,7 @@ private struct ConversationTimelineView: View {
     @State private var lastSeenMessageId: String?
     @State private var hasSettledInitialScroll = false
     @State private var isLoadingOlder = false
+    @State private var hoveredReactionMessageId: String?
 
     private var messages: [Message] {
         (state.messagesByConversation[conversation.id] ?? []).filter { msg in
@@ -225,9 +226,17 @@ private struct ConversationTimelineView: View {
                             connectTop: sameSenderAsPrev,
                             connectBottom: sameSenderAsNext,
                             isLastFromMe: msg.id == lastOutgoingId,
-                            state: state
+                            state: state,
+                            onReactionHoverChange: { hovering in
+                                if hovering {
+                                    hoveredReactionMessageId = msg.id
+                                } else if hoveredReactionMessageId == msg.id {
+                                    hoveredReactionMessageId = nil
+                                }
+                            }
                         )
                         .id(msg.id)
+                        .zIndex(hoveredReactionMessageId == msg.id ? 20 : 0)
                         .padding(.top, sameSenderAsPrev ? 1 : 7)
                     }
 

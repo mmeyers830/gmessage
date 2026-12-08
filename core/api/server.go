@@ -267,7 +267,13 @@ func (s *Server) handleListMessages(w http.ResponseWriter, r *http.Request) {
 		msgs, err = s.engine.FetchMessagesFromPhone(r.Context(), id, int64(limit))
 	} else {
 		msgs, err = s.engine.Store().ListMessages(id, limit, before, beforeID)
-		if err == nil && before == 0 && (len(msgs) == 0 || !s.engine.Store().IsConversationHistorySynced(id)) {
+		needsFetch := len(msgs) == 0 || !s.engine.Store().IsConversationHistorySynced(id)
+		if err == nil && before == 0 && !needsFetch {
+			if conv, cerr := s.engine.Store().GetConversation(id); cerr == nil && conv != nil {
+				needsFetch = s.engine.Store().ConversationHasSyncGap(*conv)
+			}
+		}
+		if err == nil && before == 0 && needsFetch {
 			msgs, err = s.engine.FetchMessagesFromPhone(r.Context(), id, int64(limit))
 		} else if err == nil && before > 0 && beforeID != "" && len(msgs) < limit/2 {
 			// Pull older page directly from the paired phone when local SQLite runs out
