@@ -1,3 +1,4 @@
+import AppKit
 import SwiftUI
 import UniformTypeIdentifiers
 
@@ -23,6 +24,11 @@ public struct ChatDetailView: View {
             ComposerView(state: state, conversation: conversation)
                 .id(conversation.id)
         }
+        .background(
+            ChatDetailInteractionObserver {
+                state.handleExplicitChatInteraction(for: conversation.id)
+            }
+        )
         .overlay {
             if isDropTargeted {
                 ZStack {
@@ -50,6 +56,67 @@ public struct ChatDetailView: View {
                 }
             }
             return true
+        }
+    }
+}
+
+/// Passive mouse-up observer scoped to `ChatDetailView` so clicking anywhere inside the
+/// message timeline or composer marks the active conversation read without intercepting
+/// text selection, drags, links, or context menus.
+private struct ChatDetailInteractionObserver: NSViewRepresentable {
+    let onInteract: () -> Void
+
+    func makeNSView(context: Context) -> ObserverView {
+        let view = ObserverView()
+        view.onInteract = onInteract
+        return view
+    }
+
+    func updateNSView(_ nsView: ObserverView, context: Context) {
+        nsView.onInteract = onInteract
+    }
+
+    final class ObserverView: NSView {
+        var onInteract: (() -> Void)?
+        private var monitor: Any?
+
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            if window != nil {
+                installIfNeeded()
+            } else {
+                removeMonitor()
+            }
+        }
+
+        deinit {
+            if let monitor {
+                NSEvent.removeMonitor(monitor)
+            }
+        }
+
+        private func installIfNeeded() {
+            guard monitor == nil else { return }
+            monitor = NSEvent.addLocalMonitorForEvents(matching: .leftMouseUp) { [weak self] event in
+                guard let self,
+                      let win = event.window,
+                      win === self.window,
+                      win.attachedSheet == nil,
+                      let container = self.superview,
+                      let hit = win.contentView?.hitTest(event.locationInWindow),
+                      hit.isDescendant(of: container) else {
+                    return event
+                }
+                self.onInteract?()
+                return event
+            }
+        }
+
+        private func removeMonitor() {
+            if let monitor {
+                NSEvent.removeMonitor(monitor)
+                self.monitor = nil
+            }
         }
     }
 }
@@ -297,7 +364,7 @@ private struct TypingIndicatorBubble: View {
             .padding(.horizontal, 13)
             .padding(.vertical, 10)
             .background(colorScheme == .dark ? Color(white: 0.22) : Color(red: 0.91, green: 0.91, blue: 0.93), in: Capsule())
-            .help("\(label) is typing…")
+            .help(label.isEmpty ? "Typing…" : "\(label) is typing…")
             Spacer()
         }
         .padding(.horizontal, 16)

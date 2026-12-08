@@ -9,7 +9,12 @@ public struct ConversationRowView: View {
     public let api: APIClient?
     public let onAction: ((String) -> Void)?
 
+    @Environment(\.controlActiveState) private var controlActiveState
     @State private var isHovered = false
+
+    private var isEmphasizedSelection: Bool {
+        isSelected && controlActiveState == .key
+    }
 
     public init(
         conversation: Conversation,
@@ -30,9 +35,12 @@ public struct ConversationRowView: View {
     }
 
     public var body: some View {
+        let primaryColor: Color = isEmphasizedSelection ? .white : .primary
+        let secondaryColor: Color = isEmphasizedSelection ? Color.white.opacity(0.84) : .secondary
+
         HStack(spacing: 8) {
             Circle()
-                .fill(conversation.unread ? Color.accentColor : Color.clear)
+                .fill(conversation.unread ? (isEmphasizedSelection ? Color.white : Color.accentColor) : Color.clear)
                 .frame(width: 8, height: 8)
 
             AvatarView(
@@ -50,13 +58,13 @@ public struct ConversationRowView: View {
                 HStack(spacing: 4) {
                     Text(displayName)
                         .font(.system(size: 13.5, weight: conversation.unread ? .semibold : .medium))
-                        .foregroundStyle(.primary)
+                        .foregroundStyle(primaryColor)
                         .lineLimit(1)
 
                     if conversation.isRcs {
                         Image(systemName: "lock.fill")
                             .font(.system(size: 8.5, weight: .semibold))
-                            .foregroundStyle(.secondary.opacity(0.75))
+                            .foregroundStyle(isEmphasizedSelection ? Color.white.opacity(0.82) : Color.secondary.opacity(0.75))
                             .help("RCS encrypted chat")
                     }
 
@@ -65,20 +73,20 @@ public struct ConversationRowView: View {
                     if conversation.isMuted {
                         Image(systemName: "bell.slash.fill")
                             .font(.system(size: 10))
-                            .foregroundStyle(.secondary)
+                            .foregroundStyle(secondaryColor)
                             .help("Notifications muted")
                     }
 
                     if conversation.isPinned {
                         Image(systemName: "pin.fill")
                             .font(.system(size: 9.5))
-                            .foregroundStyle(.secondary)
+                            .foregroundStyle(secondaryColor)
                     }
 
                     TimelineView(.periodic(from: .now, by: 60)) { context in
                         Text(Self.formatRelativeDate(conversation.lastMessageDate, now: context.date))
                             .font(.system(size: 11))
-                            .foregroundStyle(.secondary)
+                            .foregroundStyle(secondaryColor)
                             .fixedSize()
                     }
                 }
@@ -86,25 +94,27 @@ public struct ConversationRowView: View {
                 HStack(alignment: .top, spacing: 6) {
                     Group {
                         if let typingLabel {
-                            Text("\(typingLabel) is typing…")
+                            Text(typingLabel.isEmpty ? "Typing…" : "\(typingLabel) is typing…")
                                 .font(.system(size: 12, weight: .medium))
-                                .foregroundStyle(Color.accentColor)
-                                .lineLimit(1)
+                                .foregroundStyle(isEmphasizedSelection ? Color.white : Color.accentColor)
+                                .lineLimit(2, reservesSpace: true)
                         } else if let draft, !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                            HStack(spacing: 4) {
-                                Text("Draft:")
-                                    .font(.system(size: 12, weight: .semibold))
-                                    .foregroundStyle(.red)
-                                Text(draft)
-                                    .font(.system(size: 12))
-                                    .foregroundStyle(.secondary)
-                                    .lineLimit(1)
-                            }
+                            let singleLineDraft = draft
+                                .trimmingCharacters(in: .whitespacesAndNewlines)
+                                .replacingOccurrences(of: "\n", with: " ")
+                            let draftPrefix = Text("Draft: ")
+                                .font(.system(size: 12, weight: .medium).italic())
+                                .foregroundColor(isEmphasizedSelection ? Color.white.opacity(0.95) : Color.primary.opacity(0.72))
+                            let draftBody = Text(singleLineDraft)
+                                .font(.system(size: 12))
+                                .foregroundColor(secondaryColor)
+                            (draftPrefix + draftBody)
+                                .lineLimit(2, reservesSpace: true)
                         } else {
                             Text(conversation.previewText.isEmpty ? "No messages yet" : conversation.previewText)
                                 .font(.system(size: 12))
-                                .foregroundStyle(.secondary)
-                                .lineLimit(2)
+                                .foregroundStyle(secondaryColor)
+                                .lineLimit(2, reservesSpace: true)
                         }
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
@@ -118,7 +128,7 @@ public struct ConversationRowView: View {
                                 .foregroundStyle(.white)
                                 .padding(.horizontal, 6)
                                 .padding(.vertical, 1.5)
-                                .background(Color.accentColor, in: Capsule())
+                                .background(isEmphasizedSelection ? Color.white.opacity(0.26) : Color.accentColor, in: Capsule())
                                 .fixedSize()
                         }
 
@@ -157,7 +167,7 @@ public struct ConversationRowView: View {
                             } label: {
                                 Image(systemName: "ellipsis")
                                     .font(.system(size: 12, weight: .semibold))
-                                    .foregroundStyle(.secondary)
+                                    .foregroundStyle(secondaryColor)
                                     .frame(width: 24, height: 18)
                                     .contentShape(Rectangle())
                             }

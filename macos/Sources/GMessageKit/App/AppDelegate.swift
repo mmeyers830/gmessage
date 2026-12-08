@@ -29,7 +29,12 @@ public final class GMessageAppDelegate: NSObject, NSApplicationDelegate {
             await NotificationService.shared.refreshAuthorizationStatus()
             OTPAutoFillService.shared.refreshAccessibilityStatus()
             appState?.syncDockBadge()
+            appState?.handleAppDidBecomeActive()
         }
+    }
+
+    public func applicationDidResignActive(_ notification: Notification) {
+        appState?.handleAppDidResignActive()
     }
 
     public func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {

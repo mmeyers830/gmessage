@@ -829,4 +829,31 @@ func TestSecurityCacheKeysOfflineGuardsAndDeletePreview(t *testing.T) {
 	if c, _ := st.GetConversation("conv-1"); c == nil || c.Draft != "" {
 		t.Fatalf("SetDraft while unpaired mutated SQLite: %+v", c)
 	}
+
+	// Regression: MarkRead while paused/reconnecting queues pendingMarkRead with a non-tmp server message ID
+	eng.setState(protocol.StatePaused, "Paused")
+	tr := true
+	_ = st.SetConversationFlags("conv-1", nil, nil, nil, &tr, nil)
+	if err := eng.MarkRead(context.Background(), protocol.MarkReadRequest{
+		ConversationID: "conv-1",
+	}); err != nil {
+		t.Fatalf("MarkRead while paused: %v", err)
+	}
+	if c, _ := st.GetConversation("conv-1"); c == nil || c.Unread {
+		t.Fatalf("expected conv-1 marked read locally while paused, got %+v", c)
+	}
+	eng.mu.RLock()
+	queuedMsgID := eng.pendingMarkRead["conv-1"]
+	eng.mu.RUnlock()
+	if queuedMsgID != "p2" {
+		t.Fatalf("expected pendingMarkRead[conv-1] == 'p2' (newest non-optimistic server message), got %q", queuedMsgID)
+	}
+	// Mark as unread clears pendingMarkRead
+	_ = eng.UpdateConversation(context.Background(), "conv-1", protocol.UpdateConversationRequest{Action: "mark_unread"})
+	eng.mu.RLock()
+	_, stillQueued := eng.pendingMarkRead["conv-1"]
+	eng.mu.RUnlock()
+	if stillQueued {
+		t.Fatalf("expected mark_unread to clear pendingMarkRead")
+	}
 }

@@ -55,6 +55,7 @@ type Engine struct {
 	inFlightSends      map[string]string
 	liveRecentMsgs     map[string]time.Time
 	liveRecentConvs    map[string]time.Time
+	pendingMarkRead    map[string]string // convID -> messageID to mark read on next connected sync
 	activePairing      *protocol.PairingStatus
 	pairingCancel      context.CancelFunc
 	pairingSession     *libgm.PairingSession
@@ -96,6 +97,7 @@ func New(st *store.Store, logger zerolog.Logger) *Engine {
 		inFlightSends:      make(map[string]string),
 		liveRecentMsgs:     make(map[string]time.Time),
 		liveRecentConvs:    make(map[string]time.Time),
+		pendingMarkRead:    make(map[string]string),
 		draftSeq:           make(map[string]uint64),
 		subscribers:        make(map[chan protocol.Event]struct{}),
 		ctx:                ctx,
@@ -353,6 +355,7 @@ func (e *Engine) resetAccountStateLocked() {
 	e.inFlightSends = make(map[string]string)
 	e.liveRecentMsgs = make(map[string]time.Time)
 	e.liveRecentConvs = make(map[string]time.Time)
+	e.pendingMarkRead = make(map[string]string)
 	e.draftSeq = make(map[string]uint64)
 }
 
@@ -2179,6 +2182,10 @@ func (e *Engine) FullSync(ctx context.Context) error {
 		}
 	}()
 
+	// 0. Flush any queued MarkRead calls from while paused/offline BEFORE listing conversations
+	// so the phone does not overwrite them back to unread during FullSync.
+	e.flushPendingMarkReads(syncCtx, c)
+
 	// 1. Sync Inbox conversations
 	syncStartedAt := time.Now()
 	inboxResp, err := c.ListConversations(syncCtx, &gmproto.ListConversationsRequest{
@@ -3288,35 +3295,118 @@ func (e *Engine) DeleteMessage(ctx context.Context, convID, messageID string) er
 	return nil
 }
 
+func (e *Engine) flushPendingMarkReads(ctx context.Context, c *libgm.Client) {
+	if c == nil || !e.isClientActive(c, ctx) {
+		return
+	}
+	e.mu.Lock()
+	if len(e.pendingMarkRead) == 0 {
+		e.mu.Unlock()
+		return
+	}
+	snapshot := make(map[string]string, len(e.pendingMarkRead))
+	for k, v := range e.pendingMarkRead {
+		snapshot[k] = v
+	}
+	e.mu.Unlock()
+
+	for convID, msgID := range snapshot {
+		if !e.isClientActive(c, ctx) {
+			return
+		}
+		if err := c.MarkRead(ctx, convID, msgID); err == nil {
+			e.mu.Lock()
+			if e.pendingMarkRead[convID] == msgID {
+				delete(e.pendingMarkRead, convID)
+			}
+			e.mu.Unlock()
+		}
+	}
+}
+
 func (e *Engine) MarkRead(ctx context.Context, req protocol.MarkReadRequest) error {
 	if req.ConversationID == "" {
 		return errors.New("conversationId is required")
 	}
+	markEpoch := e.store.Epoch()
+	e.mu.RLock()
+	st := e.state
+	e.mu.RUnlock()
+	if st == protocol.StateUnpaired || st == protocol.StatePairing || st == protocol.StateAuthExpired {
+		return nil
+	}
+
 	f := false
-	_ = e.store.SetConversationFlags(req.ConversationID, nil, nil, nil, &f, nil)
-	if conv, _ := e.store.GetConversation(req.ConversationID); conv != nil {
+	var updatedConv *protocol.Conversation
+	isLocalOptimistic := func(m protocol.Message) bool {
+		return m.ID == "" || (m.TmpID != "" && m.ID == m.TmpID)
+	}
+	if !e.store.RunIfEpoch(markEpoch, func() {
+		_ = e.store.SetConversationFlags(req.ConversationID, nil, nil, nil, &f, nil)
+		if conv, _ := e.store.GetConversation(req.ConversationID); conv != nil {
+			convCopy := *conv
+			updatedConv = &convCopy
+			if req.MessageID == "" {
+				req.MessageID = conv.LastMessageID
+			}
+		}
+		if req.MessageID != "" {
+			if m, _ := e.store.GetMessage(req.MessageID); m != nil && isLocalOptimistic(*m) {
+				req.MessageID = ""
+			}
+		}
+		if req.MessageID == "" {
+			if recent, _ := e.store.ListMessages(req.ConversationID, 15, 0); len(recent) > 0 {
+				for i := len(recent) - 1; i >= 0; i-- {
+					if !isLocalOptimistic(recent[i]) {
+						req.MessageID = recent[i].ID
+						break
+					}
+				}
+			}
+		}
+	}) {
+		return nil
+	}
+	if updatedConv != nil {
 		e.broadcast(protocol.Event{
 			Type:           "conversation",
 			Timestamp:      protocol.NowMs(),
-			ConversationID: conv.ID,
-			Conversation:   conv,
+			ConversationID: updatedConv.ID,
+			Conversation:   updatedConv,
 		})
-		if req.MessageID == "" {
-			req.MessageID = conv.LastMessageID
-		}
 	}
 	e.broadcastStatus()
 
 	if req.MessageID == "" {
 		return nil
 	}
-	e.mu.RLock()
+	e.mu.Lock()
 	c := e.client
-	e.mu.RUnlock()
-	if c == nil {
+	connected := c != nil && !e.paused && e.state == protocol.StateConnected
+	if !connected {
+		if e.store.Epoch() == markEpoch {
+			e.pendingMarkRead[req.ConversationID] = req.MessageID
+		}
+		e.mu.Unlock()
 		return nil
 	}
-	return c.MarkRead(ctx, req.ConversationID, req.MessageID)
+	e.mu.Unlock()
+
+	if err := c.MarkRead(ctx, req.ConversationID, req.MessageID); err != nil {
+		e.mu.Lock()
+		if e.store.Epoch() == markEpoch {
+			e.pendingMarkRead[req.ConversationID] = req.MessageID
+		}
+		e.mu.Unlock()
+		return err
+	}
+	e.mu.Lock()
+	if e.pendingMarkRead[req.ConversationID] == req.MessageID {
+		delete(e.pendingMarkRead, req.ConversationID)
+	}
+	e.mu.Unlock()
+	return nil
 }
 
 func (e *Engine) SetTyping(ctx context.Context, req protocol.TypingRequest) error {
@@ -3393,6 +3483,9 @@ func (e *Engine) UpdateConversation(ctx context.Context, convID string, req prot
 	case "unpin":
 		applyLocal = func() { _ = e.store.SetConversationFlags(convID, nil, nil, &f, nil, nil) }
 	case "mark_unread":
+		e.mu.Lock()
+		delete(e.pendingMarkRead, convID)
+		e.mu.Unlock()
 		applyLocal = func() { _ = e.store.SetConversationFlags(convID, nil, nil, nil, &t, nil) }
 		protoReq = &gmproto.UpdateConversationRequest{
 			ConversationID: convID,

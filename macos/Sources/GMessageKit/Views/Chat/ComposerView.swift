@@ -155,6 +155,9 @@ public struct ComposerView: View {
                             },
                             onPasteFile: { url in
                                 state.addPendingFile(url, to: conversation.id)
+                            },
+                            onUserInteraction: {
+                                state.handleExplicitChatInteraction(for: conversation.id)
                             }
                         )
                         .frame(height: min(max(textHeight, minTextHeight), maxTextHeight) + 12)
@@ -383,6 +386,7 @@ private struct GrowingMessageTextView: NSViewRepresentable {
     var onSubmit: () -> Void
     var onPasteImage: (Data, String, String) -> Void
     var onPasteFile: (URL) -> Void
+    var onUserInteraction: () -> Void
 
     func makeCoordinator() -> Coordinator {
         Coordinator(self)
@@ -410,6 +414,9 @@ private struct GrowingMessageTextView: NSViewRepresentable {
         }
         tv.onMovedToWindow = { [weak coordinator = context.coordinator, weak tv] in
             if let tv { coordinator?.applyPendingFocusIfNeeded(for: tv) }
+        }
+        tv.onUserInteraction = {
+            context.coordinator.parent.onUserInteraction()
         }
         textViewBox.textView = tv
 
@@ -536,6 +543,7 @@ private final class PasteAwareTextView: NSTextView {
     var onPasteFile: ((URL) -> Void)?
     var onLayoutWidthChange: (() -> Void)?
     var onMovedToWindow: (() -> Void)?
+    var onUserInteraction: (() -> Void)?
     private var lastWidth: CGFloat = 0
 
     override func viewDidMoveToWindow() {
@@ -543,6 +551,11 @@ private final class PasteAwareTextView: NSTextView {
         if window != nil {
             onMovedToWindow?()
         }
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        onUserInteraction?()
+        super.mouseDown(with: event)
     }
 
     override func setFrameSize(_ newSize: NSSize) {

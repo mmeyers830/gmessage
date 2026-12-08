@@ -163,6 +163,8 @@ public final class AppState {
     private var draftSeqByConversation: [String: UInt64] = [:]
     private var pendingDraftSaves: [String: (text: String, seq: UInt64)] = [:]
     private var pendingConversationActions: [String: [PendingConvAction]] = [:]
+    private var manuallyMarkedUnreadIds: Set<String> = []
+    private var appActivatedReadTask: Task<Void, Never>?
     private var prewarmTask: Task<Void, Never>?
     private var networkReconnectTask: Task<Void, Never>?
     private var searchTask: Task<Void, Never>?
@@ -251,6 +253,64 @@ public final class AppState {
             return conv.name.isEmpty ? "Group Chat" : conv.name
         }
         return ContactsService.shared.resolvedName(forPhone: conv.primaryPhoneNumber, fallback: conv.name.isEmpty ? (conv.primaryPhoneNumber ?? "Unknown") : conv.name)
+    }
+
+    public func resolvedTypingName(for payload: TypingEventPayload) -> String {
+        let conv = conversations.first(where: { $0.id == payload.conversationId })
+        let raw = (payload.participant ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let digits = PhoneNormalizer.digitsOnly(raw)
+
+        // 1. For 1:1 conversations, always prefer the resolved conversation name (e.g. "Wifey")
+        if let conv, !conv.isGroupChat {
+            let name = resolvedConversationName(conv).trimmingCharacters(in: .whitespacesAndNewlines)
+            if !name.isEmpty && !AvatarView.looksLikePhoneNumber(name) {
+                return name
+            }
+        }
+
+        // 2. Match participant in the conversation by participantId or normalized phone digits
+        if let conv {
+            if let match = conv.participants.first(where: { p in
+                guard !p.isMe else { return false }
+                if let pid = payload.participantId, !pid.isEmpty, p.id == pid {
+                    return true
+                }
+                if !digits.isEmpty {
+                    let pDigits = PhoneNormalizer.digitsOnly(p.phoneNumber ?? p.formattedNumber ?? "")
+                    return !pDigits.isEmpty && pDigits == digits
+                }
+                return false
+            }) {
+                let macName = ContactsService.shared.resolvedName(forPhone: match.phoneNumber ?? raw, fallback: "")
+                if !macName.isEmpty { return macName }
+                if let first = match.firstName?.trimmingCharacters(in: .whitespacesAndNewlines),
+                   !first.isEmpty, !AvatarView.looksLikePhoneNumber(first) {
+                    return first
+                }
+                if let full = match.fullName?.trimmingCharacters(in: .whitespacesAndNewlines),
+                   !full.isEmpty, !AvatarView.looksLikePhoneNumber(full) {
+                    return full
+                }
+            }
+        }
+
+        // 3. Fall back to macOS Contacts / Google Contacts lookup by phone number
+        if !raw.isEmpty {
+            let macName = ContactsService.shared.resolvedName(forPhone: raw, fallback: "")
+            if !macName.isEmpty { return macName }
+            if !digits.isEmpty,
+               let gc = googleContacts.first(where: { PhoneNormalizer.digitsOnly($0.phoneNumber) == digits }) {
+                let gName = gc.name.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !gName.isEmpty && !AvatarView.looksLikePhoneNumber(gName) {
+                    return gName
+                }
+            }
+            if !AvatarView.looksLikePhoneNumber(raw) {
+                return raw
+            }
+        }
+
+        return ""
     }
 
     public func resolvedSenderName(for message: Message) -> String {
@@ -378,6 +438,8 @@ public final class AppState {
         sseTask?.cancel()
         prewarmTask?.cancel()
         prewarmTask = nil
+        appActivatedReadTask?.cancel()
+        appActivatedReadTask = nil
         syncPowerTaskGen &+= 1
         syncPowerTask?.cancel()
         syncPowerTask = nil
@@ -513,6 +575,9 @@ public final class AppState {
         accountGeneration &+= 1
         prewarmTask?.cancel()
         prewarmTask = nil
+        appActivatedReadTask?.cancel()
+        appActivatedReadTask = nil
+        manuallyMarkedUnreadIds.removeAll()
         syncPowerTaskGen &+= 1
         syncPowerTask?.cancel()
         syncPowerTask = nil
@@ -670,6 +735,7 @@ public final class AppState {
                 pendingDraftSaves.removeValue(forKey: id)
                 draftSeqByConversation.removeValue(forKey: id)
                 drafts.removeValue(forKey: id)
+                manuallyMarkedUnreadIds.remove(id)
                 if selectedConversationId == id {
                     showInspector = false
                     selectedConversationId = nil
@@ -689,6 +755,8 @@ public final class AppState {
                     showToast("Message failed to send: \(msg.statusText ?? "Not Delivered")")
                 }
                 if event.isNewIncoming == true {
+                    // A brand-new incoming message overrides any prior manual "Mark as Unread" pin
+                    manuallyMarkedUnreadIds.remove(msg.conversationId)
                     let conv = conversations.first(where: { $0.id == msg.conversationId })
                     NotificationService.shared.postIncomingMessage(
                         msg,
@@ -724,7 +792,7 @@ public final class AppState {
             if let t = event.typing {
                 typingStopTasks[t.conversationId]?.cancel()
                 if t.isTyping {
-                    let label = t.participant?.isEmpty == false ? t.participant! : "Typing"
+                    let label = resolvedTypingName(for: t)
                     typingByConversation[t.conversationId] = label
                     typingStopTasks[t.conversationId] = Task {
                         try? await Task.sleep(for: .seconds(8))
@@ -975,10 +1043,14 @@ public final class AppState {
         let changed = prevId != id
         if changed, let prevId {
             stopOutgoingTyping(prevId)
+            manuallyMarkedUnreadIds.remove(prevId)
         }
+        appActivatedReadTask?.cancel()
+        appActivatedReadTask = nil
         selectedConversationId = id
         if let id, !id.isEmpty {
             UserDefaults.standard.set(id, forKey: "gmessage.lastSelectedConversationId")
+            manuallyMarkedUnreadIds.remove(id)
         } else {
             UserDefaults.standard.removeObject(forKey: "gmessage.lastSelectedConversationId")
         }
@@ -1252,6 +1324,7 @@ public final class AppState {
         let clearDraftSeq = clearComposerDraft(for: conversationId)
         pendingAttachments[conversationId] = []
         stopOutgoingTyping(conversationId)
+        handleExplicitChatInteraction(for: conversationId)
 
         if attachments.isEmpty {
             await sendText(caption, in: conversationId, overrideReplyId: replyId, alreadyClearedDraft: true, clearedDraftSeq: clearDraftSeq)
@@ -1359,6 +1432,9 @@ public final class AppState {
             clearDraftSeq = clearComposerDraft(for: convId)
             stopOutgoingTyping(convId)
         }
+        if !fromQuickReply {
+            handleExplicitChatInteraction(for: convId)
+        }
 
         if status.state == .paused {
             await resumeSync(clearManual: true)
@@ -1405,6 +1481,7 @@ public final class AppState {
         if replyingTo?.conversationId == convId {
             replyingTo = nil
         }
+        handleExplicitChatInteraction(for: convId)
         if status.state == .paused {
             await resumeSync(clearManual: true)
             guard gen == accountGeneration else { return }
@@ -1440,6 +1517,7 @@ public final class AppState {
         if replyingTo?.conversationId == convId {
             replyingTo = nil
         }
+        handleExplicitChatInteraction(for: convId)
         if status.state == .paused {
             await resumeSync(clearManual: true)
             guard gen == accountGeneration else { return }
@@ -1481,6 +1559,7 @@ public final class AppState {
 
     public func react(to message: Message, emoji: String) async {
         guard let api else { return }
+        handleExplicitChatInteraction(for: message.conversationId)
         let gen = accountGeneration
         if status.state == .paused {
             await resumeSync(clearManual: true)
@@ -1583,21 +1662,78 @@ public final class AppState {
         }
     }
 
+    /// Marks the conversation read when the user explicitly interacts with it (clicking into the
+    /// timeline/composer, typing, sending, reacting, or re-clicking the active sidebar row).
+    public func handleExplicitChatInteraction(for conversationId: String) {
+        guard !conversationId.isEmpty else { return }
+        manuallyMarkedUnreadIds.remove(conversationId)
+        appActivatedReadTask?.cancel()
+        appActivatedReadTask = nil
+        guard conversations.first(where: { $0.id == conversationId })?.unread == true else { return }
+        Task { await markConversationRead(conversationId) }
+    }
+
+    /// When the user switches back to GMessage with an unread conversation visibly open, mark it read
+    /// after a brief dwell (750ms) so accidental Cmd+Tab pass-throughs and manual "Mark as Unread" pins
+    /// are never prematurely cleared.
+    public func handleAppDidBecomeActive() {
+        appActivatedReadTask?.cancel()
+        appActivatedReadTask = nil
+        guard let convId = selectedConversationId,
+              !isUnpairing,
+              !showPairingSheet,
+              !showNewConversationSheet,
+              !showQuickSwitcher,
+              !manuallyMarkedUnreadIds.contains(convId),
+              conversations.first(where: { $0.id == convId })?.unread == true,
+              PresenceMonitor.shared.isUserActivelyPresentForAutoRead() else {
+            return
+        }
+        let gen = accountGeneration
+        appActivatedReadTask = Task { [weak self] in
+            try? await Task.sleep(for: .milliseconds(750))
+            guard let self, !Task.isCancelled, self.accountGeneration == gen else { return }
+            guard let app = NSApp, app.isActive else { return }
+            let hasVisibleMain = app.windows.contains { $0.isVisible && $0.canBecomeMain && !$0.isMiniaturized && $0.attachedSheet == nil }
+            guard hasVisibleMain,
+                  !self.isUnpairing,
+                  !self.showPairingSheet,
+                  !self.showNewConversationSheet,
+                  !self.showQuickSwitcher,
+                  self.selectedConversationId == convId,
+                  !self.manuallyMarkedUnreadIds.contains(convId),
+                  self.conversations.first(where: { $0.id == convId })?.unread == true,
+                  PresenceMonitor.shared.isUserActivelyPresentForAutoRead() else {
+                return
+            }
+            await self.markConversationRead(convId)
+        }
+    }
+
+    public func handleAppDidResignActive() {
+        appActivatedReadTask?.cancel()
+        appActivatedReadTask = nil
+    }
+
     public func markConversationRead(_ conversationId: String) async {
-        guard let api else { return }
+        manuallyMarkedUnreadIds.remove(conversationId)
         NotificationService.shared.clearNotifications(forConversation: conversationId)
         let readLastMsgId = conversations.first(where: { $0.id == conversationId })?.lastMessageId
+        if let idx = conversations.firstIndex(where: { $0.id == conversationId }) {
+            conversations[idx].unread = false
+            conversations[idx].unreadCount = 0
+            updateDockBadge(unreadMessageCount)
+        }
+        guard let api else { return }
+        if pendingConversationActions[conversationId]?.contains(where: { $0.action == "mark_read" && $0.readLastMessageId == readLastMsgId }) == true {
+            return
+        }
         let token = UUID()
         pendingConversationActions[conversationId, default: []].append(
             PendingConvAction(id: token, action: "mark_read", name: nil, readLastMessageId: readLastMsgId)
         )
         defer {
             removePendingConversationAction(token, for: conversationId)
-        }
-        if let idx = conversations.firstIndex(where: { $0.id == conversationId }) {
-            conversations[idx].unread = false
-            conversations[idx].unreadCount = 0
-            updateDockBadge(unreadMessageCount)
         }
         try? await api.markRead(conversationId: conversationId)
     }
@@ -1619,6 +1755,11 @@ public final class AppState {
         }
 
         // Apply optimistic local state update immediately so sidebar & details pane respond instantaneously
+        if action == "mark_unread" {
+            manuallyMarkedUnreadIds.insert(conversationId)
+            appActivatedReadTask?.cancel()
+            appActivatedReadTask = nil
+        }
         applyLocalConversationAction(action, conversationId: conversationId, name: name)
 
         do {
@@ -1638,6 +1779,9 @@ public final class AppState {
             }
         } catch {
             guard gen == accountGeneration else { return }
+            if action == "mark_unread" {
+                manuallyMarkedUnreadIds.remove(conversationId)
+            }
             showToast("Action failed: \(error.localizedDescription)")
             await refreshConversationsAndContacts()
         }
@@ -1773,6 +1917,9 @@ public final class AppState {
         drafts[conversationId] = text
         let isEmpty = text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         scheduleDraftPersistence(isEmpty ? "" : text, for: conversationId, seq: seq, immediate: isEmpty)
+        if !isEmpty {
+            handleExplicitChatInteraction(for: conversationId)
+        }
         if sendTypingIndicators {
             if !isEmpty {
                 sendOutgoingTyping(conversationId)

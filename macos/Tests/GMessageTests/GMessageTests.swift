@@ -603,6 +603,22 @@ struct GMessageTests {
         let momHits = state.searchableConversationContacts(matching: "mom")
         #expect(momHits.count == 1)
         #expect(momHits.first?.name == "Mom")
+
+        // Typing indicator resolves raw phone numbers to conversation/participant names instead of showing raw numbers
+        let wifeyTyping = state.resolvedTypingName(for: TypingEventPayload(
+            conversationId: "c-wifey", participantId: nil, participant: "+14155551234", isTyping: true
+        ))
+        #expect(wifeyTyping == "Wifey")
+
+        let momGroupTyping = state.resolvedTypingName(for: TypingEventPayload(
+            conversationId: "c-group", participantId: nil, participant: "+14155559876", isTyping: true
+        ))
+        #expect(momGroupTyping == "Mom")
+
+        let unknownTyping = state.resolvedTypingName(for: TypingEventPayload(
+            conversationId: "c-unknown", participantId: nil, participant: "+18015550000", isTyping: true
+        ))
+        #expect(unknownTyping == "")
     }
 
     @Test("Live AppKit UI: clicking sidebar conversations selects them and moves keyboard focus to composer")
@@ -747,6 +763,9 @@ struct GMessageTests {
         #expect(table != nil)
         guard let table else { return }
 
+        // Steady Apple Messages-style selection pill: NSTableView's flickering first-responder highlight must be disabled
+        #expect(table.selectionHighlightStyle == .none)
+
         let rows = clickableRows(in: table)
         #expect(rows.count >= 3)
         guard rows.count >= 3 else { return }
@@ -760,6 +779,7 @@ struct GMessageTests {
         }
 
         // 1. Click first conversation ("Wifey") — must select AND focus composer
+        let wifeyRowHeightBeforeDraft = table.rect(ofRow: rows[0]).height
         clickRow(rows[0], in: table)
         await pump(0.25)
         #expect(state.selectedConversationId == "c-wifey")
@@ -767,10 +787,12 @@ struct GMessageTests {
         #expect(composer1 != nil)
         #expect(window.firstResponder === composer1)
 
-        // Type directly into the focused composer without clicking it
+        // Type directly into the focused composer without clicking it — row height must NOT shift
         composer1?.insertText("Hey love", replacementRange: NSRange(location: NSNotFound, length: 0))
-        await pump(0.05)
+        await pump(0.1)
         #expect(state.drafts["c-wifey"] == "Hey love")
+        let wifeyRowHeightWithDraft = table.rect(ofRow: rows[0]).height
+        #expect(abs(wifeyRowHeightBeforeDraft - wifeyRowHeightWithDraft) < 0.5)
 
         // 2. Click second conversation ("Alex Chen") — must switch selection AND focus Alex's composer
         clickRow(rows[1], in: table)
@@ -860,5 +882,52 @@ struct GMessageTests {
         #expect(composerAlexAfterFilter != nil)
         #expect(window.firstResponder === composerAlexAfterFilter)
         #expect(composerAlexAfterFilter?.string == "Sure, noon works")
+        #expect(table.selectionHighlightStyle == .none)
+
+        // 9. Typing in composer of an unread conversation marks it read
+        if let idx = state.conversations.firstIndex(where: { $0.id == "c-alex" }) {
+            state.conversations[idx].unread = true
+            state.conversations[idx].unreadCount = 2
+        }
+        composerAlexAfterFilter?.insertText("!", replacementRange: NSRange(location: NSNotFound, length: 0))
+        await pump(0.1)
+        #expect(state.conversations.first(where: { $0.id == "c-alex" })?.unread == false)
+        #expect(state.conversations.first(where: { $0.id == "c-alex" })?.unreadCount == 0)
+
+        // 10. Clicking into composer (mouseDown) on an unread conversation marks it read
+        if let idx = state.conversations.firstIndex(where: { $0.id == "c-alex" }) {
+            state.conversations[idx].unread = true
+            state.conversations[idx].unreadCount = 1
+        }
+        if let cAlex = composerAlexAfterFilter {
+            let pt = cAlex.convert(NSPoint(x: 10, y: 10), to: nil)
+            if let down = NSEvent.mouseEvent(
+                with: .leftMouseDown,
+                location: pt,
+                modifierFlags: [],
+                timestamp: ProcessInfo.processInfo.systemUptime,
+                windowNumber: window.windowNumber,
+                context: nil,
+                eventNumber: 10,
+                clickCount: 1,
+                pressure: 1.0
+            ),
+            let up = NSEvent.mouseEvent(
+                with: .leftMouseUp,
+                location: pt,
+                modifierFlags: [],
+                timestamp: ProcessInfo.processInfo.systemUptime + 0.01,
+                windowNumber: window.windowNumber,
+                context: nil,
+                eventNumber: 11,
+                clickCount: 1,
+                pressure: 0.0
+            ) {
+                NSApp.postEvent(up, atStart: true)
+                cAlex.mouseDown(with: down)
+            }
+        }
+        await pump(0.1)
+        #expect(state.conversations.first(where: { $0.id == "c-alex" })?.unread == false)
     }
 }

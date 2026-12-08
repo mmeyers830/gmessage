@@ -3,6 +3,7 @@ import SwiftUI
 
 public struct ConversationListView: View {
     @Bindable public var state: AppState
+    @Environment(\.controlActiveState) private var controlActiveState
     @FocusState private var isSearchFocused: Bool
     @State private var conversationToDelete: Conversation?
     @State private var mouseUpMonitor: Any?
@@ -151,6 +152,7 @@ public struct ConversationListView: View {
                                 .contentShape(Rectangle())
                             }
                             .buttonStyle(.plain)
+                            .listRowBackground(selectedRowBackground(isSelected: state.selectedConversationId == liveConv.id))
                         }
                     }
                 }
@@ -219,6 +221,7 @@ public struct ConversationListView: View {
             }
         }
         .listStyle(.sidebar)
+        .background(SidebarSelectionStyleBridge(selectionToken: state.selectedConversationId))
         .overlay {
             if !isSearchActive && state.filteredConversations.isEmpty {
                 VStack(spacing: 10) {
@@ -263,6 +266,7 @@ public struct ConversationListView: View {
             }
         )
         .tag(conv.id)
+        .listRowBackground(selectedRowBackground(isSelected: state.selectedConversationId == conv.id))
         .swipeActions(edge: .leading, allowsFullSwipe: true) {
             Button {
                 Task {
@@ -452,8 +456,23 @@ public struct ConversationListView: View {
             if insideTableRow {
                 isSearchFocused = false
                 state.requestComposerFocus()
+                if let selId = state.selectedConversationId {
+                    state.handleExplicitChatInteraction(for: selId)
+                }
             }
             return event
+        }
+    }
+
+    @ViewBuilder
+    private func selectedRowBackground(isSelected: Bool) -> some View {
+        if isSelected {
+            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .fill(controlActiveState == .key ? Color.accentColor : Color.primary.opacity(0.11))
+                .padding(.horizontal, 8)
+                .padding(.vertical, 1)
+        } else {
+            Color.clear
         }
     }
 
@@ -462,6 +481,60 @@ public struct ConversationListView: View {
         case .inbox: return "No Conversations"
         case .unread: return "All Caught Up"
         case .archived: return "No Archived Chats"
+        }
+    }
+}
+
+/// Disables NSTableView's default first-responder-dependent blue/grey highlight so SwiftUI's
+/// `.listRowBackground` renders a steady Apple Messages-style selection pill tied to window active state
+/// (eliminating the blue → grey flash when focus moves from the sidebar into the message composer).
+private struct SidebarSelectionStyleBridge: NSViewRepresentable {
+    let selectionToken: String?
+
+    func makeNSView(context: Context) -> BridgeView {
+        BridgeView()
+    }
+
+    func updateNSView(_ nsView: BridgeView, context: Context) {
+        nsView.applyStyle()
+    }
+
+    final class BridgeView: NSView {
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            applyStyle()
+            DispatchQueue.main.async { [weak self] in
+                self?.applyStyle()
+            }
+        }
+
+        func applyStyle() {
+            guard let root = enclosingSidebarRoot() else { return }
+            if let table = findTableView(in: root), table.selectionHighlightStyle != .none {
+                table.selectionHighlightStyle = .none
+            }
+        }
+
+        private func enclosingSidebarRoot() -> NSView? {
+            var cur: NSView? = superview
+            for _ in 0..<4 {
+                guard let next = cur?.superview else { break }
+                cur = next
+                if findTableView(in: cur!) != nil {
+                    return cur
+                }
+            }
+            return cur
+        }
+
+        private func findTableView(in view: NSView) -> NSTableView? {
+            if let table = view as? NSTableView { return table }
+            for sub in view.subviews {
+                if let found = findTableView(in: sub) {
+                    return found
+                }
+            }
+            return nil
         }
     }
 }
