@@ -1082,3 +1082,106 @@ func TestHonestConnectionStateTransitions(t *testing.T) {
 		t.Fatalf("expected connect watchdog to mark stuck StateConnecting as StatePhoneOffline, got %+v", s)
 	}
 }
+
+func TestMarkReadWatermarkSuppressesStaleUnreadEchoes(t *testing.T) {
+	st, err := store.Open(t.TempDir())
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer st.Close()
+	eng := New(st, zerolog.New(io.Discard))
+	defer eng.Close()
+
+	eng.mu.Lock()
+	eng.state = protocol.StateConnected
+	eng.mu.Unlock()
+
+	_ = st.UpsertConversation(protocol.Conversation{
+		ID:                   "conv-unread",
+		Name:                 "Alex",
+		LastMessageID:        "msg-100",
+		LastMessageTimestamp: 1700000010000,
+		Unread:               true,
+		UnreadCount:          1,
+	})
+
+	// Mark read (client is nil so it queues pendingMarkRead + records recentMarkRead)
+	if err := eng.MarkRead(context.Background(), protocol.MarkReadRequest{
+		ConversationID: "conv-unread",
+	}); err != nil {
+		t.Fatalf("MarkRead: %v", err)
+	}
+	// Simulate pendingMarkRead having been flushed to phone while Android is still processing async MESSAGE_READ
+	eng.mu.Lock()
+	delete(eng.pendingMarkRead, "conv-unread")
+	eng.mu.Unlock()
+
+	// 1. Stale echo from Android for the SAME message must NOT un-mark it as read
+	staleEcho := eng.mergeExistingConversation(protocol.Conversation{
+		ID:                   "conv-unread",
+		Name:                 "Alex",
+		LastMessageID:        "msg-100",
+		LastMessageTimestamp: 1700000010000,
+		Unread:               true,
+		UnreadCount:          1,
+	})
+	if staleEcho.Unread || staleEcho.UnreadCount != 0 {
+		t.Fatalf("expected stale unread echo for same message to stay read, got %+v", staleEcho)
+	}
+
+	// 2. A genuinely NEWER message arriving afterwards MUST be allowed to mark unread
+	newerMsg := eng.mergeExistingConversation(protocol.Conversation{
+		ID:                   "conv-unread",
+		Name:                 "Alex",
+		LastMessageID:        "msg-101",
+		LastMessageTimestamp: 1700000020000,
+		Unread:               true,
+		UnreadCount:          1,
+	})
+	if !newerMsg.Unread || newerMsg.UnreadCount != 1 {
+		t.Fatalf("expected genuinely newer message to mark conversation unread, got %+v", newerMsg)
+	}
+
+	// 3. Marking an uncached thread (empty LastMessageID) read still suppresses stale echoes for its timestamp
+	_ = st.UpsertConversation(protocol.Conversation{
+		ID:                   "conv-uncached",
+		Name:                 "Sam",
+		LastMessageID:        "",
+		LastMessageTimestamp: 1700000030000,
+		Unread:               true,
+		UnreadCount:          1,
+	})
+	if err := eng.MarkRead(context.Background(), protocol.MarkReadRequest{ConversationID: "conv-uncached"}); err != nil {
+		t.Fatalf("MarkRead uncached: %v", err)
+	}
+	eng.mu.Lock()
+	delete(eng.pendingMarkRead, "conv-uncached")
+	eng.mu.Unlock()
+	echoUncached := eng.mergeExistingConversation(protocol.Conversation{
+		ID:                   "conv-uncached",
+		Name:                 "Sam",
+		LastMessageID:        "msg-200",
+		LastMessageTimestamp: 1700000030000,
+		Unread:               true,
+		UnreadCount:          1,
+	})
+	if echoUncached.Unread || echoUncached.UnreadCount != 0 {
+		t.Fatalf("expected uncached MarkRead to suppress stale echo at same timestamp, got %+v", echoUncached)
+	}
+
+	// 4. Manual mark_unread clears recentMarkRead so the conversation stays unread
+	eng.mu.Lock()
+	eng.recentMarkRead["conv-unread"] = markReadWatermark{
+		messageID: "msg-101",
+		timestamp: 1700000020000,
+		markedAt:  time.Now(),
+	}
+	eng.mu.Unlock()
+	_ = eng.UpdateConversation(context.Background(), "conv-unread", protocol.UpdateConversationRequest{Action: "mark_unread"})
+	eng.mu.RLock()
+	_, stillHasWM := eng.recentMarkRead["conv-unread"]
+	eng.mu.RUnlock()
+	if stillHasWM {
+		t.Fatalf("expected manual mark_unread to clear recentMarkRead watermark")
+	}
+}

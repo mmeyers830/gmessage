@@ -14,9 +14,9 @@ public final class NotificationService: NSObject, UNUserNotificationCenterDelega
     public static let actionMarkRead = "GMESSAGE_MARK_READ"
     public static let actionCopyOTP = "GMESSAGE_COPY_OTP"
 
-    @ObservationIgnored public var onSelectConversation: ((String) -> Void)?
+    @ObservationIgnored public var onSelectConversation: ((String, String?) -> Void)?
     @ObservationIgnored public var onQuickReply: ((String, String) -> Void)?
-    @ObservationIgnored public var onMarkRead: ((String) -> Void)?
+    @ObservationIgnored public var onMarkRead: ((String, String?) -> Void)?
 
     public private(set) var authorizationStatus: UNAuthorizationStatus = .notDetermined
     public private(set) var badgeSetting: UNNotificationSetting = .notSupported
@@ -280,6 +280,7 @@ public final class NotificationService: NSObject, UNUserNotificationCenterDelega
     ) {
         let userInfo = response.notification.request.content.userInfo
         let convId = userInfo["conversationId"] as? String
+        let msgId = userInfo["messageId"] as? String
         let otp = userInfo["otpCode"] as? String
         let actionId = response.actionIdentifier
         let replyText = (response as? UNTextInputNotificationResponse)?.userText
@@ -292,20 +293,20 @@ public final class NotificationService: NSObject, UNUserNotificationCenterDelega
                 }
             case Self.actionMarkRead:
                 if let convId {
-                    self.onMarkRead?(convId)
+                    self.onMarkRead?(convId, msgId)
                 }
             case Self.actionCopyOTP:
                 if let otp {
                     NSPasteboard.general.clearContents()
                     NSPasteboard.general.setString(otp, forType: .string)
                     if let convId, OTPAutoFillService.shared.markReadOnOTPUse {
-                        self.onMarkRead?(convId)
+                        self.onMarkRead?(convId, msgId)
                     }
                 }
             case UNNotificationDefaultActionIdentifier:
                 if let convId {
                     NSApp.activate(ignoringOtherApps: true)
-                    self.onSelectConversation?(convId)
+                    self.onSelectConversation?(convId, msgId)
                 }
             default:
                 break

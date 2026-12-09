@@ -31,6 +31,12 @@ import (
 	"gmessage-core/store"
 )
 
+type markReadWatermark struct {
+	messageID string
+	timestamp int64
+	markedAt  time.Time
+}
+
 type Engine struct {
 	store  *store.Store
 	logger zerolog.Logger
@@ -57,7 +63,8 @@ type Engine struct {
 	liveRecentMsgs     map[string]time.Time
 	liveRecentConvs    map[string]time.Time
 	reconcilePending   map[string]time.Time
-	pendingMarkRead    map[string]string // convID -> messageID to mark read on next connected sync
+	pendingMarkRead    map[string]string            // convID -> messageID to mark read on next connected sync ("" = resolve latest)
+	recentMarkRead     map[string]markReadWatermark // convID -> recently marked-read watermark to suppress stale unread echoes
 	activePairing      *protocol.PairingStatus
 	pairingCancel      context.CancelFunc
 	pairingSession     *libgm.PairingSession
@@ -102,6 +109,7 @@ func New(st *store.Store, logger zerolog.Logger) *Engine {
 		liveRecentConvs:    make(map[string]time.Time),
 		reconcilePending:   make(map[string]time.Time),
 		pendingMarkRead:    make(map[string]string),
+		recentMarkRead:     make(map[string]markReadWatermark),
 		draftSeq:           make(map[string]uint64),
 		subscribers:        make(map[chan protocol.Event]struct{}),
 		ctx:                ctx,
@@ -362,6 +370,7 @@ func (e *Engine) resetAccountStateLocked() {
 	e.liveRecentConvs = make(map[string]time.Time)
 	e.reconcilePending = make(map[string]time.Time)
 	e.pendingMarkRead = make(map[string]string)
+	e.recentMarkRead = make(map[string]markReadWatermark)
 	e.draftSeq = make(map[string]uint64)
 }
 
@@ -2124,6 +2133,7 @@ func (e *Engine) handleEventWithClient(src *libgm.Client, rawEvt any) {
 					conv.Unread = true
 					conv.UnreadCount++
 				}
+				e.applyRecentMarkReadGuard(conv)
 				_ = e.store.UpsertConversation(*conv)
 				cp := *conv
 				updatedConv = &cp
@@ -2724,6 +2734,8 @@ func (e *Engine) FetchMessagesPageFromPhone(ctx context.Context, convID string, 
 	}
 	var rehomed []rehomedMsg
 	var minFetchedTS int64
+	var latestFetchedID string
+	var latestFetchedTS int64
 	changed := false
 	for i := len(rawMsgs) - 1; i >= 0; i-- {
 		if !e.isClientActive(c, ctx) || e.currentAccountGen() != fetchAccountGen {
@@ -2770,6 +2782,10 @@ func (e *Engine) FetchMessagesPageFromPhone(ctx context.Context, convID string, 
 		fetchedIDs[msg.ID] = true
 		if msg.Timestamp > 0 && (minFetchedTS == 0 || msg.Timestamp < minFetchedTS) {
 			minFetchedTS = msg.Timestamp
+		}
+		if msg.ID != "" && !(msg.TmpID != "" && msg.ID == msg.TmpID) && !msg.IsSystem && msg.Timestamp >= latestFetchedTS {
+			latestFetchedTS = msg.Timestamp
+			latestFetchedID = msg.ID
 		}
 	}
 	for _, r := range rehomed {
@@ -2833,6 +2849,9 @@ func (e *Engine) FetchMessagesPageFromPhone(ctx context.Context, convID string, 
 		}
 		if changed {
 			e.broadcast(protocol.Event{Type: "messages_synced", Timestamp: protocol.NowMs(), ConversationID: convID})
+		}
+		if latestFetchedID != "" {
+			e.catchUpRecentMarkRead(c, convID, latestFetchedID, latestFetchedTS)
 		}
 	}
 	return e.store.ListMessages(convID, int(count), beforeTS, beforeID)
@@ -3741,6 +3760,116 @@ func (e *Engine) DeleteMessage(ctx context.Context, convID, messageID string) er
 	return nil
 }
 
+const recentMarkReadTTL = 30 * time.Second
+
+func (e *Engine) catchUpRecentMarkRead(c *libgm.Client, convID, latestMsgID string, latestMsgTS int64) {
+	if c == nil || convID == "" || latestMsgID == "" {
+		return
+	}
+	e.mu.Lock()
+	wm, ok := e.recentMarkRead[convID]
+	if !ok || time.Since(wm.markedAt) > recentMarkReadTTL {
+		e.mu.Unlock()
+		return
+	}
+	// If we marked this thread read before knowing its latest message ID (or with an older cached ID),
+	// immediately follow up with the real latest server message ID so Android clears the unread flag.
+	needsFollowUp := wm.messageID == "" || (wm.messageID != latestMsgID && (wm.timestamp == 0 || latestMsgTS <= wm.timestamp+2000))
+	if !needsFollowUp {
+		e.mu.Unlock()
+		return
+	}
+	wm.messageID = latestMsgID
+	if latestMsgTS > wm.timestamp {
+		wm.timestamp = latestMsgTS
+	}
+	wm.markedAt = time.Now()
+	e.recentMarkRead[convID] = wm
+	connected := e.client == c && !e.paused && e.state == protocol.StateConnected
+	if !connected {
+		e.pendingMarkRead[convID] = latestMsgID
+		e.mu.Unlock()
+		return
+	}
+	e.mu.Unlock()
+
+	go func() {
+		reqCtx, cancel := context.WithTimeout(e.ctx, 10*time.Second)
+		defer cancel()
+		if err := c.MarkRead(reqCtx, convID, latestMsgID); err != nil {
+			e.mu.Lock()
+			if e.client == c {
+				e.pendingMarkRead[convID] = latestMsgID
+			}
+			e.mu.Unlock()
+		}
+	}()
+}
+
+func (e *Engine) applyRecentMarkReadGuard(conv *protocol.Conversation) {
+	if conv == nil || conv.ID == "" || !conv.Unread {
+		return
+	}
+	var (
+		shouldFollowUp bool
+		followUpClient *libgm.Client
+		followUpMsgID  string
+	)
+	e.mu.Lock()
+	_, hasPending := e.pendingMarkRead[conv.ID]
+	wm, hasRecent := e.recentMarkRead[conv.ID]
+	recentActive := hasRecent && time.Since(wm.markedAt) <= recentMarkReadTTL
+	if hasRecent && !recentActive {
+		delete(e.recentMarkRead, conv.ID)
+	}
+	if hasPending || recentActive {
+		// Only let a genuinely NEWER incoming message override a recent/pending MarkRead.
+		// Same message ID or timestamp <= marked watermark is a stale echo while Android processes MESSAGE_READ.
+		isNewerMessage := wm.messageID != "" &&
+			conv.LastMessageID != "" &&
+			conv.LastMessageID != wm.messageID &&
+			wm.timestamp > 0 &&
+			conv.LastMessageTimestamp > wm.timestamp
+		if isNewerMessage && !hasPending {
+			delete(e.recentMarkRead, conv.ID)
+		} else {
+			conv.Unread = false
+			conv.UnreadCount = 0
+			// If we marked read before knowing the phone's real LastMessageID, send MarkRead now that we have it.
+			if conv.LastMessageID != "" && wm.messageID == "" {
+				wm.messageID = conv.LastMessageID
+				if conv.LastMessageTimestamp > wm.timestamp {
+					wm.timestamp = conv.LastMessageTimestamp
+				}
+				wm.markedAt = time.Now()
+				e.recentMarkRead[conv.ID] = wm
+				if e.client != nil && !e.paused && e.state == protocol.StateConnected {
+					shouldFollowUp = true
+					followUpClient = e.client
+					followUpMsgID = conv.LastMessageID
+				} else {
+					e.pendingMarkRead[conv.ID] = conv.LastMessageID
+				}
+			}
+		}
+	}
+	e.mu.Unlock()
+
+	if shouldFollowUp && followUpClient != nil && followUpMsgID != "" {
+		go func(convID, msgID string) {
+			reqCtx, cancel := context.WithTimeout(e.ctx, 10*time.Second)
+			defer cancel()
+			if err := followUpClient.MarkRead(reqCtx, convID, msgID); err != nil {
+				e.mu.Lock()
+				if e.client == followUpClient {
+					e.pendingMarkRead[convID] = msgID
+				}
+				e.mu.Unlock()
+			}
+		}(conv.ID, followUpMsgID)
+	}
+}
+
 func (e *Engine) flushPendingMarkReads(ctx context.Context, c *libgm.Client) {
 	if c == nil || !e.isClientActive(c, ctx) {
 		return
@@ -3760,11 +3889,36 @@ func (e *Engine) flushPendingMarkReads(ctx context.Context, c *libgm.Client) {
 		if !e.isClientActive(c, ctx) {
 			return
 		}
-		if err := c.MarkRead(ctx, convID, msgID); err == nil {
+		targetMsgID := msgID
+		if targetMsgID == "" {
+			if conv, _ := e.store.GetConversation(convID); conv != nil && conv.LastMessageID != "" {
+				targetMsgID = conv.LastMessageID
+			}
+		}
+		if targetMsgID == "" {
+			if recent, _ := e.store.ListMessages(convID, 15, 0); len(recent) > 0 {
+				for i := len(recent) - 1; i >= 0; i-- {
+					if recent[i].ID != "" && !(recent[i].TmpID != "" && recent[i].ID == recent[i].TmpID) {
+						targetMsgID = recent[i].ID
+						break
+					}
+				}
+			}
+		}
+		if targetMsgID == "" {
+			continue
+		}
+		if err := c.MarkRead(ctx, convID, targetMsgID); err == nil {
 			e.mu.Lock()
 			if e.pendingMarkRead[convID] == msgID {
 				delete(e.pendingMarkRead, convID)
 			}
+			// Refresh recentMarkRead right when flushing so the ListConversations immediately following
+			// flushPendingMarkReads in FullSync doesn't overwrite it back to unread before Android processes MESSAGE_READ.
+			wm := e.recentMarkRead[convID]
+			wm.messageID = targetMsgID
+			wm.markedAt = time.Now()
+			e.recentMarkRead[convID] = wm
 			e.mu.Unlock()
 		}
 	}
@@ -3783,7 +3937,10 @@ func (e *Engine) MarkRead(ctx context.Context, req protocol.MarkReadRequest) err
 	}
 
 	f := false
-	var updatedConv *protocol.Conversation
+	var (
+		updatedConv *protocol.Conversation
+		convLastTS  int64
+	)
 	isLocalOptimistic := func(m protocol.Message) bool {
 		return m.ID == "" || (m.TmpID != "" && m.ID == m.TmpID)
 	}
@@ -3792,22 +3949,33 @@ func (e *Engine) MarkRead(ctx context.Context, req protocol.MarkReadRequest) err
 		if conv, _ := e.store.GetConversation(req.ConversationID); conv != nil {
 			convCopy := *conv
 			updatedConv = &convCopy
+			convLastTS = conv.LastMessageTimestamp
 			if req.MessageID == "" {
 				req.MessageID = conv.LastMessageID
 			}
 		}
+		var reqMsgTS int64
 		if req.MessageID != "" {
-			if m, _ := e.store.GetMessage(req.MessageID); m != nil && isLocalOptimistic(*m) {
-				req.MessageID = ""
+			if m, _ := e.store.GetMessage(req.MessageID); m != nil {
+				if isLocalOptimistic(*m) {
+					req.MessageID = ""
+				} else {
+					reqMsgTS = m.Timestamp
+				}
 			}
 		}
-		if req.MessageID == "" {
-			if recent, _ := e.store.ListMessages(req.ConversationID, 15, 0); len(recent) > 0 {
-				for i := len(recent) - 1; i >= 0; i-- {
-					if !isLocalOptimistic(recent[i]) {
+		// Pick the newest non-optimistic message from local cache if req.MessageID is empty OR older than our newest cached server message
+		if recent, _ := e.store.ListMessages(req.ConversationID, 15, 0); len(recent) > 0 {
+			for i := len(recent) - 1; i >= 0; i-- {
+				if !isLocalOptimistic(recent[i]) {
+					if req.MessageID == "" || (reqMsgTS > 0 && recent[i].Timestamp > reqMsgTS) {
 						req.MessageID = recent[i].ID
-						break
+						reqMsgTS = recent[i].Timestamp
 					}
+					if recent[i].Timestamp > convLastTS {
+						convLastTS = recent[i].Timestamp
+					}
+					break
 				}
 			}
 		}
@@ -3824,10 +3992,14 @@ func (e *Engine) MarkRead(ctx context.Context, req protocol.MarkReadRequest) err
 	}
 	e.broadcastStatus()
 
-	if req.MessageID == "" {
-		return nil
-	}
 	e.mu.Lock()
+	if e.store.Epoch() == markEpoch {
+		e.recentMarkRead[req.ConversationID] = markReadWatermark{
+			messageID: req.MessageID,
+			timestamp: convLastTS,
+			markedAt:  time.Now(),
+		}
+	}
 	c := e.client
 	connected := c != nil && !e.paused && e.state == protocol.StateConnected
 	if !connected {
@@ -3838,6 +4010,33 @@ func (e *Engine) MarkRead(ctx context.Context, req protocol.MarkReadRequest) err
 		return nil
 	}
 	e.mu.Unlock()
+
+	if req.MessageID == "" {
+		// Uncached thread with empty LastMessageID: resolve newest message ID from phone asynchronously and mark it read.
+		go func(targetClient *libgm.Client, convID string) {
+			fetchCtx, cancel := context.WithTimeout(e.ctx, 10*time.Second)
+			defer cancel()
+			resp, err := targetClient.FetchMessages(fetchCtx, convID, 5, nil)
+			if err != nil || !e.isClientActive(targetClient, fetchCtx) {
+				return
+			}
+			var bestID string
+			var bestTS int64
+			for _, rm := range resp.GetMessages() {
+				if id := rm.GetMessageID(); id != "" {
+					ts := normalizeTimestampMs(rm.GetTimestamp())
+					if bestID == "" || ts >= bestTS {
+						bestID = id
+						bestTS = ts
+					}
+				}
+			}
+			if bestID != "" {
+				e.catchUpRecentMarkRead(targetClient, convID, bestID, bestTS)
+			}
+		}(c, req.ConversationID)
+		return nil
+	}
 
 	if err := c.MarkRead(ctx, req.ConversationID, req.MessageID); err != nil {
 		e.mu.Lock()
@@ -3931,6 +4130,7 @@ func (e *Engine) UpdateConversation(ctx context.Context, convID string, req prot
 	case "mark_unread":
 		e.mu.Lock()
 		delete(e.pendingMarkRead, convID)
+		delete(e.recentMarkRead, convID)
 		e.mu.Unlock()
 		applyLocal = func() { _ = e.store.SetConversationFlags(convID, nil, nil, nil, &t, nil) }
 		protoReq = &gmproto.UpdateConversationRequest{
@@ -4551,6 +4751,7 @@ func (e *Engine) mergeExistingConversation(conv protocol.Conversation) protocol.
 	if conv.ID == "" {
 		return conv
 	}
+	e.applyRecentMarkReadGuard(&conv)
 	existing, err := e.store.GetConversation(conv.ID)
 	if err != nil || existing == nil {
 		return conv

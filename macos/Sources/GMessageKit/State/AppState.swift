@@ -590,9 +590,9 @@ public final class AppState {
     }
 
     private func setupNotificationCallbacks() {
-        NotificationService.shared.onSelectConversation = { [weak self] convId in
+        NotificationService.shared.onSelectConversation = { [weak self] convId, msgId in
             Task { @MainActor in
-                self?.selectConversation(convId)
+                self?.selectConversation(convId, forceMarkRead: true, markReadMessageId: msgId)
                 self?.bringMainWindowToFront()
             }
         }
@@ -602,9 +602,9 @@ public final class AppState {
                 await self?.markConversationRead(convId)
             }
         }
-        NotificationService.shared.onMarkRead = { [weak self] convId in
+        NotificationService.shared.onMarkRead = { [weak self] convId, msgId in
             Task { @MainActor in
-                await self?.markConversationRead(convId)
+                await self?.markConversationRead(convId, messageId: msgId)
             }
         }
         OTPAutoFillService.shared.onMarkRead = { [weak self] convId in
@@ -1061,7 +1061,7 @@ public final class AppState {
         let gen = accountGeneration
         if let all = try? await api.listConversations(folder: "all", limit: 250) {
             guard gen == accountGeneration else { return }
-            conversations = all.sorted(by: conversationSort)
+            conversations = all.compactMap { applyPendingConversationActions(to: $0) }.sorted(by: conversationSort)
             for c in all where !(c.draft ?? "").isEmpty {
                 if drafts[c.id] == nil {
                     drafts[c.id] = c.draft
@@ -1204,7 +1204,7 @@ public final class AppState {
         selectConversation(conversation.id)
     }
 
-    public func selectConversation(_ id: String?) {
+    public func selectConversation(_ id: String?, forceMarkRead: Bool = false, markReadMessageId: String? = nil) {
         let prevId = selectedConversationId
         let changed = prevId != id
         if changed, let prevId {
@@ -1227,10 +1227,17 @@ public final class AppState {
         guard let id else { return }
         requestComposerFocus()
         NotificationService.shared.clearNotifications(forConversation: id)
+
+        // Decide & optimistically mark read immediately without waiting for loadMessages
+        // so single-clicking an unread thread or macOS notification clears the unread badge right away.
+        let shouldMarkRead = forceMarkRead || (conversations.first(where: { $0.id == id })?.unread == true)
+        if shouldMarkRead {
+            Task { await markConversationRead(id, messageId: markReadMessageId) }
+        }
         Task {
             await loadMessages(for: id, refresh: false)
-            if conversations.first(where: { $0.id == id })?.unread == true {
-                await markConversationRead(id)
+            if !shouldMarkRead, conversations.first(where: { $0.id == id })?.unread == true {
+                await markConversationRead(id, messageId: markReadMessageId)
             }
             revalidateConversationFromPhone(id, force: false)
         }
@@ -1927,10 +1934,24 @@ public final class AppState {
         appActivatedReadTask = nil
     }
 
-    public func markConversationRead(_ conversationId: String) async {
+    public func markConversationRead(_ conversationId: String, messageId: String? = nil) async {
         manuallyMarkedUnreadIds.remove(conversationId)
         NotificationService.shared.clearNotifications(forConversation: conversationId)
-        let readLastMsgId = conversations.first(where: { $0.id == conversationId })?.lastMessageId
+        let conv = conversations.first(where: { $0.id == conversationId })
+        let newestCachedServerMsgId = messagesByConversation[conversationId]?
+            .reversed()
+            .first(where: { !$0.id.isEmpty && !($0.tmpId != nil && $0.id == $0.tmpId) && !$0.id.hasPrefix("tmp_") && !$0.isSystem })?
+            .id
+        let resolvedMessageId: String? = {
+            if let explicit = messageId, !explicit.isEmpty, !explicit.hasPrefix("tmp_") {
+                return explicit
+            }
+            if let lastId = conv?.lastMessageId, !lastId.isEmpty, !lastId.hasPrefix("tmp_") {
+                return lastId
+            }
+            return newestCachedServerMsgId
+        }()
+        let readLastMsgId = resolvedMessageId ?? conv?.lastMessageId
         if let idx = conversations.firstIndex(where: { $0.id == conversationId }) {
             conversations[idx].unread = false
             conversations[idx].unreadCount = 0
@@ -1947,7 +1968,7 @@ public final class AppState {
         defer {
             removePendingConversationAction(token, for: conversationId)
         }
-        try? await api.markRead(conversationId: conversationId)
+        try? await api.markRead(conversationId: conversationId, messageId: resolvedMessageId)
     }
 
     public func performConversationAction(_ action: String, conversationId: String, name: String? = nil) async {
@@ -2470,12 +2491,11 @@ public final class AppState {
         }
     }
 
-    private func upsertLocalConversation(_ incoming: Conversation) {
+    private func applyPendingConversationActions(to incoming: Conversation) -> Conversation? {
         var conv = incoming
-        // Apply incoming SSE updates (new previews, timestamps, participants) while preserving in-flight optimistic action fields
         if let actions = pendingConversationActions[conv.id], !actions.isEmpty {
             if actions.contains(where: { $0.action == "delete" }) {
-                return
+                return nil
             }
             for pending in actions {
                 switch pending.action {
@@ -2486,7 +2506,7 @@ public final class AppState {
                 case "archive": conv.isArchived = true
                 case "unarchive": conv.isArchived = false
                 case "mark_read":
-                    if pending.readLastMessageId == nil || conv.lastMessageId == pending.readLastMessageId {
+                    if pending.readLastMessageId == nil || conv.lastMessageId == nil || conv.lastMessageId == pending.readLastMessageId {
                         conv.unread = false
                         conv.unreadCount = 0
                     }
@@ -2501,6 +2521,12 @@ public final class AppState {
                 }
             }
         }
+        return conv
+    }
+
+    private func upsertLocalConversation(_ incoming: Conversation) {
+        // Apply incoming SSE updates (new previews, timestamps, participants) while preserving in-flight optimistic action fields
+        guard let conv = applyPendingConversationActions(to: incoming) else { return }
         if let idx = conversations.firstIndex(where: { $0.id == conv.id }) {
             conversations[idx] = conv
         } else {

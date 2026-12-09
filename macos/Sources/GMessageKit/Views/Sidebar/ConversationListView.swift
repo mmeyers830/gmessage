@@ -453,7 +453,13 @@ public struct ConversationListView: View {
             var cursor: NSView? = hitView
             var insideTableRow = false
             while let view = cursor {
-                if view is NSButton || view is NSPopUpButton || view is NSTextField || view is NSTextView {
+                if view is NSButton || view is NSPopUpButton {
+                    return event
+                }
+                if let tf = view as? NSTextField, tf.isEditable || tf.isSelectable {
+                    return event
+                }
+                if let tv = view as? NSTextView, tv.isEditable {
                     return event
                 }
                 if let rowView = view as? NSTableRowView {
