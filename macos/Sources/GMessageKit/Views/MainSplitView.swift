@@ -15,8 +15,11 @@ public struct MainSplitView: View {
                 .navigationSplitViewColumnWidth(min: 260, ideal: 300, max: 380)
         } detail: {
             HStack(spacing: 0) {
-                detailContent
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                VStack(spacing: 0) {
+                    connectionIssueBanner
+                    detailContent
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                }
 
                 if state.showInspector, let conv = state.selectedConversation {
                     Divider()
@@ -232,6 +235,69 @@ public struct MainSplitView: View {
             ChatDetailView(state: state, conversation: conv)
         } else {
             welcomeEmptyState
+        }
+    }
+
+    @ViewBuilder
+    private var connectionIssueBanner: some View {
+        if state.status.state == .phoneOffline {
+            HStack(spacing: 10) {
+                Image(systemName: "wifi.exclamationmark")
+                    .font(.system(size: 14, weight: .semibold))
+                    .foregroundStyle(.red)
+
+                VStack(alignment: .leading, spacing: 1) {
+                    Text("Couldn't connect to your phone")
+                        .font(.system(size: 12.5, weight: .semibold))
+                    Text(state.status.statusMessage ?? "Open Google Messages on your Android phone and check its internet connection.")
+                        .font(.system(size: 11))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(2)
+                }
+
+                Spacer()
+
+                Button("Retry") {
+                    Task { await state.reconnectAndSync() }
+                }
+                .controlSize(.small)
+                .buttonStyle(.borderedProminent)
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 9)
+            .background(Color.red.opacity(0.10))
+            .overlay(alignment: .bottom) {
+                Divider()
+            }
+        } else if state.status.state == .authExpired {
+            HStack(spacing: 10) {
+                Image(systemName: "exclamationmark.triangle.fill")
+                    .font(.system(size: 14, weight: .semibold))
+                    .foregroundStyle(.orange)
+
+                VStack(alignment: .leading, spacing: 1) {
+                    Text("Google Messages session expired")
+                        .font(.system(size: 12.5, weight: .semibold))
+                    Text(state.status.statusMessage ?? "Sign in again to reconnect your phone.")
+                        .font(.system(size: 11))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(2)
+                }
+
+                Spacer()
+
+                Button("Pair Phone") {
+                    state.showPairingSheet = true
+                }
+                .controlSize(.small)
+                .buttonStyle(.borderedProminent)
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 9)
+            .background(Color.orange.opacity(0.10))
+            .overlay(alignment: .bottom) {
+                Divider()
+            }
         }
     }
 

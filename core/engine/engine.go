@@ -68,6 +68,7 @@ type Engine struct {
 	prePairingState    protocol.ConnectionState
 	takeoverCount      int
 	lastTakeover       time.Time
+	lastStaleReconnect time.Time
 	autoReactivate     bool
 	reconnectScheduled bool
 	reconnectAttempts  int
@@ -231,7 +232,7 @@ func (e *Engine) Status() protocol.StatusResponse {
 	if e.state == protocol.StateAuthExpired || e.state == protocol.StateUnpaired || e.state == protocol.StatePairing {
 		paired = false
 	}
-	connected := !e.paused && (e.state == protocol.StateConnected || (e.client != nil && e.client.IsConnected()))
+	connected := !e.paused && e.state == protocol.StateConnected
 	st := protocol.StatusResponse{
 		State:           e.state,
 		Paired:          paired,
@@ -350,6 +351,7 @@ func (e *Engine) resetAccountStateLocked() {
 	e.simCards = nil
 	e.rawSIMCards = nil
 	e.takeoverCount = 0
+	e.lastStaleReconnect = time.Time{}
 	e.reconnectGen++
 	e.reconnectScheduled = false
 	e.reconnectAttempts = 0
@@ -662,7 +664,7 @@ func (e *Engine) connectWithAuthGuarded(auth *libgm.AuthData, checkGen bool, exp
 	}
 	clientCtx := e.newClientContextLocked()
 	c := libgm.NewClient(auth, nil, e.logger, exhttp.SensibleClientSettings)
-	c.BrowserDetails = defaultBrowserDetails()
+	configureClient(c)
 	var retiredDisconnectOnce sync.Once
 	c.SetEventHandler(func(rawEvt any) {
 		if e.isClientRetired(c) {
@@ -678,8 +680,11 @@ func (e *Engine) connectWithAuthGuarded(auth *libgm.AuthData, checkGen bool, exp
 	e.readyCh = make(chan struct{})
 	e.state = protocol.StateConnecting
 	e.statusMessage = "Connecting to Google Messages…"
+	mySessionGen := e.sessionGen
+	myReconnectGen := e.reconnectGen
 	e.mu.Unlock()
 	e.broadcastStatus()
+	e.startConnectWatchdog(c, mySessionGen, myReconnectGen, 20*time.Second)
 
 	go func() {
 		// Refresh cookies/config best-effort without failing connection if temporarily offline
@@ -826,7 +831,7 @@ func (e *Engine) StartGaiaPairing(req protocol.GaiaPairRequest) (*protocol.Pairi
 			auth.SetCookies(cookies)
 		}
 		attemptClient := libgm.NewClient(auth, nil, e.logger, exhttp.SensibleClientSettings)
-		attemptClient.BrowserDetails = defaultBrowserDetails()
+		configureClient(attemptClient)
 		attemptClient.GaiaHackyDeviceSwitcher = attempt
 		var retiredDisconnectOnce sync.Once
 		var abandoned atomic.Bool
@@ -987,6 +992,8 @@ func (e *Engine) StartGaiaPairing(req protocol.GaiaPairRequest) (*protocol.Pairi
 		e.readyCh = make(chan struct{})
 		clientCtx := e.newClientContextLocked()
 		stCopy := *e.activePairing
+		mySessionGen := e.sessionGen
+		myReconnectGen := e.reconnectGen
 		e.mu.Unlock()
 
 		if marshalErr != nil {
@@ -1028,6 +1035,7 @@ func (e *Engine) StartGaiaPairing(req protocol.GaiaPairRequest) (*protocol.Pairi
 			}
 		} else if e.isClientActive(c, clientCtx) {
 			_ = e.saveSessionForClient(c)
+			e.startConnectWatchdog(c, mySessionGen, myReconnectGen, 20*time.Second)
 		}
 	}()
 
@@ -1070,6 +1078,7 @@ func (e *Engine) StartQRPairing() (*protocol.PairingStatus, error) {
 
 	auth := libgm.NewAuthData()
 	c := libgm.NewClient(auth, nil, e.logger, exhttp.SensibleClientSettings)
+	configureClient(c)
 	var retiredDisconnectOnce sync.Once
 	var abandoned atomic.Bool
 	c.SetEventHandler(func(rawEvt any) {
@@ -1211,6 +1220,8 @@ func (e *Engine) handleQRPairComplete(c *libgm.Client, clientCtx context.Context
 	e.readyCh = make(chan struct{})
 	e.activePairing = &protocol.PairingStatus{Mode: "qr", Stage: "paired"}
 	stCopy := *e.activePairing
+	mySessionGen := e.sessionGen
+	myReconnectGen := e.reconnectGen
 	e.mu.Unlock()
 
 	_ = e.replaceSessionBytesLocked(sessionData)
@@ -1247,6 +1258,8 @@ func (e *Engine) handleQRPairComplete(c *libgm.Client, clientCtx context.Context
 			if e.setStateIfActiveClient(c, protocol.StateReconnecting, "Paired — connecting to phone…") {
 				e.scheduleReconnect(2 * time.Second)
 			}
+		} else if e.isClientActive(c, clientCtx) {
+			e.startConnectWatchdog(c, mySessionGen, myReconnectGen, 20*time.Second)
 		}
 	}()
 }
@@ -1440,10 +1453,10 @@ func (e *Engine) Resume(ctx context.Context) error {
 		}
 	}
 
-	// Wait briefly (up to 6s) for ListenRecovered/ClientReady so immediate follow-up actions succeed
+	// Wait briefly (up to 6s) for phone confirmation (or failure) so immediate follow-up actions succeed
 	e.mu.RLock()
 	ch := e.readyCh
-	done := e.state == protocol.StateConnected || isInactiveStateLocked(e.state)
+	done := e.state == protocol.StateConnected || e.state == protocol.StatePhoneOffline || e.state == protocol.StateBrowserTakeover || isInactiveStateLocked(e.state)
 	e.mu.RUnlock()
 	if done || ch == nil {
 		return nil
@@ -1477,11 +1490,14 @@ func (e *Engine) Reconnect(ctx context.Context) error {
 	clientCtx := e.newClientContextLocked()
 	e.state = protocol.StateReconnecting
 	e.statusMessage = "Reconnecting to phone…"
+	mySessionGen := e.sessionGen
+	myReconnectGen := e.reconnectGen
 	e.mu.Unlock()
 	e.broadcastStatus()
+	e.startConnectWatchdog(c, mySessionGen, myReconnectGen, 20*time.Second)
 
-	// IMPORTANT: c.Reconnect retains the passed context for the long-poll loop and does not verify network reachability;
-	// keep StateReconnecting until ListenRecovered/AlertType_BROWSER_ACTIVE confirms the live stream is open.
+	// IMPORTANT: c.Reconnect retains the passed context for the long-poll loop and does not verify phone reachability;
+	// keep StateReconnecting until the phone actually responds (FullSync/BROWSER_ACTIVE/PhoneRespondingAgain).
 	if err := e.reconnectClient(c, clientCtx); err != nil {
 		if !e.isClientActive(c, clientCtx) {
 			return nil
@@ -1534,18 +1550,27 @@ func (e *Engine) takeOverSession(ctx context.Context, expectedClient *libgm.Clie
 	e.mu.Unlock()
 
 	if err := c.SetActiveSession(ctx); err != nil {
+		if isAuthExpiredError(err) {
+			e.setStateIfActiveClient(c, protocol.StateAuthExpired, "Google session expired — please sign in again")
+		}
 		return err
 	}
 
 	e.mu.Lock()
 	stillActive := e.client == c && !e.paused && e.state != protocol.StateUnpaired && e.state != protocol.StatePairing && e.state != protocol.StateAuthExpired
+	var mySessionGen, myReconnectGen uint64
 	if stillActive {
-		e.state = protocol.StateConnected
-		e.statusMessage = "Connected"
+		// SetActiveSession is a one-way HTTP POST to Google and does not confirm the phone answered;
+		// wait for BROWSER_ACTIVE or FullSync to confirm the phone is actually connected.
+		e.state = protocol.StateConnecting
+		e.statusMessage = "Connecting to phone…"
+		mySessionGen = e.sessionGen
+		myReconnectGen = e.reconnectGen
 	}
 	e.mu.Unlock()
 	if stillActive {
 		e.broadcastStatus()
+		e.startConnectWatchdog(c, mySessionGen, myReconnectGen, 20*time.Second)
 		go e.FullSync(e.ctx)
 	}
 	return nil
@@ -1590,12 +1615,14 @@ func (e *Engine) scheduleReconnect(delay time.Duration) {
 				return
 			}
 			clientCtx := e.newClientContextLocked()
+			mySessionGen := e.sessionGen
 			e.mu.Unlock()
 
 			// Do NOT eagerly set StateConnected on nil error: libgm.Reconnect starts doLongPoll asynchronously,
-			// which emits ListenRecovered once the HTTP 200 stream actually opens (or ListenFatalError if fatal).
+			// and only an actual phone response confirms StateConnected.
 			err := e.reconnectClient(c, clientCtx)
 			if err == nil {
+				e.startConnectWatchdog(c, mySessionGen, myReconnectGen, 20*time.Second)
 				return
 			}
 			if !e.isClientActive(c, clientCtx) {
@@ -1606,6 +1633,9 @@ func (e *Engine) scheduleReconnect(delay time.Duration) {
 				return
 			}
 			e.logger.Warn().Err(err).Int("attempt", attempt+1).Msg("Reconnect attempt failed")
+			if attempt >= 1 {
+				e.markPhoneUnreachable(c, "Couldn't connect to Google Messages — retrying…")
+			}
 			backoff = min(backoff*2, 45*time.Second)
 		}
 	}()
@@ -1623,6 +1653,97 @@ func (e *Engine) handleEvent(rawEvt any) {
 
 func isInactiveStateLocked(st protocol.ConnectionState) bool {
 	return st == protocol.StatePairing || st == protocol.StateUnpaired || st == protocol.StateAuthExpired || st == protocol.StatePaused
+}
+
+func configureClient(c *libgm.Client) {
+	if c == nil {
+		return
+	}
+	c.BrowserDetails = defaultBrowserDetails()
+	// Alert after 2 missed ditto pings (~2 min) instead of libgm's default 4 (~8 min).
+	// Initial connect already alerts on the very first missed ping (!firstPingDone).
+	c.SetAlertTimeoutCount(2)
+}
+
+func (e *Engine) startConnectWatchdog(c *libgm.Client, expectedSessionGen, expectedReconnectGen uint64, timeout time.Duration) {
+	if c == nil || timeout <= 0 {
+		return
+	}
+	go func() {
+		select {
+		case <-e.ctx.Done():
+			return
+		case <-time.After(timeout):
+		}
+		e.mu.RLock()
+		stuck := e.client == c &&
+			!e.paused &&
+			e.sessionGen == expectedSessionGen &&
+			e.reconnectGen == expectedReconnectGen &&
+			(e.state == protocol.StateConnecting || e.state == protocol.StateReconnecting)
+		e.mu.RUnlock()
+		if stuck {
+			e.logger.Warn().Dur("timeout", timeout).Msg("Phone did not respond during connect — marking phone offline")
+			e.markPhoneUnreachable(c, "Couldn't connect to your phone — open Google Messages on Android")
+		}
+	}()
+}
+
+// confirmPhoneConnected transitions an active session into StateConnected ONLY when
+// genuine data or a response arrives from the paired Android phone.
+// Returns true only when this call caused a transition into StateConnected.
+func (e *Engine) confirmPhoneConnected(src *libgm.Client, msg string, allowFromTakeover bool) bool {
+	e.mu.Lock()
+	if e.paused || (src != nil && e.client != src) || isInactiveStateLocked(e.state) {
+		e.mu.Unlock()
+		return false
+	}
+	if e.state == protocol.StateConnected {
+		e.mu.Unlock()
+		return false
+	}
+	if e.state == protocol.StateBrowserTakeover && !allowFromTakeover {
+		e.mu.Unlock()
+		return false
+	}
+	if msg == "" {
+		msg = "Connected"
+	}
+	e.state = protocol.StateConnected
+	e.statusMessage = msg
+	if e.activePairing != nil && e.activePairing.Stage != "failed" && e.activePairing.Stage != "cancelled" {
+		e.activePairing = nil
+	}
+	if allowFromTakeover {
+		e.takeoverCount = 0
+	}
+	e.reconnectAttempts = 0
+	e.closeReadyChLocked()
+	e.mu.Unlock()
+	e.broadcastStatus()
+	return true
+}
+
+// markPhoneUnreachable transitions an active session to StatePhoneOffline with a clear message
+// without overriding inactive states or StateBrowserTakeover.
+func (e *Engine) markPhoneUnreachable(src *libgm.Client, msg string) bool {
+	e.mu.Lock()
+	if e.paused || (src != nil && e.client != src) || isInactiveStateLocked(e.state) || e.state == protocol.StateBrowserTakeover {
+		e.mu.Unlock()
+		return false
+	}
+	if msg == "" {
+		msg = "Couldn't connect to your phone — open Google Messages on Android"
+	}
+	changed := e.state != protocol.StatePhoneOffline || e.statusMessage != msg
+	e.state = protocol.StatePhoneOffline
+	e.statusMessage = msg
+	e.closeReadyChLocked()
+	e.mu.Unlock()
+	if changed {
+		e.broadcastStatus()
+	}
+	return true
 }
 
 func (e *Engine) setStateIfActiveClient(src *libgm.Client, state protocol.ConnectionState, msg string) bool {
@@ -1736,14 +1857,17 @@ func (e *Engine) handleEventWithClient(src *libgm.Client, rawEvt any) {
 			e.mu.Unlock()
 			return
 		}
-		e.state = protocol.StateConnected
-		e.statusMessage = "Connected & synced"
-		if e.activePairing != nil && e.activePairing.Stage != "failed" && e.activePairing.Stage != "cancelled" {
-			e.activePairing = nil
+		hasPhoneData := len(evt.Conversations) > 0
+		if hasPhoneData {
+			e.state = protocol.StateConnected
+			e.statusMessage = "Connected & synced"
+			if e.activePairing != nil && e.activePairing.Stage != "failed" && e.activePairing.Stage != "cancelled" {
+				e.activePairing = nil
+			}
+			e.takeoverCount = 0
+			e.reconnectAttempts = 0
+			e.closeReadyChLocked()
 		}
-		e.takeoverCount = 0
-		e.reconnectAttempts = 0
-		e.closeReadyChLocked()
 		e.mu.Unlock()
 
 		if c != nil && e.isEventSourceActive(src) {
@@ -1766,7 +1890,9 @@ func (e *Engine) handleEventWithClient(src *libgm.Client, rawEvt any) {
 		}
 		e.broadcastStatus()
 		go e.FullSync(e.ctx)
-		go e.flushOutbox()
+		if hasPhoneData {
+			go e.flushOutbox()
+		}
 
 	case *events.AuthTokenRefreshed:
 		e.mu.RLock()
@@ -1802,16 +1928,55 @@ func (e *Engine) handleEventWithClient(src *libgm.Client, rawEvt any) {
 		}
 
 	case *events.ListenRecovered:
-		if e.setStateIfActiveClient(src, protocol.StateConnected, "Connected") {
+		// ListenRecovered ONLY confirms the HTTP long-poll stream to Google's Tachyon server opened —
+		// it does NOT prove the paired Android phone is reachable. Never mark StateConnected here!
+		// Instead, keep the current state (or update status message while connecting/reconnecting)
+		// and probe the phone via FullSync, which promotes to StateConnected only if the phone responds.
+		e.mu.Lock()
+		if e.paused || (src != nil && e.client != src) || isInactiveStateLocked(e.state) {
+			e.mu.Unlock()
+			return
+		}
+		st := e.state
+		shouldBroadcast := false
+		shouldProbe := false
+		switch st {
+		case protocol.StateConnected:
+			shouldProbe = true
+		case protocol.StateConnecting, protocol.StateReconnecting:
+			e.statusMessage = "Waiting for phone to respond…"
+			shouldBroadcast = true
+			shouldProbe = true
+		case protocol.StatePhoneOffline:
+			// Stay honestly in StatePhoneOffline while probing whether the phone came back online.
+			shouldProbe = true
+		case protocol.StateBrowserTakeover:
+			// Stay in StateBrowserTakeover until user takes over or phone sends BROWSER_ACTIVE.
+		}
+		e.mu.Unlock()
+		if shouldBroadcast {
+			e.broadcastStatus()
+		}
+		if shouldProbe {
 			go e.FullSync(e.ctx)
-			go e.flushOutbox()
+			if st == protocol.StateConnected {
+				go e.flushOutbox()
+			}
+		}
+
+	case *events.PingFailed:
+		e.logger.Warn().Err(evt.Error).Int("error_count", evt.ErrorCount).Msg("libgm PingFailed")
+		if isAuthExpiredError(evt.Error) {
+			e.setStateIfActiveClient(src, protocol.StateAuthExpired, "Google session expired — please sign in again")
+		} else if evt.ErrorCount == 0 || evt.ErrorCount >= 2 {
+			e.markPhoneUnreachable(src, "Couldn't connect to your phone — check internet and Google Messages on Android")
 		}
 
 	case *events.PhoneNotResponding:
-		e.setStateIfActiveClient(src, protocol.StatePhoneOffline, "Waiting for Android phone…")
+		e.markPhoneUnreachable(src, "Couldn't connect to your phone — open Google Messages on Android")
 
 	case *events.PhoneRespondingAgain:
-		if e.setStateIfActiveClient(src, protocol.StateConnected, "Phone back online") {
+		if e.confirmPhoneConnected(src, "Phone back online", false) {
 			go e.FullSync(e.ctx)
 			go e.flushOutbox()
 		}
@@ -1827,11 +1992,18 @@ func (e *Engine) handleEventWithClient(src *libgm.Client, rawEvt any) {
 			return
 		}
 		e.handleSettings(evt)
+		if e.confirmPhoneConnected(src, "Connected", false) {
+			go e.FullSync(e.ctx)
+			go e.flushOutbox()
+		}
 
 	case *gmproto.Conversation:
 		convEpoch := e.store.Epoch()
 		if !e.isEventSourceActive(src) {
 			return
+		}
+		if e.confirmPhoneConnected(src, "Connected", false) {
+			go e.flushOutbox()
 		}
 		if evt.GetStatus() == gmproto.ConversationStatus_DELETED {
 			convID := evt.GetConversationID()
@@ -1876,6 +2048,9 @@ func (e *Engine) handleEventWithClient(src *libgm.Client, rawEvt any) {
 		msgEpoch := e.store.Epoch()
 		if evt.Message == nil || !e.isEventSourceActive(src) {
 			return
+		}
+		if e.confirmPhoneConnected(src, "Connected", false) {
+			go e.flushOutbox()
 		}
 		rawStatus := evt.Message.GetMessageStatus().GetStatus()
 		if isDeletedMessageStatus(rawStatus) {
@@ -2090,23 +2265,29 @@ func (e *Engine) handleUserAlert(src *libgm.Client, evt *gmproto.UserAlertEvent)
 		}
 		return
 	case gmproto.AlertType_BROWSER_ACTIVE:
-		if !inactive {
-			e.state = protocol.StateConnected
-			e.statusMessage = "Connected"
-			if e.activePairing != nil && e.activePairing.Stage != "failed" && e.activePairing.Stage != "cancelled" {
-				e.activePairing = nil
-			}
-			e.reconnectAttempts = 0
-			e.closeReadyChLocked()
+		e.mu.Unlock()
+		if !inactive && e.confirmPhoneConnected(src, "Connected", true) {
+			go e.FullSync(e.ctx)
+			go e.flushOutbox()
 		}
+		return
 	case gmproto.AlertType_MOBILE_DATABASE_SYNC_STARTED,
 		gmproto.AlertType_MOBILE_DATABASE_SYNCING:
 		e.phoneSyncing = true
 	case gmproto.AlertType_MOBILE_DATABASE_SYNC_COMPLETE:
 		e.phoneSyncing = false
 		e.lastSyncAt = protocol.NowMs()
+	default:
+		e.mu.Unlock()
+		return
 	}
+	shouldPromote := !inactive && (e.state == protocol.StateConnecting || e.state == protocol.StateReconnecting || e.state == protocol.StatePhoneOffline)
 	e.mu.Unlock()
+	if shouldPromote && e.confirmPhoneConnected(src, "Connected", false) {
+		go e.FullSync(e.ctx)
+		go e.flushOutbox()
+		return
+	}
 	e.broadcastStatus()
 }
 
@@ -2220,7 +2401,7 @@ func (e *Engine) FullSync(ctx context.Context) error {
 			e.fullSyncSessionCtx = nil
 		}
 		clientAlive := e.client == c && !e.paused
-		active := clientAlive && (syncCtx.Err() == nil || inboxSynced)
+		active := clientAlive && inboxSynced
 		if active {
 			e.lastSyncAt = protocol.NowMs()
 		}
@@ -2238,20 +2419,39 @@ func (e *Engine) FullSync(ctx context.Context) error {
 	// so the phone does not overwrite them back to unread during FullSync.
 	e.flushPendingMarkReads(syncCtx, c)
 
-	// 1. Sync Inbox conversations
+	// 1. Sync Inbox conversations (bounded to 15s so an unreachable phone fails fast and honestly)
 	syncStartedAt := time.Now()
-	inboxResp, err := c.ListConversations(syncCtx, &gmproto.ListConversationsRequest{
+	inboxCtx, inboxCancel := context.WithTimeout(syncCtx, 15*time.Second)
+	inboxResp, err := c.ListConversations(inboxCtx, &gmproto.ListConversationsRequest{
 		Count:  75,
 		Folder: gmproto.ListConversationsRequest_INBOX,
 	})
+	inboxCancel()
 	if err != nil {
 		e.logger.Warn().Err(err).Msg("Failed to list inbox conversations")
+		if e.isClientActive(c, syncCtx) {
+			if isAuthExpiredError(err) {
+				e.setStateIfActiveClient(c, protocol.StateAuthExpired, "Google session expired — please sign in again")
+			} else if isTimeoutOrUnresponsiveError(err) {
+				e.markPhoneUnreachable(c, "Couldn't connect to your phone — open Google Messages on Android")
+			} else {
+				e.mu.RLock()
+				connecting := e.state == protocol.StateConnecting || e.state == protocol.StateReconnecting
+				e.mu.RUnlock()
+				if connecting {
+					e.markPhoneUnreachable(c, "Couldn't connect to your phone — check your internet connection")
+				}
+			}
+		}
 		return err
 	}
 	if !e.isClientActive(c, syncCtx) {
 		return nil
 	}
 	inboxSynced = true
+	if e.confirmPhoneConnected(c, "Connected", false) {
+		go e.flushOutbox()
+	}
 	type backfillCandidate struct {
 		id     string
 		lastTS int64
@@ -2941,6 +3141,9 @@ func (e *Engine) SendMessage(ctx context.Context, req protocol.SendMessageReques
 		queuedCopy := optimistic
 		e.broadcast(protocol.Event{Type: "message", Timestamp: protocol.NowMs(), ConversationID: req.ConversationID, Message: &queuedCopy})
 		e.broadcastStatus()
+		if isTimeoutOrUnresponsiveError(err) {
+			e.recoverStaleSessionOnTimeout(nil)
+		}
 		retCopy := optimistic
 		return &retCopy, nil
 	}
@@ -4167,7 +4370,8 @@ func (e *Engine) flushOutbox() {
 	defer e.outboxMu.Unlock()
 
 	e.mu.RLock()
-	ready := e.state == protocol.StateConnected && e.client != nil
+	c := e.client
+	ready := e.state == protocol.StateConnected && c != nil
 	flushAccountGen := e.accountGen
 	e.mu.RUnlock()
 	if !ready {
@@ -4200,7 +4404,8 @@ func (e *Engine) flushOutbox() {
 		e.outboxClaimMu.Unlock()
 
 		conv, _ := e.store.GetConversation(item.ConversationID)
-		ctx, cancel := context.WithTimeout(e.ctx, 15*time.Second)
+		// Allow >15s so libgm's internal pingShortCircuitTimeout fires before our context cancels
+		ctx, cancel := context.WithTimeout(e.ctx, 25*time.Second)
 		sendResp, err := e.sendLiveText(ctx, protocol.SendMessageRequest{
 			ConversationID: item.ConversationID,
 			Text:           item.Text,
@@ -4296,8 +4501,48 @@ func (e *Engine) flushOutbox() {
 			if exhausted {
 				e.broadcastStatus()
 			}
+			if isTimeoutOrUnresponsiveError(err) {
+				// Avoid burning attempts on remaining queued items over a zombie session; reconnect once cleanly.
+				e.recoverStaleSessionOnTimeout(c)
+				break
+			}
 		}
 	}
+}
+
+func isTimeoutOrUnresponsiveError(err error) bool {
+	if err == nil {
+		return false
+	}
+	return errors.Is(err, context.DeadlineExceeded) ||
+		errors.Is(err, libgm.ErrNoServerResponse) ||
+		errors.Is(err, libgm.ErrPhoneNotResponding)
+}
+
+func (e *Engine) recoverStaleSessionOnTimeout(expectedClient *libgm.Client) {
+	e.mu.Lock()
+	if e.paused || e.client == nil || (expectedClient != nil && e.client != expectedClient) || isInactiveStateLocked(e.state) {
+		e.mu.Unlock()
+		return
+	}
+	c := e.client
+	throttled := time.Since(e.lastStaleReconnect) < 45*time.Second
+	if !throttled && e.state == protocol.StateConnected {
+		e.lastStaleReconnect = time.Now()
+		e.mu.Unlock()
+
+		e.logger.Warn().Msg("Phone did not respond to send RPC — triggering automatic session reconnect")
+		go func() {
+			ctx, cancel := context.WithTimeout(e.ctx, 20*time.Second)
+			defer cancel()
+			_ = e.Reconnect(ctx)
+		}()
+		return
+	}
+	e.mu.Unlock()
+
+	// Even when reconnect is throttled, never keep showing green Connected after a send timeout.
+	e.markPhoneUnreachable(c, "Phone not responding — open Google Messages on Android")
 }
 
 // Protobuf -> Protocol Conversion

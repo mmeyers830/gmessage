@@ -19,7 +19,7 @@ public enum ConnectionState: String, Codable, Sendable, Equatable {
         case .connecting: return "Connecting…"
         case .syncing: return "Syncing…"
         case .connected: return "Connected"
-        case .phoneOffline: return "Phone Offline"
+        case .phoneOffline: return "Can't Reach Phone"
         case .browserTakeover: return "Active Elsewhere"
         case .reconnecting: return "Reconnecting…"
         case .paused: return "Paused (Phone Alerts)"
@@ -161,6 +161,24 @@ public struct MediaAttachment: Codable, Sendable, Identifiable, Hashable {
     public var isImage: Bool { mimeType.hasPrefix("image/") }
     public var isVideo: Bool { mimeType.hasPrefix("video/") }
     public var isAudio: Bool { mimeType.hasPrefix("audio/") }
+
+    /// True when `localPath` points to a tiny inline protobuf blur preview (e.g. 60x80 `inline_*.heic`)
+    /// rather than a full local file saved on disk.
+    public var isInlinePreviewPath: Bool {
+        guard let localPath, !localPath.isEmpty else { return false }
+        return URL(fileURLWithPath: localPath).lastPathComponent.hasPrefix("inline_")
+    }
+
+    /// True when a full or remote-thumbnail media blob can be fetched from Google's media CDN.
+    public var hasRemoteMedia: Bool {
+        if !mediaId.isEmpty && !mediaId.hasPrefix("inline_") {
+            return true
+        }
+        if let thumb = thumbnailMediaId, !thumb.isEmpty {
+            return true
+        }
+        return false
+    }
 
     public var isRenderable: Bool {
         if mimeType.lowercased().hasPrefix("apple/plugin:") &&

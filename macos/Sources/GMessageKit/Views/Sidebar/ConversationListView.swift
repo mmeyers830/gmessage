@@ -372,7 +372,8 @@ public struct ConversationListView: View {
                     Text(msg)
                         .font(.system(size: 10))
                         .foregroundStyle(.secondary)
-                        .lineLimit(1)
+                        .lineLimit(2)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
             }
 
@@ -405,6 +406,12 @@ public struct ConversationListView: View {
                 }
                 .buttonStyle(.borderless)
                 .help("Pause Sync (Phone Alerts Only)")
+            } else if state.status.state == .phoneOffline {
+                Button("Retry") {
+                    Task { await state.reconnectAndSync() }
+                }
+                .controlSize(.small)
+                .buttonStyle(.bordered)
             } else if !state.status.state.isHealthy {
                 Button {
                     Task { await state.reconnectAndSync() }
@@ -425,8 +432,8 @@ public struct ConversationListView: View {
         case .connected: return .green
         case .paused: return .blue
         case .syncing, .connecting, .reconnecting, .pairing: return .orange
-        case .browserTakeover, .phoneOffline: return .yellow
-        case .unpaired, .authExpired: return .red
+        case .browserTakeover: return .yellow
+        case .phoneOffline, .unpaired, .authExpired: return .red
         }
     }
 

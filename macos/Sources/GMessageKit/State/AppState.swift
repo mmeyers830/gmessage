@@ -168,6 +168,7 @@ public final class AppState {
     private var prewarmTask: Task<Void, Never>?
     private var lastPhoneRefreshAt: [String: Date] = [:]
     private var phoneRefreshTasks: [String: Task<Void, Never>] = [:]
+    private var retryingMessageIds: Set<String> = []
     private var networkReconnectTask: Task<Void, Never>?
     private var searchTask: Task<Void, Never>?
     private var toastTask: Task<Void, Never>?
@@ -575,6 +576,7 @@ public final class AppState {
         for (_, t) in phoneRefreshTasks { t.cancel() }
         phoneRefreshTasks.removeAll()
         lastPhoneRefreshAt.removeAll()
+        retryingMessageIds.removeAll()
         appActivatedReadTask?.cancel()
         appActivatedReadTask = nil
         syncPowerTaskGen &+= 1
@@ -715,6 +717,7 @@ public final class AppState {
         for (_, t) in phoneRefreshTasks { t.cancel() }
         phoneRefreshTasks.removeAll()
         lastPhoneRefreshAt.removeAll()
+        retryingMessageIds.removeAll()
         appActivatedReadTask?.cancel()
         appActivatedReadTask = nil
         manuallyMarkedUnreadIds.removeAll()
@@ -1799,10 +1802,14 @@ public final class AppState {
 
     public func retryFailedMessage(_ message: Message) async {
         guard let api else { return }
+        guard !retryingMessageIds.contains(message.id) else { return }
         guard canSendMessages else {
             showToast("Pair Google Messages to send")
             return
         }
+        retryingMessageIds.insert(message.id)
+        defer { retryingMessageIds.remove(message.id) }
+
         let gen = accountGeneration
         if status.state == .paused {
             await resumeSync(clearManual: true)
@@ -1812,6 +1819,7 @@ public final class AppState {
                 return
             }
         }
+        let isLocalTmp = message.id.hasPrefix("tmp_") || (message.tmpId.map { !$0.isEmpty && message.id == $0 } ?? false)
         if let att = message.attachments?.first,
            let localPath = att.localPath,
            FileManager.default.fileExists(atPath: localPath) {
@@ -1840,16 +1848,22 @@ public final class AppState {
             }
         } else if !message.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             do {
+                // Reuse the existing tmpId for local failed rows so Retry updates the bubble in-place
+                // (failed -> sending -> sent/queued) without ever creating a duplicate message.
+                let reuseTmpId = isLocalTmp ? message.id : nil
                 let resent = try await api.sendMessage(
                     conversationId: message.conversationId,
                     text: message.text.trimmingCharacters(in: .whitespacesAndNewlines),
+                    tmpId: reuseTmpId,
                     replyToId: message.replyTo?.messageId,
                     preserveDraft: true
                 )
                 guard gen == accountGeneration else { return }
-                try? await api.deleteMessage(conversationId: message.conversationId, messageId: message.id)
-                guard gen == accountGeneration else { return }
-                messagesByConversation[message.conversationId]?.removeAll(where: { $0.id == message.id })
+                if reuseTmpId == nil {
+                    try? await api.deleteMessage(conversationId: message.conversationId, messageId: message.id)
+                    guard gen == accountGeneration else { return }
+                    messagesByConversation[message.conversationId]?.removeAll(where: { $0.id == message.id })
+                }
                 upsertLocalMessage(resent)
             } catch {
                 guard gen == accountGeneration else { return }

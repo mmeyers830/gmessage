@@ -961,4 +961,55 @@ struct GMessageTests {
         let summary = state.reactionTooltipSummary(for: [qReaction, multiReaction], in: groupConv)
         #expect(summary == "❓ Mike Meyers\n❤️ You, Wifey, Missy Miller")
     }
+
+    @Test("Inline blur preview paths yield to remote media/thumbnail IDs while real local files stay local")
+    func inlinePreviewDetectionPrefersRemoteMedia() {
+        let inlineWithRemoteThumb = MediaAttachment(
+            mediaId: "",
+            thumbnailMediaId: "d92a4188/thumb123",
+            fileName: "IMG_3557.heic",
+            mimeType: "image/heic",
+            size: 2_353_561,
+            width: 4284,
+            height: 5712,
+            decryptionKeyB64: nil,
+            thumbKeyB64: "abc==",
+            localPath: "/tmp/media/inline_a6dcee6454d6e2e51899f480.heic",
+            actionMessageId: "110540"
+        )
+        #expect(inlineWithRemoteThumb.isInlinePreviewPath == true)
+        #expect(inlineWithRemoteThumb.hasRemoteMedia == true)
+
+        let inlineOnly = MediaAttachment(
+            mediaId: "inline_a6dcee6454d6e2e51899f480",
+            thumbnailMediaId: nil,
+            fileName: "photo.jpg",
+            mimeType: "image/jpeg",
+            size: 2800,
+            width: 60,
+            height: 80,
+            decryptionKeyB64: nil,
+            thumbKeyB64: nil,
+            localPath: "/tmp/media/inline_a6dcee6454d6e2e51899f480.jpg",
+            actionMessageId: nil
+        )
+        #expect(inlineOnly.isInlinePreviewPath == true)
+        #expect(inlineOnly.hasRemoteMedia == false)
+
+        let outgoingLocalPhoto = MediaAttachment(
+            mediaId: "",
+            thumbnailMediaId: nil,
+            fileName: "vacation.jpg",
+            mimeType: "image/jpeg",
+            size: 1_200_000,
+            width: 2048,
+            height: 1536,
+            decryptionKeyB64: nil,
+            thumbKeyB64: nil,
+            localPath: "/tmp/media/sent_12345.jpg",
+            actionMessageId: nil
+        )
+        #expect(outgoingLocalPhoto.isInlinePreviewPath == false)
+        #expect(outgoingLocalPhoto.hasRemoteMedia == false)
+    }
 }

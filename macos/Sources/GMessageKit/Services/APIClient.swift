@@ -210,17 +210,18 @@ public actor APIClient {
         try await requestVoid(["api", "media", "request-full"], method: "POST", body: data)
     }
 
-    public func sendMessage(conversationId: String, text: String, replyToId: String? = nil, forceRcs: Bool = false, simNumber: Int32 = 0, preserveDraft: Bool = false, draftSeq: UInt64? = nil) async throws -> Message {
+    public func sendMessage(conversationId: String, text: String, tmpId: String? = nil, replyToId: String? = nil, forceRcs: Bool = false, simNumber: Int32 = 0, preserveDraft: Bool = false, draftSeq: UInt64? = nil) async throws -> Message {
         struct Body: Encodable {
             let conversationId: String
             let text: String
+            let tmpId: String?
             let replyToId: String?
             let forceRcs: Bool
             let simNumber: Int32
             let preserveDraft: Bool
             let draftSeq: UInt64?
         }
-        let data = try encoder.encode(Body(conversationId: conversationId, text: text, replyToId: replyToId, forceRcs: forceRcs, simNumber: simNumber, preserveDraft: preserveDraft, draftSeq: draftSeq))
+        let data = try encoder.encode(Body(conversationId: conversationId, text: text, tmpId: tmpId, replyToId: replyToId, forceRcs: forceRcs, simNumber: simNumber, preserveDraft: preserveDraft, draftSeq: draftSeq))
         return try await request("api/messages/send", method: "POST", body: data)
     }
 
@@ -374,7 +375,10 @@ public actor APIClient {
     }
 
     public func downloadMediaToTempFile(attachment: MediaAttachment) async throws -> URL {
-        if let localPath = attachment.localPath, FileManager.default.fileExists(atPath: localPath) {
+        // Never short-circuit to a tiny 60x80 inline protobuf preview when a crisp remote media/thumbnail ID exists
+        if let localPath = attachment.localPath,
+           FileManager.default.fileExists(atPath: localPath),
+           (!attachment.isInlinePreviewPath || !attachment.hasRemoteMedia) {
             return URL(fileURLWithPath: localPath)
         }
         let candidates = [
@@ -413,6 +417,9 @@ public actor APIClient {
         }
 
         guard let data = downloadedData else {
+            if let localPath = attachment.localPath, FileManager.default.fileExists(atPath: localPath) {
+                return URL(fileURLWithPath: localPath)
+            }
             throw lastError
         }
         let effectiveMime = (responseMime?.isEmpty == false && responseMime != "application/octet-stream")

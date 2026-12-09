@@ -439,10 +439,44 @@ public struct MessageBubbleView: View {
             }
             .help("Click to open GIF in Quick Look")
         } else if att.isImage {
-            if let local = att.localPath, let img = NSImage(contentsOfFile: local) {
+            if att.hasRemoteMedia, state.api?.mediaURL(for: att, thumbnail: false) != nil {
+                RemoteMediaImageView(
+                    attachment: att,
+                    api: state.api,
+                    contentMode: .fill,
+                    maxFittedSize: CGSize(width: 300, height: 340),
+                    inlinePlaceholderPath: att.isInlinePreviewPath ? att.localPath : nil,
+                    retryToken: state.status.connected
+                ) {
+                    if let local = att.localPath, let img = NSImage(contentsOfFile: local) {
+                        let fitted = Self.fittedMediaSize(
+                            width: att.width.map(CGFloat.init) ?? img.size.width,
+                            height: att.height.map(CGFloat.init) ?? img.size.height,
+                            maxWidth: 300,
+                            maxHeight: 340
+                        )
+                        Image(nsImage: img)
+                            .resizable()
+                            .scaledToFill()
+                            .frame(width: fitted.width, height: fitted.height)
+                            .clipped()
+                    } else {
+                        mediaFileRow(att, icon: "photo", onBubble: false)
+                    }
+                }
+                .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 16, style: .continuous)
+                        .strokeBorder(Color.primary.opacity(0.09), lineWidth: 0.5)
+                )
+                .onTapGesture {
+                    state.openQuickLook(for: att)
+                }
+                .help("Click to open in Quick Look")
+            } else if let local = att.localPath, let img = NSImage(contentsOfFile: local) {
                 let fitted = Self.fittedMediaSize(
-                    width: img.size.width,
-                    height: img.size.height,
+                    width: att.width.map(CGFloat.init) ?? img.size.width,
+                    height: att.height.map(CGFloat.init) ?? img.size.height,
                     maxWidth: 300,
                     maxHeight: 340
                 )
@@ -460,25 +494,6 @@ public struct MessageBubbleView: View {
                         state.openQuickLook(for: att)
                     }
                     .help("Click to open in Quick Look")
-            } else if state.api?.mediaURL(for: att, thumbnail: false) != nil {
-                RemoteMediaImageView(
-                    attachment: att,
-                    api: state.api,
-                    contentMode: .fill,
-                    maxFittedSize: CGSize(width: 300, height: 340),
-                    retryToken: state.status.connected
-                ) {
-                    mediaFileRow(att, icon: "photo", onBubble: false)
-                }
-                .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
-                .overlay(
-                    RoundedRectangle(cornerRadius: 16, style: .continuous)
-                        .strokeBorder(Color.primary.opacity(0.09), lineWidth: 0.5)
-                )
-                .onTapGesture {
-                    state.openQuickLook(for: att)
-                }
-                .help("Click to open in Quick Look")
             } else if let actionId = att.actionMessageId, !actionId.isEmpty {
                 Button {
                     Task { await state.requestFullSizeMedia(messageId: message.id, actionMessageId: actionId) }
@@ -877,6 +892,7 @@ struct RemoteMediaImageView<Fallback: View>: View {
     var contentMode: ContentMode = .fit
     var placeholderSize: CGSize? = CGSize(width: 220, height: 150)
     var maxFittedSize: CGSize? = nil
+    var inlinePlaceholderPath: String? = nil
     var retryToken: Bool = true
     @ViewBuilder let fallback: () -> Fallback
 
@@ -920,13 +936,24 @@ struct RemoteMediaImageView<Fallback: View>: View {
                 fallback()
             } else {
                 let sz = loadingFrameSize
-                RoundedRectangle(cornerRadius: 14, style: .continuous)
-                    .fill(Color.secondary.opacity(0.14))
-                    .frame(width: sz?.width, height: sz?.height)
-                    .overlay(ProgressView().controlSize(.small))
+                ZStack {
+                    if let path = inlinePlaceholderPath, let preview = NSImage(contentsOfFile: path) {
+                        Image(nsImage: preview)
+                            .resizable()
+                            .aspectRatio(contentMode: contentMode)
+                            .frame(width: sz?.width, height: sz?.height)
+                            .blur(radius: 4)
+                            .clipped()
+                    } else {
+                        RoundedRectangle(cornerRadius: 14, style: .continuous)
+                            .fill(Color.secondary.opacity(0.14))
+                            .frame(width: sz?.width, height: sz?.height)
+                    }
+                    ProgressView().controlSize(.small)
+                }
             }
         }
-        .task(id: "\(attachment.id)-\(retryToken)") {
+        .task(id: "\(attachment.mediaId)-\(attachment.thumbnailMediaId ?? "")-\(retryToken)") {
             await load()
         }
     }

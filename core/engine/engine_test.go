@@ -3,11 +3,13 @@ package engine
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"os"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/rs/zerolog"
 	"go.mau.fi/mautrix-gmessages/pkg/libgm"
@@ -705,7 +707,8 @@ func TestSecurityCacheKeysOfflineGuardsAndDeletePreview(t *testing.T) {
 		t.Fatalf("expected StatePairing to survive transient connection events, got %q", eng.Status().State)
 	}
 
-	// Regression: ListenRecovered must close readyCh and clear activePairing (so Resume() doesn't stall 6s)
+	// Regression: ListenRecovered only means Google's long-poll stream opened — it must NOT falsely report StateConnected.
+	// Only an actual phone confirmation (e.g., BROWSER_ACTIVE or PhoneRespondingAgain) may set StateConnected, close readyCh, and clear activePairing.
 	eng.mu.Lock()
 	eng.state = protocol.StateConnecting
 	eng.paused = false
@@ -715,13 +718,17 @@ func TestSecurityCacheKeysOfflineGuardsAndDeletePreview(t *testing.T) {
 	readyCh := eng.readyCh
 	eng.mu.Unlock()
 	eng.handleEvent(&events.ListenRecovered{})
+	if stResp := eng.Status(); stResp.State != protocol.StateConnecting || stResp.Connected {
+		t.Fatalf("expected ListenRecovered to keep StateConnecting (Connected=false), got %+v", stResp)
+	}
+	eng.handleEvent(&gmproto.UserAlertEvent{AlertType: gmproto.AlertType_BROWSER_ACTIVE})
 	select {
 	case <-readyCh:
 	default:
-		t.Fatalf("expected ListenRecovered to close readyCh immediately")
+		t.Fatalf("expected BROWSER_ACTIVE phone confirmation to close readyCh immediately")
 	}
-	if stResp := eng.Status(); stResp.State != protocol.StateConnected || stResp.ActivePairing != nil {
-		t.Fatalf("expected StateConnected and nil ActivePairing after ListenRecovered, got %+v", stResp)
+	if stResp := eng.Status(); stResp.State != protocol.StateConnected || !stResp.Connected || stResp.ActivePairing != nil {
+		t.Fatalf("expected StateConnected (Connected=true) and nil ActivePairing after BROWSER_ACTIVE, got %+v", stResp)
 	}
 
 	// Regression: stale sessionGen passed to connectWithAuthGuarded must not overwrite StateUnpaired
@@ -973,5 +980,105 @@ func TestGroupMMSRehomingAndSkippingEmptyDownloadingStub(t *testing.T) {
 	}
 	if !sawDeletedFromDM || !sawMsgInGroup {
 		t.Fatalf("expected both message_deleted(dm-3) and message(grp-92) SSE events, got deleted=%v msg=%v", sawDeletedFromDM, sawMsgInGroup)
+	}
+
+	if !isTimeoutOrUnresponsiveError(context.DeadlineExceeded) {
+		t.Fatalf("expected context.DeadlineExceeded to trigger stale session recovery")
+	}
+	if !isTimeoutOrUnresponsiveError(libgm.ErrNoServerResponse) || !isTimeoutOrUnresponsiveError(libgm.ErrPhoneNotResponding) {
+		t.Fatalf("expected libgm timeout/unresponsive errors to trigger stale session recovery")
+	}
+	if isTimeoutOrUnresponsiveError(context.Canceled) {
+		t.Fatalf("expected context.Canceled not to trigger stale session recovery")
+	}
+}
+
+func TestHonestConnectionStateTransitions(t *testing.T) {
+	st, err := store.Open(t.TempDir())
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer st.Close()
+	eng := New(st, zerolog.New(io.Discard))
+	defer eng.Close()
+
+	// 1. ListenRecovered while StatePhoneOffline must NEVER falsely flip back to StateConnected
+	eng.mu.Lock()
+	eng.state = protocol.StatePhoneOffline
+	eng.statusMessage = "Couldn't connect to your phone"
+	eng.mu.Unlock()
+	eng.handleEvent(&events.ListenRecovered{})
+	if s := eng.Status(); s.State != protocol.StatePhoneOffline || s.Connected {
+		t.Fatalf("expected ListenRecovered during StatePhoneOffline to stay offline (Connected=false), got %+v", s)
+	}
+
+	// 2. ListenRecovered while StateReconnecting stays StateReconnecting until phone actually answers
+	eng.mu.Lock()
+	eng.state = protocol.StateReconnecting
+	eng.mu.Unlock()
+	eng.handleEvent(&events.ListenRecovered{})
+	if s := eng.Status(); s.State != protocol.StateReconnecting || s.Connected {
+		t.Fatalf("expected ListenRecovered during StateReconnecting to stay reconnecting (Connected=false), got %+v", s)
+	}
+
+	// 3. PingFailed from postConnect (ErrorCount==0) transitions honestly to StatePhoneOffline
+	eng.handleEvent(&events.PingFailed{Error: errors.New("failed to set active session: timeout"), ErrorCount: 0})
+	if s := eng.Status(); s.State != protocol.StatePhoneOffline || s.Connected {
+		t.Fatalf("expected PingFailed(ErrorCount=0) -> StatePhoneOffline, got %+v", s)
+	}
+
+	// 4. PhoneRespondingAgain promotes StatePhoneOffline -> StateConnected
+	eng.handleEvent(&events.PhoneRespondingAgain{})
+	if s := eng.Status(); s.State != protocol.StateConnected || !s.Connected {
+		t.Fatalf("expected PhoneRespondingAgain -> StateConnected, got %+v", s)
+	}
+
+	// 5. PhoneNotResponding drops StateConnected -> StatePhoneOffline and closes readyCh
+	eng.mu.Lock()
+	eng.readyCh = make(chan struct{})
+	readyCh := eng.readyCh
+	eng.mu.Unlock()
+	eng.handleEvent(&events.PhoneNotResponding{})
+	if s := eng.Status(); s.State != protocol.StatePhoneOffline || s.Connected {
+		t.Fatalf("expected PhoneNotResponding -> StatePhoneOffline (Connected=false), got %+v", s)
+	}
+	select {
+	case <-readyCh:
+	default:
+		t.Fatalf("expected PhoneNotResponding to close readyCh so Resume() doesn't stall")
+	}
+
+	// 6. Phone-originated Settings payload confirms phone connectivity and promotes back to StateConnected
+	eng.handleEvent(&gmproto.Settings{})
+	if s := eng.Status(); s.State != protocol.StateConnected || !s.Connected {
+		t.Fatalf("expected Settings from phone -> StateConnected, got %+v", s)
+	}
+
+	// 7. PingFailed with auth error transitions directly to StateAuthExpired
+	eng.handleEvent(&events.PingFailed{Error: events.ErrInvalidCredentials, ErrorCount: 1})
+	if s := eng.Status(); s.State != protocol.StateAuthExpired || s.Connected || s.Paired {
+		t.Fatalf("expected auth-expired PingFailed -> StateAuthExpired, got %+v", s)
+	}
+
+	// 8. Connect watchdog marks stuck StateConnecting sessions honestly as StatePhoneOffline
+	fakeClient := libgm.NewClient(libgm.NewAuthData(), nil, zerolog.New(io.Discard), exhttp.ClientSettings{})
+	eng.mu.Lock()
+	eng.client = fakeClient
+	eng.state = protocol.StateConnecting
+	eng.sessionGen++
+	eng.reconnectGen++
+	sGen := eng.sessionGen
+	rGen := eng.reconnectGen
+	eng.mu.Unlock()
+	eng.startConnectWatchdog(fakeClient, sGen, rGen, 25*time.Millisecond)
+	deadline := time.Now().Add(500 * time.Millisecond)
+	for time.Now().Before(deadline) {
+		if eng.Status().State == protocol.StatePhoneOffline {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if s := eng.Status(); s.State != protocol.StatePhoneOffline || s.Connected {
+		t.Fatalf("expected connect watchdog to mark stuck StateConnecting as StatePhoneOffline, got %+v", s)
 	}
 }
