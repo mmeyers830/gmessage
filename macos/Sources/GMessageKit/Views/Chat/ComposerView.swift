@@ -2,9 +2,29 @@ import AppKit
 import SwiftUI
 import UniformTypeIdentifiers
 
+@MainActor
+@Observable
+public final class EmojiAutocompleteState {
+    public var activeShortcode: ActiveEmojiShortcode?
+    public var suggestions: [EmojiEntry] = []
+    public var selectedIndex: Int = 0
+    @ObservationIgnored public var dismissedColonLocation: Int?
+    @ObservationIgnored public var onAccept: ((EmojiEntry) -> Void)?
+
+    public init() {}
+
+    public func clear() {
+        activeShortcode = nil
+        suggestions = []
+        selectedIndex = 0
+        dismissedColonLocation = nil
+    }
+}
+
 public struct ComposerView: View {
     @Bindable public var state: AppState
     public let conversation: Conversation
+    @Bindable public var emojiAutocomplete: EmojiAutocompleteState
 
     @State private var showGifPicker = false
     @State private var showEmojiPicker = false
@@ -13,10 +33,12 @@ public struct ComposerView: View {
     @State private var isLoadingGif = false
     @State private var textHeight: CGFloat = 20
     @State private var textViewBox = ComposerTextViewBox()
-    @State private var activeEmojiShortcode: ActiveEmojiShortcode?
-    @State private var emojiSuggestions: [EmojiEntry] = []
-    @State private var selectedEmojiIndex: Int = 0
-    @State private var dismissedShortcodeColonLocation: Int?
+
+    public init(state: AppState, conversation: Conversation, emojiAutocomplete: EmojiAutocompleteState) {
+        self.state = state
+        self.conversation = conversation
+        self.emojiAutocomplete = emojiAutocomplete
+    }
 
     private var stagedAttachments: [PendingAttachment] {
         state.pendingAttachments[conversation.id] ?? []
@@ -261,26 +283,15 @@ public struct ComposerView: View {
             .padding(.vertical, 10)
         }
         .background(Color(nsColor: .windowBackgroundColor).opacity(0.92))
-        .overlay(alignment: .topLeading) {
-            if let active = activeEmojiShortcode, !emojiSuggestions.isEmpty {
-                EmojiAutocompletePopup(
-                    query: active.query,
-                    suggestions: emojiSuggestions,
-                    selectedIndex: selectedEmojiIndex,
-                    onHover: { idx in
-                        selectedEmojiIndex = idx
-                    },
-                    onSelect: { entry in
-                        acceptEmojiSuggestion(entry)
-                    }
-                )
-                .fixedSize(horizontal: false, vertical: true)
-                .alignmentGuide(.top) { d in d[.bottom] + 6 }
-                .padding(.leading, 14)
-                .transition(.opacity.combined(with: .offset(y: 4)))
+        .onAppear {
+            emojiAutocomplete.clear()
+            emojiAutocomplete.onAccept = { entry in
+                acceptEmojiSuggestion(entry)
             }
         }
-        .animation(.easeOut(duration: 0.12), value: emojiSuggestions.map(\.id))
+        .onDisappear {
+            emojiAutocomplete.clear()
+        }
         .onChange(of: showEmojiPicker) { _, isShowing in
             if !isShowing {
                 DispatchQueue.main.async {
@@ -422,13 +433,13 @@ public struct ComposerView: View {
     // MARK: - Emoji Picker & Slack-Style :shortcode: Autocomplete
 
     private func clearEmojiAutocomplete() {
-        activeEmojiShortcode = nil
-        emojiSuggestions = []
-        selectedEmojiIndex = 0
-        dismissedShortcodeColonLocation = nil
+        emojiAutocomplete.clear()
     }
 
     private func updateEmojiAutocomplete(text: String, selection: NSRange) {
+        emojiAutocomplete.onAccept = { entry in
+            acceptEmojiSuggestion(entry)
+        }
         guard selection.length == 0 else {
             clearEmojiAutocomplete()
             return
@@ -437,7 +448,7 @@ public struct ComposerView: View {
         // Auto-convert completed `:shortcode:` when the user types the closing colon (e.g. `:grimacing:`)
         if let exact = EmojiCatalog.exactShortcodeBeforeCursor(in: text, cursorUTF16: selection.location) {
             clearEmojiAutocomplete()
-            insertEmojiIntoComposer(exact.entry.emoji, replacing: exact.rangeUTF16, restoreFocus: true)
+            insertEmojiIntoComposer(exact.entry.emoji, replacing: exact.rangeUTF16, restoreFocus: true, appendTrailingSpace: true)
             return
         }
 
@@ -446,57 +457,59 @@ public struct ComposerView: View {
             return
         }
 
-        if dismissedShortcodeColonLocation == match.rangeUTF16.location {
-            activeEmojiShortcode = nil
-            emojiSuggestions = []
+        if emojiAutocomplete.dismissedColonLocation == match.rangeUTF16.location {
+            emojiAutocomplete.activeShortcode = nil
+            emojiAutocomplete.suggestions = []
             return
         }
-        dismissedShortcodeColonLocation = nil
+        emojiAutocomplete.dismissedColonLocation = nil
 
         let matches = EmojiCatalog.search(match.query, limit: 6)
         if matches.isEmpty {
-            activeEmojiShortcode = nil
-            emojiSuggestions = []
-            selectedEmojiIndex = 0
+            emojiAutocomplete.activeShortcode = nil
+            emojiAutocomplete.suggestions = []
+            emojiAutocomplete.selectedIndex = 0
             return
         }
 
-        let previousSelectedID = emojiSuggestions.indices.contains(selectedEmojiIndex) ? emojiSuggestions[selectedEmojiIndex].id : nil
-        activeEmojiShortcode = match
-        emojiSuggestions = matches
+        let previousSelectedID = emojiAutocomplete.suggestions.indices.contains(emojiAutocomplete.selectedIndex)
+            ? emojiAutocomplete.suggestions[emojiAutocomplete.selectedIndex].id
+            : nil
+        emojiAutocomplete.activeShortcode = match
+        emojiAutocomplete.suggestions = matches
         if let prevID = previousSelectedID, let newIdx = matches.firstIndex(where: { $0.id == prevID }) {
-            selectedEmojiIndex = newIdx
+            emojiAutocomplete.selectedIndex = newIdx
         } else {
-            selectedEmojiIndex = 0
+            emojiAutocomplete.selectedIndex = 0
         }
     }
 
     private func handleAutocompleteKeyDown(_ event: NSEvent) -> Bool {
-        guard activeEmojiShortcode != nil, !emojiSuggestions.isEmpty else { return false }
+        guard emojiAutocomplete.activeShortcode != nil, !emojiAutocomplete.suggestions.isEmpty else { return false }
         let mods = event.modifierFlags.intersection([.command, .control, .option, .shift])
 
         switch event.keyCode {
         case 48: // Tab -> accept selected suggestion
             guard mods.isEmpty else { return false }
-            let idx = min(max(selectedEmojiIndex, 0), emojiSuggestions.count - 1)
-            acceptEmojiSuggestion(emojiSuggestions[idx])
+            let idx = min(max(emojiAutocomplete.selectedIndex, 0), emojiAutocomplete.suggestions.count - 1)
+            acceptEmojiSuggestion(emojiAutocomplete.suggestions[idx])
             return true
         case 36, 76: // Return / Keypad Enter (without Shift) -> accept selected suggestion
             guard mods.isEmpty else { return false }
-            let idx = min(max(selectedEmojiIndex, 0), emojiSuggestions.count - 1)
-            acceptEmojiSuggestion(emojiSuggestions[idx])
+            let idx = min(max(emojiAutocomplete.selectedIndex, 0), emojiAutocomplete.suggestions.count - 1)
+            acceptEmojiSuggestion(emojiAutocomplete.suggestions[idx])
             return true
         case 126: // Up Arrow
-            selectedEmojiIndex = (selectedEmojiIndex - 1 + emojiSuggestions.count) % emojiSuggestions.count
+            emojiAutocomplete.selectedIndex = (emojiAutocomplete.selectedIndex - 1 + emojiAutocomplete.suggestions.count) % emojiAutocomplete.suggestions.count
             return true
         case 125: // Down Arrow
-            selectedEmojiIndex = (selectedEmojiIndex + 1) % emojiSuggestions.count
+            emojiAutocomplete.selectedIndex = (emojiAutocomplete.selectedIndex + 1) % emojiAutocomplete.suggestions.count
             return true
         case 53: // Escape -> dismiss for this token
-            dismissedShortcodeColonLocation = activeEmojiShortcode?.rangeUTF16.location
-            activeEmojiShortcode = nil
-            emojiSuggestions = []
-            selectedEmojiIndex = 0
+            emojiAutocomplete.dismissedColonLocation = emojiAutocomplete.activeShortcode?.rangeUTF16.location
+            emojiAutocomplete.activeShortcode = nil
+            emojiAutocomplete.suggestions = []
+            emojiAutocomplete.selectedIndex = 0
             return true
         default:
             return false
@@ -504,43 +517,63 @@ public struct ComposerView: View {
     }
 
     private func acceptEmojiSuggestion(_ entry: EmojiEntry) {
-        let range = activeEmojiShortcode?.rangeUTF16
+        let range = emojiAutocomplete.activeShortcode?.rangeUTF16
         clearEmojiAutocomplete()
-        insertEmojiIntoComposer(entry.emoji, replacing: range, restoreFocus: true)
+        insertEmojiIntoComposer(entry.emoji, replacing: range, restoreFocus: true, appendTrailingSpace: true)
     }
 
-    private func insertEmojiIntoComposer(_ emoji: String, replacing rangeUTF16: NSRange?, restoreFocus: Bool) {
+    private func insertEmojiIntoComposer(_ emoji: String, replacing rangeUTF16: NSRange?, restoreFocus: Bool, appendTrailingSpace: Bool = false) {
         EmojiCatalog.recordRecent(emoji)
         if let tv = textViewBox.textView {
-            let currentLen = (tv.string as NSString).length
+            let nsText = tv.string as NSString
+            let currentLen = nsText.length
             let rawRange = rangeUTF16 ?? tv.selectedRange()
             let safeLoc = min(max(rawRange.location, 0), currentLen)
             let safeLen = min(max(rawRange.length, 0), currentLen - safeLoc)
             let safeRange = NSRange(location: safeLoc, length: safeLen)
 
+            // Add a trailing space for autocomplete unless a space already follows the replaced token
+            let afterIdx = safeLoc + safeLen
+            let nextIsSpace = afterIdx < currentLen && nsText.character(at: afterIdx) == 32
+            let insertion = (appendTrailingSpace && !nextIsSpace) ? "\(emoji) " : emoji
+
             if restoreFocus, tv.window?.firstResponder !== tv {
                 tv.window?.makeFirstResponder(tv)
             }
-            if tv.shouldChangeText(in: safeRange, replacementString: emoji) {
-                tv.replaceCharacters(in: safeRange, with: emoji)
+            if tv.shouldChangeText(in: safeRange, replacementString: insertion) {
+                tv.replaceCharacters(in: safeRange, with: insertion)
                 tv.didChangeText()
-                let caretPos = safeLoc + (emoji as NSString).length
+                let caretPos = safeLoc + (insertion as NSString).length
                 tv.setSelectedRange(NSRange(location: caretPos, length: 0))
             }
         } else {
-            draftBinding.wrappedValue += emoji
+            draftBinding.wrappedValue += appendTrailingSpace ? "\(emoji) " : emoji
         }
     }
 }
 
-private struct EmojiAutocompletePopup: View {
-    let query: String
-    let suggestions: [EmojiEntry]
-    let selectedIndex: Int
-    let onHover: (Int) -> Void
-    let onSelect: (EmojiEntry) -> Void
+public struct EmojiAutocompletePopup: View {
+    public let query: String
+    public let suggestions: [EmojiEntry]
+    public let selectedIndex: Int
+    public let onHover: (Int) -> Void
+    public let onSelect: (EmojiEntry) -> Void
 
-    var body: some View {
+    public init(
+        query: String,
+        suggestions: [EmojiEntry],
+        selectedIndex: Int,
+        onHover: @escaping (Int) -> Void,
+        onSelect: @escaping (EmojiEntry) -> Void
+    ) {
+        self.query = query
+        self.suggestions = suggestions
+        self.selectedIndex = selectedIndex
+        self.onHover = onHover
+        self.onSelect = onSelect
+    }
+
+    public var body: some View {
         VStack(alignment: .leading, spacing: 2) {
             ForEach(Array(suggestions.enumerated()), id: \.element.id) { idx, entry in
                 let isSelected = idx == selectedIndex
@@ -601,6 +634,9 @@ private struct EmojiAutocompletePopup: View {
                 .strokeBorder(Color.primary.opacity(0.16), lineWidth: 1)
         )
         .shadow(color: .black.opacity(0.28), radius: 14, y: 6)
+        .background(PopupWindowAnchorView(identifier: "emoji-autocomplete-popup"))
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("emoji-autocomplete-popup")
     }
 
     private func highlightedShortcode(_ shortcode: String, query: String) -> Text {
@@ -623,6 +659,20 @@ private struct EmojiAutocompletePopup: View {
             .bold()
             + Text("\(suffix):")
             .foregroundColor(.primary)
+    }
+}
+
+private struct PopupWindowAnchorView: NSViewRepresentable {
+    let identifier: String
+
+    func makeNSView(context: Context) -> NSView {
+        let v = NSView()
+        v.identifier = NSUserInterfaceItemIdentifier(identifier)
+        return v
+    }
+
+    func updateNSView(_ nsView: NSView, context: Context) {
+        nsView.identifier = NSUserInterfaceItemIdentifier(identifier)
     }
 }
 

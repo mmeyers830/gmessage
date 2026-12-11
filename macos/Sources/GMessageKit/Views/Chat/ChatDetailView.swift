@@ -7,6 +7,7 @@ public struct ChatDetailView: View {
     public let conversation: Conversation
 
     @State private var isDropTargeted = false
+    @State private var emojiAutocomplete = EmojiAutocompleteState()
 
     public var body: some View {
         VStack(spacing: 0) {
@@ -15,16 +16,34 @@ public struct ChatDetailView: View {
                 Divider()
             }
 
-            ConversationTimelineView(state: state, conversation: conversation)
-                // Re-create the scroll view per conversation so .defaultScrollAnchor(.bottom)
-                // always starts cleanly at the very bottom with zero top-to-bottom sweep.
-                .id(conversation.id)
-                .background(Color(nsColor: .textBackgroundColor))
-                .zIndex(0)
+            ZStack(alignment: .bottomLeading) {
+                ConversationTimelineView(state: state, conversation: conversation)
+                    // Re-create the scroll view per conversation so .defaultScrollAnchor(.bottom)
+                    // always starts cleanly at the very bottom with zero top-to-bottom sweep.
+                    .id(conversation.id)
+                    .background(Color(nsColor: .textBackgroundColor))
 
-            ComposerView(state: state, conversation: conversation)
+                if let active = emojiAutocomplete.activeShortcode, !emojiAutocomplete.suggestions.isEmpty {
+                    EmojiAutocompletePopup(
+                        query: active.query,
+                        suggestions: emojiAutocomplete.suggestions,
+                        selectedIndex: emojiAutocomplete.selectedIndex,
+                        onHover: { idx in
+                            emojiAutocomplete.selectedIndex = idx
+                        },
+                        onSelect: { entry in
+                            emojiAutocomplete.onAccept?(entry)
+                        }
+                    )
+                    .padding(.leading, 14)
+                    .padding(.bottom, 6)
+                    .transition(.opacity.combined(with: .offset(y: 4)))
+                }
+            }
+            .animation(.easeOut(duration: 0.12), value: emojiAutocomplete.suggestions.map(\.id))
+
+            ComposerView(state: state, conversation: conversation, emojiAutocomplete: emojiAutocomplete)
                 .id(conversation.id)
-                .zIndex(20)
         }
         .background(
             ChatDetailInteractionObserver {

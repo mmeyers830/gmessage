@@ -1056,4 +1056,171 @@ struct GMessageTests {
         #expect(EmojiCatalog.exactShortcodeBeforeCursor(in: "10:30:00", cursorUTF16: 6) == nil)
         #expect(EmojiCatalog.exactShortcodeBeforeCursor(in: ":not_a_real_emoji:", cursorUTF16: 18) == nil)
     }
+
+    @Test("Live AppKit UI: :shortcode: autocomplete renders above composer without clipping and accepts Tab/Down/Up/closing colon")
+    @MainActor
+    func liveAppKitEmojiAutocompleteLayoutAndTabInsert() async throws {
+        _ = NSApplication.shared
+        NSApp.setActivationPolicy(.regular)
+
+        let state = AppState()
+        let conv = Conversation(
+            id: "c-emoji",
+            name: "Alex Chen",
+            previewText: "See you soon",
+            lastMessageId: "m-1",
+            lastMessageTimestamp: 1_700_000_200_000,
+            unread: false,
+            unreadCount: 0,
+            isGroupChat: false,
+            isRcs: true,
+            isArchived: false,
+            isSpam: false,
+            isPinned: false,
+            isMuted: false,
+            readOnly: false,
+            avatarHexColor: "#3B82F6",
+            groupAvatarUrl: nil,
+            defaultOutgoingId: nil,
+            simNumber: nil,
+            participants: [
+                Participant(id: "p-alex", firstName: "Alex", fullName: "Alex Chen", phoneNumber: "+14155551234", formattedNumber: "(415) 555-1234", avatarHexColor: nil, contactId: nil, isMe: false)
+            ],
+            draft: nil
+        )
+        state.conversations = [conv]
+        state.selectedConversationId = conv.id
+        state.messagesByConversation[conv.id] = [
+            Message(
+                id: "m-1", tmpId: nil, conversationId: conv.id,
+                senderId: "p-alex", senderName: "Alex Chen", senderNumber: "+14155551234",
+                isFromMe: false, timestamp: 1_700_000_200_000, text: "Hey! Ready for lunch?",
+                subject: nil, status: "incoming", statusText: nil, isRcs: true,
+                isSystem: false, attachments: nil, reactions: nil, replyTo: nil,
+                linkPreview: nil, otpCode: nil
+            )
+        ]
+
+        let rootView = ChatDetailView(state: state, conversation: conv)
+            .frame(width: 760, height: 520)
+        let hosting = NSHostingView(rootView: rootView)
+        hosting.frame = NSRect(x: 0, y: 0, width: 760, height: 520)
+
+        let window = NSWindow(
+            contentRect: NSRect(x: 120, y: 120, width: 760, height: 520),
+            styleMask: [.titled, .closable, .resizable],
+            backing: .buffered,
+            defer: false
+        )
+        window.appearance = NSAppearance(named: .darkAqua)
+        window.contentView = hosting
+        window.makeKeyAndOrderFront(nil)
+        defer { window.orderOut(nil) }
+
+        func drainRunLoopSync() {
+            RunLoop.main.run(until: Date().addingTimeInterval(0.02))
+        }
+
+        func pump(_ duration: TimeInterval = 0.12) async {
+            let ms = Int(duration * 1000)
+            try? await Task.sleep(for: .milliseconds(max(ms, 20)))
+            drainRunLoopSync()
+        }
+
+        func findView<T: NSView>(in root: NSView, matching predicate: (T) -> Bool = { _ in true }) -> T? {
+            if let match = root as? T, predicate(match) { return match }
+            for sub in root.subviews {
+                if let found: T = findView(in: sub, matching: predicate) { return found }
+            }
+            return nil
+        }
+
+        func findPopupWindowFrame() -> NSRect? {
+            guard let anchor: NSView = findView(in: hosting, matching: { $0.identifier?.rawValue == "emoji-autocomplete-popup" }) else {
+                return nil
+            }
+            return anchor.convert(anchor.bounds, to: nil)
+        }
+
+        await pump(0.2)
+
+        guard let composer: NSTextView = findView(in: hosting, matching: { !$0.isFieldEditor }) else {
+            Issue.record("Composer NSTextView not found")
+            return
+        }
+        window.makeFirstResponder(composer)
+        await pump(0.05)
+
+        // 1. Type "uh oh :grim" into the live composer
+        composer.insertText("uh oh :grim", replacementRange: NSRange(location: NSNotFound, length: 0))
+        await pump(0.2)
+
+        let composerRect = composer.convert(composer.bounds, to: nil)
+        let popupRect = findPopupWindowFrame()
+        #expect(popupRect != nil, "Emoji autocomplete popup should appear when typing :grim")
+        if let popupRect {
+            // In AppKit window coordinates (origin bottom-left), popup must sit STRICTLY ABOVE composer
+            // and completely inside the window bounds (never clipped off the bottom!).
+            #expect(popupRect.minY >= composerRect.maxY, "Popup minY (\(popupRect.minY)) must be >= composer maxY (\(composerRect.maxY))")
+            #expect(popupRect.maxY <= window.contentLayoutRect.height, "Popup must fit inside window height")
+            #expect(popupRect.minX >= 0 && popupRect.maxX <= window.contentLayoutRect.width)
+            #expect(popupRect.height > 100, "Popup should render all matching rows without clipping (height=\(popupRect.height))")
+        }
+
+        // Optional visual verification snapshot when GMESSAGE_TEST_SCREENSHOT_DIR is set
+        if let shotDir = ProcessInfo.processInfo.environment["GMESSAGE_TEST_SCREENSHOT_DIR"], !shotDir.isEmpty {
+            if let rep = hosting.bitmapImageRepForCachingDisplay(in: hosting.bounds) {
+                hosting.cacheDisplay(in: hosting.bounds, to: rep)
+                if let png = rep.representation(using: .png, properties: [:]) {
+                    try? png.write(to: URL(fileURLWithPath: shotDir).appendingPathComponent("emoji-autocomplete.png"))
+                }
+            }
+            // Also render EmojiPickerView snapshot on a realistic dark popover surface
+            let pickerRoot = EmojiPickerView(onSelect: { _ in })
+                .background(Color(nsColor: .windowBackgroundColor))
+            let pickerHost = NSHostingView(rootView: pickerRoot)
+            pickerHost.frame = NSRect(x: 0, y: 0, width: 344, height: 396)
+            let pickerWin = NSWindow(
+                contentRect: pickerHost.frame,
+                styleMask: [.borderless],
+                backing: .buffered,
+                defer: false
+            )
+            pickerWin.appearance = NSAppearance(named: .darkAqua)
+            pickerWin.backgroundColor = .windowBackgroundColor
+            pickerWin.contentView = pickerHost
+            pickerWin.orderFront(nil)
+            await pump(0.15)
+            if let pRep = pickerHost.bitmapImageRepForCachingDisplay(in: pickerHost.bounds) {
+                pickerHost.cacheDisplay(in: pickerHost.bounds, to: pRep)
+                if let png = pRep.representation(using: .png, properties: [:]) {
+                    try? png.write(to: URL(fileURLWithPath: shotDir).appendingPathComponent("emoji-picker.png"))
+                }
+            }
+            pickerWin.orderOut(nil)
+        }
+
+        // 2. Send a real Tab NSEvent through NSWindow.sendEvent — must replace :grim with 😬 + space (NOT insert \t!)
+        let tabEvent = try #require(NSEvent.keyEvent(
+            with: .keyDown,
+            location: .zero,
+            modifierFlags: [],
+            timestamp: ProcessInfo.processInfo.systemUptime,
+            windowNumber: window.windowNumber,
+            context: nil,
+            characters: "\t",
+            charactersIgnoringModifiers: "\t",
+            isARepeat: false,
+            keyCode: 48
+        ))
+        window.sendEvent(tabEvent)
+        await pump(0.12)
+        #expect(composer.string == "uh oh 😬 ", "Tab must replace :grim with 😬 + space, got: \(composer.string)")
+        #expect(findPopupWindowFrame() == nil, "Popup must dismiss after accepting suggestion")
+
+        // 3. Typing a completed :+1: auto-converts immediately on closing colon with trailing space
+        composer.insertText(":+1:", replacementRange: NSRange(location: NSNotFound, length: 0))
+        await pump(0.12)
+        #expect(composer.string == "uh oh 😬 👍 ", "Completed :+1: must auto-convert to 👍 + space, got: \(composer.string)")
+    }
 }

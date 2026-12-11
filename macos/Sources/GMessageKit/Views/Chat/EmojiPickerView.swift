@@ -42,6 +42,7 @@ public struct EmojiPickerView: View {
                     .textFieldStyle(.plain)
                     .font(.system(size: 13))
                     .focused($isSearchFocused)
+                    .focusEffectDisabled()
                     .onSubmit {
                         if let first = searchResults.first {
                             select(first)
@@ -214,6 +215,7 @@ public struct EmojiPickerView: View {
                 )
             }
         }
+        .padding(.horizontal, 2)
     }
 
     private func select(_ entry: EmojiEntry) {
@@ -232,8 +234,9 @@ private struct EmojiGridCell: View {
     var body: some View {
         Button(action: onTap) {
             Text(entry.emoji)
-                .font(.system(size: 22))
-                .frame(width: 32, height: 32)
+                .font(.system(size: 21))
+                .frame(maxWidth: .infinity)
+                .frame(height: 34)
                 .background(
                     RoundedRectangle(cornerRadius: 7, style: .continuous)
                         .fill(isHovered ? Color.primary.opacity(0.11) : Color.clear)
