@@ -20,9 +20,11 @@ public struct ChatDetailView: View {
                 // always starts cleanly at the very bottom with zero top-to-bottom sweep.
                 .id(conversation.id)
                 .background(Color(nsColor: .textBackgroundColor))
+                .zIndex(0)
 
             ComposerView(state: state, conversation: conversation)
                 .id(conversation.id)
+                .zIndex(20)
         }
         .background(
             ChatDetailInteractionObserver {

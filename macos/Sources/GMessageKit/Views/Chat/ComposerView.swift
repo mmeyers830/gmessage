@@ -7,11 +7,16 @@ public struct ComposerView: View {
     public let conversation: Conversation
 
     @State private var showGifPicker = false
+    @State private var showEmojiPicker = false
     @State private var showFileImporter = false
     @State private var showGooglePhotosSheet = false
     @State private var isLoadingGif = false
     @State private var textHeight: CGFloat = 20
     @State private var textViewBox = ComposerTextViewBox()
+    @State private var activeEmojiShortcode: ActiveEmojiShortcode?
+    @State private var emojiSuggestions: [EmojiEntry] = []
+    @State private var selectedEmojiIndex: Int = 0
+    @State private var dismissedShortcodeColonLocation: Int?
 
     private var stagedAttachments: [PendingAttachment] {
         state.pendingAttachments[conversation.id] ?? []
@@ -148,7 +153,9 @@ public struct ComposerView: View {
                                 && !state.showPairingSheet
                                 && !state.showNewConversationSheet
                                 && !state.showQuickSwitcher
-                                && !state.showInThreadSearch,
+                                && !state.showInThreadSearch
+                                && !showEmojiPicker
+                                && !showGifPicker,
                             onSubmit: { sendCurrent() },
                             onPasteImage: { data, fileName, mimeType in
                                 state.addPendingImageData(data, fileName: fileName, mimeType: mimeType, to: conversation.id)
@@ -158,6 +165,12 @@ public struct ComposerView: View {
                             },
                             onUserInteraction: {
                                 state.handleExplicitChatInteraction(for: conversation.id)
+                            },
+                            onSelectionOrTextChange: { text, selection in
+                                updateEmojiAutocomplete(text: text, selection: selection)
+                            },
+                            onSpecialKey: { event in
+                                handleAutocompleteKeyDown(event)
                             }
                         )
                         .frame(height: min(max(textHeight, minTextHeight), maxTextHeight) + 12)
@@ -195,20 +208,27 @@ public struct ComposerView: View {
                     }
 
                     Button {
-                        if let tv = textViewBox.textView {
-                            tv.window?.makeFirstResponder(tv)
-                        }
-                        NSApp.orderFrontCharacterPalette(nil)
+                        showEmojiPicker.toggle()
                     } label: {
                         Image(systemName: "face.smiling")
                             .font(.system(size: 16))
-                            .foregroundStyle(.secondary.opacity(0.85))
+                            .foregroundStyle(showEmojiPicker ? Color.accentColor : .secondary.opacity(0.85))
                             .frame(width: 26, height: 26)
                     }
                     .buttonStyle(.plain)
-                    .help("Emoji Picker (⌃⌘Space)")
+                    .help("Emoji Picker")
                     .padding(.trailing, 4)
                     .padding(.bottom, 3)
+                    .popover(isPresented: $showEmojiPicker, arrowEdge: .top) {
+                        EmojiPickerView(
+                            onSelect: { emoji in
+                                insertEmojiIntoComposer(emoji, replacing: nil, restoreFocus: false)
+                            },
+                            onDismiss: {
+                                showEmojiPicker = false
+                            }
+                        )
+                    }
 
                     if canSend {
                         Button {
@@ -241,12 +261,42 @@ public struct ComposerView: View {
             .padding(.vertical, 10)
         }
         .background(Color(nsColor: .windowBackgroundColor).opacity(0.92))
+        .overlay(alignment: .topLeading) {
+            if let active = activeEmojiShortcode, !emojiSuggestions.isEmpty {
+                EmojiAutocompletePopup(
+                    query: active.query,
+                    suggestions: emojiSuggestions,
+                    selectedIndex: selectedEmojiIndex,
+                    onHover: { idx in
+                        selectedEmojiIndex = idx
+                    },
+                    onSelect: { entry in
+                        acceptEmojiSuggestion(entry)
+                    }
+                )
+                .fixedSize(horizontal: false, vertical: true)
+                .alignmentGuide(.top) { d in d[.bottom] + 6 }
+                .padding(.leading, 14)
+                .transition(.opacity.combined(with: .offset(y: 4)))
+            }
+        }
+        .animation(.easeOut(duration: 0.12), value: emojiSuggestions.map(\.id))
+        .onChange(of: showEmojiPicker) { _, isShowing in
+            if !isShowing {
+                DispatchQueue.main.async {
+                    if let tv = textViewBox.textView {
+                        tv.window?.makeFirstResponder(tv)
+                    }
+                }
+            }
+        }
         .onChange(of: state.replyingTo?.id) { _, newId in
             if newId != nil, state.replyingTo?.conversationId == conversation.id {
                 state.requestComposerFocus()
             }
         }
         .onChange(of: conversation.id) { _, _ in
+            clearEmojiAutocomplete()
             if (state.drafts[conversation.id] ?? "").isEmpty {
                 textHeight = minTextHeight
             }
@@ -364,8 +414,215 @@ public struct ComposerView: View {
 
     private func sendCurrent() {
         guard canSend else { return }
+        clearEmojiAutocomplete()
         textHeight = minTextHeight
         Task { await state.sendComposedMessage(in: conversation.id) }
+    }
+
+    // MARK: - Emoji Picker & Slack-Style :shortcode: Autocomplete
+
+    private func clearEmojiAutocomplete() {
+        activeEmojiShortcode = nil
+        emojiSuggestions = []
+        selectedEmojiIndex = 0
+        dismissedShortcodeColonLocation = nil
+    }
+
+    private func updateEmojiAutocomplete(text: String, selection: NSRange) {
+        guard selection.length == 0 else {
+            clearEmojiAutocomplete()
+            return
+        }
+
+        // Auto-convert completed `:shortcode:` when the user types the closing colon (e.g. `:grimacing:`)
+        if let exact = EmojiCatalog.exactShortcodeBeforeCursor(in: text, cursorUTF16: selection.location) {
+            clearEmojiAutocomplete()
+            insertEmojiIntoComposer(exact.entry.emoji, replacing: exact.rangeUTF16, restoreFocus: true)
+            return
+        }
+
+        guard let match = EmojiCatalog.activeShortcodeQuery(in: text, cursorUTF16: selection.location) else {
+            clearEmojiAutocomplete()
+            return
+        }
+
+        if dismissedShortcodeColonLocation == match.rangeUTF16.location {
+            activeEmojiShortcode = nil
+            emojiSuggestions = []
+            return
+        }
+        dismissedShortcodeColonLocation = nil
+
+        let matches = EmojiCatalog.search(match.query, limit: 6)
+        if matches.isEmpty {
+            activeEmojiShortcode = nil
+            emojiSuggestions = []
+            selectedEmojiIndex = 0
+            return
+        }
+
+        let previousSelectedID = emojiSuggestions.indices.contains(selectedEmojiIndex) ? emojiSuggestions[selectedEmojiIndex].id : nil
+        activeEmojiShortcode = match
+        emojiSuggestions = matches
+        if let prevID = previousSelectedID, let newIdx = matches.firstIndex(where: { $0.id == prevID }) {
+            selectedEmojiIndex = newIdx
+        } else {
+            selectedEmojiIndex = 0
+        }
+    }
+
+    private func handleAutocompleteKeyDown(_ event: NSEvent) -> Bool {
+        guard activeEmojiShortcode != nil, !emojiSuggestions.isEmpty else { return false }
+        let mods = event.modifierFlags.intersection([.command, .control, .option, .shift])
+
+        switch event.keyCode {
+        case 48: // Tab -> accept selected suggestion
+            guard mods.isEmpty else { return false }
+            let idx = min(max(selectedEmojiIndex, 0), emojiSuggestions.count - 1)
+            acceptEmojiSuggestion(emojiSuggestions[idx])
+            return true
+        case 36, 76: // Return / Keypad Enter (without Shift) -> accept selected suggestion
+            guard mods.isEmpty else { return false }
+            let idx = min(max(selectedEmojiIndex, 0), emojiSuggestions.count - 1)
+            acceptEmojiSuggestion(emojiSuggestions[idx])
+            return true
+        case 126: // Up Arrow
+            selectedEmojiIndex = (selectedEmojiIndex - 1 + emojiSuggestions.count) % emojiSuggestions.count
+            return true
+        case 125: // Down Arrow
+            selectedEmojiIndex = (selectedEmojiIndex + 1) % emojiSuggestions.count
+            return true
+        case 53: // Escape -> dismiss for this token
+            dismissedShortcodeColonLocation = activeEmojiShortcode?.rangeUTF16.location
+            activeEmojiShortcode = nil
+            emojiSuggestions = []
+            selectedEmojiIndex = 0
+            return true
+        default:
+            return false
+        }
+    }
+
+    private func acceptEmojiSuggestion(_ entry: EmojiEntry) {
+        let range = activeEmojiShortcode?.rangeUTF16
+        clearEmojiAutocomplete()
+        insertEmojiIntoComposer(entry.emoji, replacing: range, restoreFocus: true)
+    }
+
+    private func insertEmojiIntoComposer(_ emoji: String, replacing rangeUTF16: NSRange?, restoreFocus: Bool) {
+        EmojiCatalog.recordRecent(emoji)
+        if let tv = textViewBox.textView {
+            let currentLen = (tv.string as NSString).length
+            let rawRange = rangeUTF16 ?? tv.selectedRange()
+            let safeLoc = min(max(rawRange.location, 0), currentLen)
+            let safeLen = min(max(rawRange.length, 0), currentLen - safeLoc)
+            let safeRange = NSRange(location: safeLoc, length: safeLen)
+
+            if restoreFocus, tv.window?.firstResponder !== tv {
+                tv.window?.makeFirstResponder(tv)
+            }
+            if tv.shouldChangeText(in: safeRange, replacementString: emoji) {
+                tv.replaceCharacters(in: safeRange, with: emoji)
+                tv.didChangeText()
+                let caretPos = safeLoc + (emoji as NSString).length
+                tv.setSelectedRange(NSRange(location: caretPos, length: 0))
+            }
+        } else {
+            draftBinding.wrappedValue += emoji
+        }
+    }
+}
+
+private struct EmojiAutocompletePopup: View {
+    let query: String
+    let suggestions: [EmojiEntry]
+    let selectedIndex: Int
+    let onHover: (Int) -> Void
+    let onSelect: (EmojiEntry) -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 2) {
+            ForEach(Array(suggestions.enumerated()), id: \.element.id) { idx, entry in
+                let isSelected = idx == selectedIndex
+                Button {
+                    onSelect(entry)
+                } label: {
+                    HStack(spacing: 10) {
+                        Text(entry.emoji)
+                            .font(.system(size: 19))
+                            .frame(width: 24, alignment: .center)
+
+                        highlightedShortcode(entry.shortcode, query: query)
+                            .font(.system(size: 13))
+                            .lineLimit(1)
+
+                        Spacer(minLength: 12)
+
+                        if isSelected {
+                            Text("Tab")
+                                .font(.system(size: 10.5, weight: .medium))
+                                .foregroundStyle(.secondary)
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 2)
+                                .background(
+                                    RoundedRectangle(cornerRadius: 4, style: .continuous)
+                                        .fill(Color.primary.opacity(0.08))
+                                )
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 4, style: .continuous)
+                                        .strokeBorder(Color.primary.opacity(0.14), lineWidth: 0.75)
+                                )
+                        }
+                    }
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 6)
+                    .background(
+                        RoundedRectangle(cornerRadius: 7, style: .continuous)
+                            .fill(isSelected ? Color.accentColor.opacity(0.18) : Color.clear)
+                    )
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .onHover { hovering in
+                    if hovering {
+                        onHover(idx)
+                    }
+                }
+            }
+        }
+        .padding(6)
+        .frame(width: 310)
+        .background(
+            RoundedRectangle(cornerRadius: 11, style: .continuous)
+                .fill(Color(nsColor: .windowBackgroundColor))
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 11, style: .continuous)
+                .strokeBorder(Color.primary.opacity(0.16), lineWidth: 1)
+        )
+        .shadow(color: .black.opacity(0.28), radius: 14, y: 6)
+    }
+
+    private func highlightedShortcode(_ shortcode: String, query: String) -> Text {
+        let lowerCode = shortcode.lowercased()
+        let lowerQuery = query.lowercased().replacingOccurrences(of: "-", with: "_")
+        let altQuery = query.lowercased().replacingOccurrences(of: "_", with: "-")
+
+        let matchRange = lowerCode.range(of: lowerQuery) ?? lowerCode.range(of: altQuery)
+        guard let matchRange else {
+            return Text(":\(shortcode):").foregroundColor(.primary)
+        }
+        let prefix = String(shortcode[..<matchRange.lowerBound])
+        let matched = String(shortcode[matchRange])
+        let suffix = String(shortcode[matchRange.upperBound...])
+
+        return Text(":\(prefix)")
+            .foregroundColor(.primary)
+            + Text(matched)
+            .foregroundColor(.orange)
+            .bold()
+            + Text("\(suffix):")
+            .foregroundColor(.primary)
     }
 }
 
@@ -387,6 +644,8 @@ private struct GrowingMessageTextView: NSViewRepresentable {
     var onPasteImage: (Data, String, String) -> Void
     var onPasteFile: (URL) -> Void
     var onUserInteraction: () -> Void
+    var onSelectionOrTextChange: (String, NSRange) -> Void
+    var onSpecialKey: (NSEvent) -> Bool
 
     func makeCoordinator() -> Coordinator {
         Coordinator(self)
@@ -417,6 +676,9 @@ private struct GrowingMessageTextView: NSViewRepresentable {
         }
         tv.onUserInteraction = {
             context.coordinator.parent.onUserInteraction()
+        }
+        tv.onSpecialKey = { event in
+            context.coordinator.parent.onSpecialKey(event)
         }
         textViewBox.textView = tv
 
@@ -511,6 +773,15 @@ private struct GrowingMessageTextView: NSViewRepresentable {
             guard !isUpdatingFromSwiftUI, let tv = notification.object as? NSTextView else { return }
             parent.text = tv.string
             recalculateHeight(for: tv)
+            parent.onSelectionOrTextChange(tv.string, tv.selectedRange())
+        }
+
+        func textViewDidChangeSelection(_ notification: Notification) {
+            guard !isUpdatingFromSwiftUI, let tv = notification.object as? NSTextView else { return }
+            DispatchQueue.main.async { [weak self, weak tv] in
+                guard let self, let tv, !self.isUpdatingFromSwiftUI else { return }
+                self.parent.onSelectionOrTextChange(tv.string, tv.selectedRange())
+            }
         }
 
         func recalculateHeight(for tv: NSTextView) {
@@ -544,6 +815,7 @@ private final class PasteAwareTextView: NSTextView {
     var onLayoutWidthChange: (() -> Void)?
     var onMovedToWindow: (() -> Void)?
     var onUserInteraction: (() -> Void)?
+    var onSpecialKey: ((NSEvent) -> Bool)?
     private var lastWidth: CGFloat = 0
 
     override func viewDidMoveToWindow() {
@@ -567,6 +839,9 @@ private final class PasteAwareTextView: NSTextView {
     }
 
     override func keyDown(with event: NSEvent) {
+        if !hasMarkedText(), onSpecialKey?(event) == true {
+            return
+        }
         if (event.keyCode == 36 || event.keyCode == 76),
            !event.modifierFlags.contains(.shift),
            !hasMarkedText() {

@@ -1012,4 +1012,48 @@ struct GMessageTests {
         #expect(outgoingLocalPhoto.isInlinePreviewPath == false)
         #expect(outgoingLocalPhoto.hasRemoteMedia == false)
     }
+
+    @Test("EmojiCatalog search, Slack :shortcode: detection, and exact auto-conversion")
+    func emojiCatalogAndShortcodeAutocomplete() {
+        // 1. :grim ranks grimacing first and includes pouting variants
+        let grimMatches = EmojiCatalog.search("grim", limit: 6)
+        #expect(grimMatches.first?.emoji == "😬")
+        #expect(grimMatches.first?.shortcode == "grimacing")
+        #expect(grimMatches.contains(where: { $0.shortcode == "woman-pouting" }))
+
+        // 2. Slack aliases (+1, thumbs-up, thumbs_up, tada) all resolve cleanly
+        #expect(EmojiCatalog.search("+1", limit: 3).first?.emoji == "👍")
+        #expect(EmojiCatalog.search("thumbs-up", limit: 3).first?.emoji == "👍")
+        #expect(EmojiCatalog.search("tada", limit: 3).first?.emoji == "🎉")
+
+        // 3. Active :shortcode detection handles word boundaries and ignores URLs / times / 1-char queries
+        let startMatch = EmojiCatalog.activeShortcodeQuery(in: ":grim", cursorUTF16: 5)
+        #expect(startMatch?.query == "grim")
+        #expect(startMatch?.rangeUTF16 == NSRange(location: 0, length: 5))
+
+        let midMatch = EmojiCatalog.activeShortcodeQuery(in: "uh oh :grim", cursorUTF16: 11)
+        #expect(midMatch?.query == "grim")
+        #expect(midMatch?.rangeUTF16 == NSRange(location: 6, length: 5))
+
+        let parenMatch = EmojiCatalog.activeShortcodeQuery(in: "(:joy", cursorUTF16: 5)
+        #expect(parenMatch?.query == "joy")
+        #expect(parenMatch?.rangeUTF16 == NSRange(location: 1, length: 4))
+
+        #expect(EmojiCatalog.activeShortcodeQuery(in: ":g", cursorUTF16: 2) == nil)
+        #expect(EmojiCatalog.activeShortcodeQuery(in: "https://example", cursorUTF16: 15) == nil)
+        #expect(EmojiCatalog.activeShortcodeQuery(in: "at 4:30pm", cursorUTF16: 9) == nil)
+        #expect(EmojiCatalog.activeShortcodeQuery(in: "hello :grim ", cursorUTF16: 12) == nil)
+
+        // 4. Completed :shortcode: auto-conversion
+        let exact = EmojiCatalog.exactShortcodeBeforeCursor(in: "well :grimacing:", cursorUTF16: 16)
+        #expect(exact?.entry.emoji == "😬")
+        #expect(exact?.rangeUTF16 == NSRange(location: 5, length: 11))
+
+        let exactAlias = EmojiCatalog.exactShortcodeBeforeCursor(in: ":+1:", cursorUTF16: 4)
+        #expect(exactAlias?.entry.emoji == "👍")
+        #expect(exactAlias?.rangeUTF16 == NSRange(location: 0, length: 4))
+
+        #expect(EmojiCatalog.exactShortcodeBeforeCursor(in: "10:30:00", cursorUTF16: 6) == nil)
+        #expect(EmojiCatalog.exactShortcodeBeforeCursor(in: ":not_a_real_emoji:", cursorUTF16: 18) == nil)
+    }
 }
