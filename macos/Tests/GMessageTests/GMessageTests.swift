@@ -682,6 +682,7 @@ struct GMessageTests {
             backing: .buffered,
             defer: false
         )
+        window.appearance = NSAppearance(named: .darkAqua)
         let hosting = NSHostingView(rootView: MainSplitView(state: state))
         window.contentView = hosting
         window.makeKeyAndOrderFront(nil)
@@ -705,8 +706,13 @@ struct GMessageTests {
             return out
         }
 
-        func findSidebarTableView() -> NSTableView? {
-            allDescendants(of: hosting).compactMap { $0 as? NSTableView }.first
+        func findRowAnchor(_ convId: String) -> NSView? {
+            allDescendants(of: hosting).first(where: { $0.identifier?.rawValue == "sidebar-row-\(convId)" })
+        }
+
+        func rowFrameInWindow(_ convId: String) -> NSRect? {
+            guard let anchor = findRowAnchor(convId) else { return nil }
+            return anchor.convert(anchor.bounds, to: nil)
         }
 
         func findComposerTextView() -> NSTextView? {
@@ -715,26 +721,28 @@ struct GMessageTests {
                 .first(where: { !$0.isFieldEditor && $0.isEditable })
         }
 
-        func clickableRows(in table: NSTableView) -> [Int] {
-            var rows: [Int] = []
-            for r in 0..<table.numberOfRows {
-                if let rowView = table.rowView(atRow: r, makeIfNecessary: false), !rowView.isGroupRowStyle {
-                    rows.append(r)
-                }
+        func clickRow(_ convId: String) {
+            guard let rect = rowFrameInWindow(convId) else {
+                Issue.record("Sidebar row anchor not found for \(convId)")
+                return
             }
-            return rows
-        }
-
-        func clickRow(_ row: Int, in table: NSTableView, alreadySelected: Bool = false) {
-            let rect = table.rect(ofRow: row)
-            let centerInTable = NSPoint(x: rect.midX, y: rect.midY)
-            let ptInWindow = table.convert(centerInTable, to: nil)
+            let ptInWindow = NSPoint(x: rect.midX, y: rect.midY)
             let ts = ProcessInfo.processInfo.systemUptime
-            guard let up = NSEvent.mouseEvent(
-                with: .leftMouseUp,
+            guard let down = NSEvent.mouseEvent(
+                with: .leftMouseDown,
                 location: ptInWindow,
                 modifierFlags: [],
                 timestamp: ts,
+                windowNumber: window.windowNumber,
+                context: nil,
+                eventNumber: 1,
+                clickCount: 1,
+                pressure: 1.0
+            ), let up = NSEvent.mouseEvent(
+                with: .leftMouseUp,
+                location: ptInWindow,
+                modifierFlags: [],
+                timestamp: ts + 0.01,
                 windowNumber: window.windowNumber,
                 context: nil,
                 eventNumber: 2,
@@ -742,45 +750,34 @@ struct GMessageTests {
                 pressure: 0.0
             ) else { return }
 
-            // Verify row is natively hit-testable and selectable by AppKit NSTableView (no SwiftUI gesture blocking it)
             let hit = window.contentView?.hitTest(ptInWindow)
             #expect(hit != nil)
-            #expect(table.row(at: centerInTable) == row)
-            #expect(table.delegate?.tableView?(table, shouldSelectRow: row) ?? true)
+            window.sendEvent(down)
+            window.sendEvent(up)
+        }
 
-            if !alreadySelected {
-                // Drive AppKit's real NSTableView selection + make table first responder just like mouseDown
-                window.makeFirstResponder(table)
-                table.selectRowIndexes(IndexSet(integer: row), byExtendingSelection: false)
+        func assertNoSidebarRowOverlap(_ orderedIds: [String], label: String) {
+            var prev: (id: String, rect: NSRect)?
+            for id in orderedIds {
+                guard let rect = rowFrameInWindow(id) else {
+                    Issue.record("[\(label)] Missing rendered sidebar row for \(id)")
+                    return
+                }
+                #expect(rect.height >= 48 && rect.height <= 80, "[\(label)] Unexpected row height \(rect.height) for \(id)")
+                if let p = prev {
+                    // In AppKit window coords (y=0 at bottom), each subsequent row sits strictly BELOW the previous row.
+                    #expect(rect.maxY <= p.rect.minY + 0.5, "[\(label)] Row \(id) (maxY=\(rect.maxY)) overlaps above row \(p.id) (minY=\(p.rect.minY))!")
+                }
+                prev = (id, rect)
             }
-            // Deliver leftMouseUp through NSApp so passive local monitors execute
-            NSApp.sendEvent(up)
         }
 
         await pump(0.25)
-
-        let table = findSidebarTableView()
-        #expect(table != nil)
-        guard let table else { return }
-
-        // Steady Apple Messages-style selection pill: NSTableView's flickering first-responder highlight must be disabled
-        #expect(table.selectionHighlightStyle == .none)
-
-        let rows = clickableRows(in: table)
-        #expect(rows.count >= 3)
-        guard rows.count >= 3 else { return }
-
-        // Verify NO SwiftUI gesture recognizer on row cells interferes with NSTableView selection
-        for r in rows {
-            let cell = table.view(atColumn: 0, row: r, makeIfNecessary: false)
-            #expect(cell != nil)
-            let clickRecognizers = (cell?.gestureRecognizers ?? []).filter { $0 is NSClickGestureRecognizer }
-            #expect(clickRecognizers.isEmpty)
-        }
+        assertNoSidebarRowOverlap(["c-wifey", "c-alex", "c-mom"], label: "initial")
 
         // 1. Click first conversation ("Wifey") — must select AND focus composer
-        let wifeyRowHeightBeforeDraft = table.rect(ofRow: rows[0]).height
-        clickRow(rows[0], in: table)
+        let wifeyRowHeightBeforeDraft = rowFrameInWindow("c-wifey")?.height ?? 0
+        clickRow("c-wifey")
         await pump(0.25)
         #expect(state.selectedConversationId == "c-wifey")
         let composer1 = findComposerTextView()
@@ -791,11 +788,11 @@ struct GMessageTests {
         composer1?.insertText("Hey love", replacementRange: NSRange(location: NSNotFound, length: 0))
         await pump(0.1)
         #expect(state.drafts["c-wifey"] == "Hey love")
-        let wifeyRowHeightWithDraft = table.rect(ofRow: rows[0]).height
+        let wifeyRowHeightWithDraft = rowFrameInWindow("c-wifey")?.height ?? 0
         #expect(abs(wifeyRowHeightBeforeDraft - wifeyRowHeightWithDraft) < 0.5)
 
         // 2. Click second conversation ("Alex Chen") — must switch selection AND focus Alex's composer
-        clickRow(rows[1], in: table)
+        clickRow("c-alex")
         await pump(0.25)
         #expect(state.selectedConversationId == "c-alex")
         let composer2 = findComposerTextView()
@@ -808,24 +805,24 @@ struct GMessageTests {
         #expect(state.drafts["c-wifey"] == "Hey love")
 
         // 3. Click third conversation ("Mom") — must switch selection AND focus Mom's composer
-        clickRow(rows[2], in: table)
+        clickRow("c-mom")
         await pump(0.25)
         #expect(state.selectedConversationId == "c-mom")
         let composer3 = findComposerTextView()
         #expect(composer3 != nil)
         #expect(window.firstResponder === composer3)
 
-        // 4. Move focus back to the sidebar table, then re-click the already-selected row ("Mom")
-        window.makeFirstResponder(table)
+        // 4. Move focus away from composer, then re-click the already-selected row ("Mom")
+        window.makeFirstResponder(nil)
         await pump(0.05)
-        #expect(window.firstResponder === table)
-        clickRow(rows[2], in: table, alreadySelected: true)
+        #expect(window.firstResponder !== composer3)
+        clickRow("c-mom")
         await pump(0.25)
         #expect(state.selectedConversationId == "c-mom")
         #expect(window.firstResponder === composer3)
 
         // 5. Click back to first conversation ("Wifey") — draft preserved, composer focused, caret at end
-        clickRow(rows[0], in: table)
+        clickRow("c-wifey")
         await pump(0.25)
         #expect(state.selectedConversationId == "c-wifey")
         let composer1Again = findComposerTextView()
@@ -835,9 +832,8 @@ struct GMessageTests {
         #expect(composer1Again?.selectedRange() == NSRange(location: 8, length: 0))
 
         // 6. Clicking Reply on a message moves focus back into the composer
-        window.makeFirstResponder(table)
+        window.makeFirstResponder(nil)
         await pump(0.05)
-        #expect(window.firstResponder === table)
         state.replyingTo = Message(
             id: "m1", tmpId: nil, conversationId: "c-wifey",
             senderId: "p-wifey", senderName: "Wifey", senderNumber: "+14155551234",
@@ -859,7 +855,7 @@ struct GMessageTests {
         state.showInThreadSearch = false
 
         state.showNewConversationSheet = true
-        window.makeFirstResponder(table)
+        window.makeFirstResponder(nil)
         await pump(0.05)
         state.requestComposerFocus()
         await pump(0.15)
@@ -873,16 +869,13 @@ struct GMessageTests {
         state.sidebarFilter = .inbox
         await pump(0.15)
         #expect(state.filteredConversations.count == 3)
-        let refreshedRows = clickableRows(in: table)
-        #expect(refreshedRows.count >= 3)
-        clickRow(refreshedRows[1], in: table)
+        clickRow("c-alex")
         await pump(0.25)
         #expect(state.selectedConversationId == "c-alex")
         let composerAlexAfterFilter = findComposerTextView()
         #expect(composerAlexAfterFilter != nil)
         #expect(window.firstResponder === composerAlexAfterFilter)
         #expect(composerAlexAfterFilter?.string == "Sure, noon works")
-        #expect(table.selectionHighlightStyle == .none)
 
         // 9. Typing in composer of an unread conversation marks it read
         if let idx = state.conversations.firstIndex(where: { $0.id == "c-alex" }) {
@@ -903,6 +896,81 @@ struct GMessageTests {
         await pump(0.1)
         #expect(state.conversations.first(where: { $0.id == "c-alex" })?.unread == false)
         #expect(state.conversations.first(where: { $0.id == "c-alex" })?.unreadCount == 0)
+
+        // 11. Dynamic reorder stress test (regression for NSOutlineView -16pt row overlap bug):
+        // Add more conversations with 2-line previews, then bump the bottom one to the top of Messages.
+        let extraConvs: [Conversation] = [
+            Conversation(
+                id: "c-34698", name: "34698", previewText: "Intermountain Health: Action Needed. This is a reminder about your payment.",
+                lastMessageId: "m4", lastMessageTimestamp: 1_700_000_090_000, unread: false, unreadCount: 0,
+                isGroupChat: false, isRcs: false, isArchived: false, isSpam: false,
+                isPinned: false, isMuted: false, readOnly: false, avatarHexColor: "#F97316",
+                groupAvatarUrl: nil, defaultOutgoingId: nil, simNumber: nil, participants: [], draft: nil
+            ),
+            Conversation(
+                id: "c-gotham", name: "Gotham City", previewText: "He's doing well! I'm sitting across from him right now and he says hi.",
+                lastMessageId: "m5", lastMessageTimestamp: 1_700_000_080_000, unread: false, unreadCount: 0,
+                isGroupChat: true, isRcs: true, isArchived: false, isSpam: false,
+                isPinned: false, isMuted: false, readOnly: false, avatarHexColor: "#22C55E",
+                groupAvatarUrl: nil, defaultOutgoingId: nil, simNumber: nil, participants: [], draft: nil
+            ),
+            Conversation(
+                id: "c-gemini", name: "Gemini", previewText: "Intermountain Health payment reminder for your upcoming visit",
+                lastMessageId: "m6", lastMessageTimestamp: 1_700_000_050_000, unread: false, unreadCount: 0,
+                isGroupChat: false, isRcs: true, isArchived: false, isSpam: false,
+                isPinned: false, isMuted: false, readOnly: false, avatarHexColor: "#3B82F6",
+                groupAvatarUrl: nil, defaultOutgoingId: nil, simNumber: nil, participants: [], draft: nil
+            ),
+        ]
+        state.conversations.append(contentsOf: extraConvs)
+        await pump(0.15)
+        assertNoSidebarRowOverlap(["c-wifey", "c-alex", "c-mom", "c-34698", "c-gotham", "c-gemini"], label: "before-reorder")
+
+        // Simulate Gemini receiving a brand-new message and jumping to the very top of Messages
+        if let idx = state.conversations.firstIndex(where: { $0.id == "c-gemini" }) {
+            state.conversations[idx].lastMessageTimestamp = 1_700_000_400_000
+            state.conversations[idx].previewText = "Intermountain Health payment reminder — just arrived!"
+        }
+        state.conversations.sort {
+            if $0.isPinned != $1.isPinned { return $0.isPinned && !$1.isPinned }
+            return $0.lastMessageTimestamp > $1.lastMessageTimestamp
+        }
+        state.selectConversation("c-gemini")
+        await pump(0.2)
+        assertNoSidebarRowOverlap(["c-wifey", "c-gemini", "c-alex", "c-mom", "c-34698", "c-gotham"], label: "after-reorder")
+
+        // 12. Hovering a row reveals the "..." menu above the click overlay without leaking hover to neighbors
+        if let row34698 = findRowAnchor("c-34698"),
+           let enterEvent = NSEvent.enterExitEvent(
+                with: .mouseEntered,
+                location: .zero,
+                modifierFlags: [],
+                timestamp: ProcessInfo.processInfo.systemUptime,
+                windowNumber: window.windowNumber,
+                context: nil,
+                eventNumber: 10,
+                trackingNumber: 1,
+                userData: nil
+           ) {
+            row34698.mouseEntered(with: enterEvent)
+            await pump(0.1)
+            if let rect = rowFrameInWindow("c-34698") {
+                // Click point over the bottom-right "..." menu slot should hit the menu button (not InteractionView)
+                let menuPt = NSPoint(x: rect.maxX - 18, y: rect.minY + 22)
+                let menuHit = window.contentView?.hitTest(menuPt)
+                #expect(menuHit !== row34698, "Hover '...' menu must sit above the row click overlay")
+            }
+        }
+
+        if let shotDir = ProcessInfo.processInfo.environment["GMESSAGE_TEST_SCREENSHOT_DIR"], !shotDir.isEmpty {
+            let sidebarCrop = NSRect(x: 0, y: 0, width: 315, height: 720)
+            if let rep = hosting.bitmapImageRepForCachingDisplay(in: sidebarCrop) {
+                hosting.cacheDisplay(in: sidebarCrop, to: rep)
+                if let png = rep.representation(using: .png, properties: [:]) {
+                    try? png.write(to: URL(fileURLWithPath: shotDir).appendingPathComponent("sidebar-reorder.png"))
+                }
+            }
+        }
     }
 
     @Test("Reaction hover attribution resolves You, group participants, sender fallback, 1:1 fallback, and hides raw IDs")

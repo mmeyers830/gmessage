@@ -6,7 +6,6 @@ public struct ConversationListView: View {
     @Environment(\.controlActiveState) private var controlActiveState
     @FocusState private var isSearchFocused: Bool
     @State private var conversationToDelete: Conversation?
-    @State private var mouseUpMonitor: Any?
 
     public init(state: AppState) {
         self.state = state
@@ -91,13 +90,6 @@ public struct ConversationListView: View {
                     NSApp.keyWindow?.makeFirstResponder(nil)
                 }
             }
-            installSidebarClickFocusMonitor()
-        }
-        .onDisappear {
-            if let monitor = mouseUpMonitor {
-                NSEvent.removeMonitor(monitor)
-                mouseUpMonitor = nil
-            }
         }
         .alert(
             "Delete this conversation?",
@@ -124,105 +116,106 @@ public struct ConversationListView: View {
     }
 
     private var sidebarList: some View {
-        List(selection: Binding(
-            get: { isSearchActive ? nil : state.selectedConversationId },
-            set: { newId in
-                guard !isSearchActive, let newId else { return }
-                isSearchFocused = false
-                state.selectConversation(newId)
-            }
-        )) {
-            if isSearchActive, let results = state.searchResults {
-                if !results.conversations.isEmpty {
-                    Section("Conversations") {
-                        ForEach(results.conversations) { conv in
-                            let liveConv = state.conversations.first(where: { $0.id == conv.id }) ?? conv
-                            Button {
-                                isSearchFocused = false
-                                state.selectConversation(liveConv)
-                            } label: {
+        ScrollViewReader { proxy in
+            ScrollView {
+                LazyVStack(alignment: .leading, spacing: 2) {
+                    if isSearchActive, let results = state.searchResults {
+                        if !results.conversations.isEmpty {
+                            sectionHeader("Conversations")
+                            ForEach(results.conversations) { conv in
+                                let liveConv = state.conversations.first(where: { $0.id == conv.id }) ?? conv
                                 ConversationRowView(
                                     conversation: liveConv,
                                     isSelected: state.selectedConversationId == liveConv.id,
                                     displayName: state.resolvedConversationName(liveConv),
                                     draft: state.drafts[liveConv.id],
                                     typingLabel: nil,
-                                    api: state.api
-                                )
-                                .contentShape(Rectangle())
-                            }
-                            .buttonStyle(.plain)
-                            .listRowInsets(EdgeInsets(top: 1, leading: 2, bottom: 1, trailing: 6))
-                            .listRowBackground(selectedRowBackground(isSelected: state.selectedConversationId == liveConv.id))
-                        }
-                    }
-                }
-                if !results.messages.isEmpty {
-                    Section("Matching Messages") {
-                        ForEach(results.messages) { msg in
-                            let convName = state.conversations
-                                .first(where: { $0.id == msg.conversationId })
-                                .map { state.resolvedConversationName($0) }
-                            let senderLabel = state.resolvedSenderName(for: msg)
-                            let headerTitle: String = {
-                                if let convName, !convName.isEmpty, convName != senderLabel {
-                                    return "\(senderLabel) · \(convName)"
-                                }
-                                return senderLabel
-                            }()
-                            Button {
-                                state.jumpToMessage(id: msg.id, in: msg.conversationId)
-                            } label: {
-                                VStack(alignment: .leading, spacing: 3) {
-                                    HStack {
-                                        Text(headerTitle)
-                                            .font(.system(size: 12.5, weight: .semibold))
-                                            .lineLimit(1)
-                                        Spacer()
-                                        Text(ConversationRowView.formatRelativeDate(msg.date))
-                                            .font(.caption2)
-                                            .foregroundStyle(.secondary)
+                                    api: state.api,
+                                    onSelect: {
+                                        isSearchFocused = false
+                                        state.selectConversation(liveConv)
                                     }
-                                    Text(msg.text)
-                                        .font(.system(size: 12))
-                                        .foregroundStyle(.secondary)
-                                        .lineLimit(2)
-                                }
-                                .padding(.vertical, 3)
-                                .contentShape(Rectangle())
+                                )
+                                .background(selectedRowBackground(isSelected: state.selectedConversationId == liveConv.id))
+                                .padding(.horizontal, 6)
                             }
-                            .buttonStyle(.plain)
                         }
-                    }
-                }
-                if results.conversations.isEmpty && results.messages.isEmpty && !state.isSearching {
-                    Text("No results for \"\(state.searchQuery)\"")
-                        .font(.callout)
-                        .foregroundStyle(.secondary)
-                        .frame(maxWidth: .infinity, alignment: .center)
-                        .padding(.vertical, 24)
-                }
-            } else if !state.pinnedConversations.isEmpty {
-                Section("Pinned") {
-                    ForEach(state.pinnedConversations) { conv in
-                        row(for: conv)
-                    }
-                }
-                if !state.regularConversations.isEmpty {
-                    Section("Messages") {
+                        if !results.messages.isEmpty {
+                            sectionHeader("Matching Messages")
+                            ForEach(results.messages) { msg in
+                                let convName = state.conversations
+                                    .first(where: { $0.id == msg.conversationId })
+                                    .map { state.resolvedConversationName($0) }
+                                let senderLabel = state.resolvedSenderName(for: msg)
+                                let headerTitle: String = {
+                                    if let convName, !convName.isEmpty, convName != senderLabel {
+                                        return "\(senderLabel) · \(convName)"
+                                    }
+                                    return senderLabel
+                                }()
+                                Button {
+                                    isSearchFocused = false
+                                    state.jumpToMessage(id: msg.id, in: msg.conversationId)
+                                } label: {
+                                    VStack(alignment: .leading, spacing: 3) {
+                                        HStack {
+                                            Text(headerTitle)
+                                                .font(.system(size: 12.5, weight: .semibold))
+                                                .lineLimit(1)
+                                            Spacer()
+                                            Text(ConversationRowView.formatRelativeDate(msg.date))
+                                                .font(.caption2)
+                                                .foregroundStyle(.secondary)
+                                        }
+                                        Text(msg.text)
+                                            .font(.system(size: 12))
+                                            .foregroundStyle(.secondary)
+                                            .lineLimit(2)
+                                    }
+                                    .padding(.horizontal, 10)
+                                    .padding(.vertical, 5)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                    .contentShape(Rectangle())
+                                }
+                                .buttonStyle(.plain)
+                                .padding(.horizontal, 6)
+                            }
+                        }
+                        if results.conversations.isEmpty && results.messages.isEmpty && !state.isSearching {
+                            Text("No results for \"\(state.searchQuery)\"")
+                                .font(.callout)
+                                .foregroundStyle(.secondary)
+                                .frame(maxWidth: .infinity, alignment: .center)
+                                .padding(.vertical, 24)
+                        }
+                    } else if !state.pinnedConversations.isEmpty {
+                        sectionHeader("Pinned")
+                        ForEach(state.pinnedConversations) { conv in
+                            row(for: conv)
+                        }
+                        if !state.regularConversations.isEmpty {
+                            sectionHeader("Messages")
+                                .padding(.top, 6)
+                            ForEach(state.regularConversations) { conv in
+                                row(for: conv)
+                            }
+                        }
+                    } else {
                         ForEach(state.regularConversations) { conv in
                             row(for: conv)
                         }
                     }
                 }
-            } else {
-                ForEach(state.regularConversations) { conv in
-                    row(for: conv)
+                .padding(.vertical, 4)
+            }
+            .onChange(of: state.selectedConversationId) { _, newId in
+                if let newId, !isSearchActive {
+                    withAnimation(.easeOut(duration: 0.14)) {
+                        proxy.scrollTo(newId, anchor: nil)
+                    }
                 }
             }
         }
-        .listStyle(.sidebar)
-        .background(SidebarSelectionStyleBridge(selectionToken: state.selectedConversationId))
         .overlay {
             if !isSearchActive && state.filteredConversations.isEmpty {
                 VStack(spacing: 10) {
@@ -244,14 +237,28 @@ public struct ConversationListView: View {
         }
     }
 
+    private func sectionHeader(_ title: String) -> some View {
+        Text(title)
+            .font(.system(size: 11, weight: .semibold))
+            .foregroundStyle(.secondary)
+            .padding(.horizontal, 14)
+            .padding(.top, 4)
+            .padding(.bottom, 2)
+    }
+
     private func row(for conv: Conversation) -> some View {
-        ConversationRowView(
+        let isSelected = state.selectedConversationId == conv.id
+        return ConversationRowView(
             conversation: conv,
-            isSelected: state.selectedConversationId == conv.id,
+            isSelected: isSelected,
             displayName: state.resolvedConversationName(conv),
             draft: state.drafts[conv.id],
             typingLabel: state.typingByConversation[conv.id],
             api: state.api,
+            onSelect: {
+                isSearchFocused = false
+                state.selectConversation(conv.id)
+            },
             onAction: { action in
                 if action == "delete" {
                     conversationToDelete = conv
@@ -266,51 +273,7 @@ public struct ConversationListView: View {
                 }
             }
         )
-        .tag(conv.id)
-        .listRowInsets(EdgeInsets(top: 1, leading: 2, bottom: 1, trailing: 6))
-        .listRowBackground(selectedRowBackground(isSelected: state.selectedConversationId == conv.id))
-        .swipeActions(edge: .leading, allowsFullSwipe: true) {
-            Button {
-                Task {
-                    if conv.unread {
-                        await state.markConversationRead(conv.id)
-                    } else {
-                        await state.performConversationAction("mark_unread", conversationId: conv.id)
-                    }
-                }
-            } label: {
-                Label(conv.unread ? "Read" : "Unread", systemImage: conv.unread ? "envelope.open" : "envelope.badge")
-            }
-            .tint(.blue)
-
-            Button {
-                Task {
-                    await state.performConversationAction(conv.isPinned ? "unpin" : "pin", conversationId: conv.id)
-                }
-            } label: {
-                Label(conv.isPinned ? "Unpin" : "Pin", systemImage: conv.isPinned ? "pin.slash" : "pin")
-            }
-            .tint(.orange)
-        }
-        .swipeActions(edge: .trailing, allowsFullSwipe: true) {
-            Button {
-                Task {
-                    await state.performConversationAction(conv.isArchived ? "unarchive" : "archive", conversationId: conv.id)
-                }
-            } label: {
-                Label(conv.isArchived ? "Unarchive" : "Archive", systemImage: conv.isArchived ? "tray.and.arrow.up" : "archivebox")
-            }
-            .tint(.purple)
-
-            Button {
-                Task {
-                    await state.performConversationAction(conv.isMuted ? "unmute" : "mute", conversationId: conv.id)
-                }
-            } label: {
-                Label(conv.isMuted ? "Unmute" : "Mute", systemImage: conv.isMuted ? "bell" : "bell.slash")
-            }
-            .tint(.indigo)
-        }
+        .background(selectedRowBackground(isSelected: isSelected))
         .contextMenu {
             Button(conv.isPinned ? "Unpin Conversation" : "Pin Conversation") {
                 Task { await state.performConversationAction(conv.isPinned ? "unpin" : "pin", conversationId: conv.id) }
@@ -341,6 +304,8 @@ public struct ConversationListView: View {
                 conversationToDelete = conv
             }
         }
+        .padding(.horizontal, 6)
+        .id(conv.id)
     }
 
     private var connectionStatusFooter: some View {
@@ -437,55 +402,11 @@ public struct ConversationListView: View {
         }
     }
 
-    private func installSidebarClickFocusMonitor() {
-        guard mouseUpMonitor == nil else { return }
-        mouseUpMonitor = NSEvent.addLocalMonitorForEvents(matching: .leftMouseUp) { event in
-            // Purely passive observation: always return the event untouched so NSTableView selection works natively.
-            guard let win = event.window,
-                  win.attachedSheet == nil,
-                  event.modifierFlags.intersection([.command, .control, .option]).isEmpty,
-                  !isSearchActive,
-                  state.selectedConversationId != nil,
-                  let hitView = win.contentView?.hitTest(event.locationInWindow) else {
-                return event
-            }
-            // Ignore clicks on buttons, menus, or text inputs inside a row (e.g., the hover "…" menu)
-            var cursor: NSView? = hitView
-            var insideTableRow = false
-            while let view = cursor {
-                if view is NSButton || view is NSPopUpButton {
-                    return event
-                }
-                if let tf = view as? NSTextField, tf.isEditable || tf.isSelectable {
-                    return event
-                }
-                if let tv = view as? NSTextView, tv.isEditable {
-                    return event
-                }
-                if let rowView = view as? NSTableRowView {
-                    insideTableRow = !rowView.isGroupRowStyle
-                    break
-                }
-                cursor = view.superview
-            }
-            if insideTableRow {
-                isSearchFocused = false
-                state.requestComposerFocus()
-                if let selId = state.selectedConversationId {
-                    state.handleExplicitChatInteraction(for: selId)
-                }
-            }
-            return event
-        }
-    }
-
     @ViewBuilder
     private func selectedRowBackground(isSelected: Bool) -> some View {
         if isSelected {
             RoundedRectangle(cornerRadius: 8, style: .continuous)
                 .fill(controlActiveState == .key ? Color.accentColor : Color.primary.opacity(0.11))
-                .padding(.horizontal, 6)
-                .padding(.vertical, 1)
         } else {
             Color.clear
         }
@@ -496,60 +417,6 @@ public struct ConversationListView: View {
         case .inbox: return "No Conversations"
         case .unread: return "All Caught Up"
         case .archived: return "No Archived Chats"
-        }
-    }
-}
-
-/// Disables NSTableView's default first-responder-dependent blue/grey highlight so SwiftUI's
-/// `.listRowBackground` renders a steady Apple Messages-style selection pill tied to window active state
-/// (eliminating the blue → grey flash when focus moves from the sidebar into the message composer).
-private struct SidebarSelectionStyleBridge: NSViewRepresentable {
-    let selectionToken: String?
-
-    func makeNSView(context: Context) -> BridgeView {
-        BridgeView()
-    }
-
-    func updateNSView(_ nsView: BridgeView, context: Context) {
-        nsView.applyStyle()
-    }
-
-    final class BridgeView: NSView {
-        override func viewDidMoveToWindow() {
-            super.viewDidMoveToWindow()
-            applyStyle()
-            DispatchQueue.main.async { [weak self] in
-                self?.applyStyle()
-            }
-        }
-
-        func applyStyle() {
-            guard let root = enclosingSidebarRoot() else { return }
-            if let table = findTableView(in: root), table.selectionHighlightStyle != .none {
-                table.selectionHighlightStyle = .none
-            }
-        }
-
-        private func enclosingSidebarRoot() -> NSView? {
-            var cur: NSView? = superview
-            for _ in 0..<4 {
-                guard let next = cur?.superview else { break }
-                cur = next
-                if findTableView(in: cur!) != nil {
-                    return cur
-                }
-            }
-            return cur
-        }
-
-        private func findTableView(in view: NSView) -> NSTableView? {
-            if let table = view as? NSTableView { return table }
-            for sub in view.subviews {
-                if let found = findTableView(in: sub) {
-                    return found
-                }
-            }
-            return nil
         }
     }
 }

@@ -1,3 +1,4 @@
+import AppKit
 import SwiftUI
 
 public struct ConversationRowView: View {
@@ -7,10 +8,16 @@ public struct ConversationRowView: View {
     public let draft: String?
     public let typingLabel: String?
     public let api: APIClient?
+    public let onSelect: (() -> Void)?
     public let onAction: ((String) -> Void)?
 
     @Environment(\.controlActiveState) private var controlActiveState
-    @State private var isHovered = false
+    @State private var isRowHovered = false
+    @State private var isMenuHovered = false
+
+    private var isHovered: Bool {
+        isRowHovered || isMenuHovered
+    }
 
     private var isEmphasizedSelection: Bool {
         isSelected && controlActiveState == .key
@@ -23,6 +30,7 @@ public struct ConversationRowView: View {
         draft: String?,
         typingLabel: String?,
         api: APIClient?,
+        onSelect: (() -> Void)? = nil,
         onAction: ((String) -> Void)? = nil
     ) {
         self.conversation = conversation
@@ -31,6 +39,7 @@ public struct ConversationRowView: View {
         self.draft = draft
         self.typingLabel = typingLabel
         self.api = api
+        self.onSelect = onSelect
         self.onAction = onAction
     }
 
@@ -122,7 +131,6 @@ public struct ConversationRowView: View {
                     .frame(maxWidth: .infinity, alignment: .leading)
 
                     // Fixed-width trailing slot so hovering to reveal "..." never shifts or reflows preview text.
-                    // Keep the Menu mounted at all times so moving the pointer into the open popup never tears it down.
                     ZStack(alignment: .trailing) {
                         if !isHovered && conversation.unread && conversation.unreadCount > 1 {
                             Text(conversation.unreadCount > 99 ? "99+" : "\(conversation.unreadCount)")
@@ -133,62 +141,91 @@ public struct ConversationRowView: View {
                                 .background(isEmphasizedSelection ? Color.white.opacity(0.26) : Color.accentColor, in: Capsule())
                                 .fixedSize()
                         }
-
-                        if let onAction {
-                            Menu {
-                                Button {
-                                    onAction(conversation.isMuted ? "unmute" : "mute")
-                                } label: {
-                                    Label(conversation.isMuted ? "Unmute Notifications" : "Mute Notifications",
-                                          systemImage: conversation.isMuted ? "bell" : "bell.slash")
-                                }
-                                Button {
-                                    onAction(conversation.isPinned ? "unpin" : "pin")
-                                } label: {
-                                    Label(conversation.isPinned ? "Unpin" : "Pin to Top",
-                                          systemImage: conversation.isPinned ? "pin.slash" : "pin")
-                                }
-                                Button {
-                                    onAction(conversation.unread ? "mark_read" : "mark_unread")
-                                } label: {
-                                    Label(conversation.unread ? "Mark as Read" : "Mark as Unread",
-                                          systemImage: conversation.unread ? "envelope.open" : "envelope.badge")
-                                }
-                                Button {
-                                    onAction(conversation.isArchived ? "unarchive" : "archive")
-                                } label: {
-                                    Label(conversation.isArchived ? "Move to Inbox" : "Archive",
-                                          systemImage: conversation.isArchived ? "tray.and.arrow.up" : "archivebox")
-                                }
-                                Divider()
-                                Button(role: .destructive) {
-                                    onAction("delete")
-                                } label: {
-                                    Label("Delete", systemImage: "trash")
-                                }
-                            } label: {
-                                Image(systemName: "ellipsis")
-                                    .font(.system(size: 12, weight: .semibold))
-                                    .foregroundStyle(secondaryColor)
-                                    .frame(width: 24, height: 18)
-                                    .contentShape(Rectangle())
-                            }
-                            .menuStyle(.borderlessButton)
-                            .menuIndicator(.hidden)
-                            .fixedSize()
-                            .opacity(isHovered ? 1 : 0)
-                            .allowsHitTesting(isHovered)
-                        }
                     }
                     .frame(minWidth: 30, minHeight: 18, alignment: .trailing)
                 }
             }
         }
-        .padding(.vertical, 4)
-        .contentShape(Rectangle())
-        .onHover { hovering in
-            isHovered = hovering
+        .padding(.horizontal, 8)
+        .padding(.vertical, 6)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .overlay {
+            if let onSelect {
+                SidebarRowInteractionOverlay(
+                    conversationId: conversation.id,
+                    onSelect: onSelect,
+                    onHoverChanged: { hovering in
+                        isRowHovered = hovering
+                    }
+                )
+            }
         }
+        .overlay(alignment: .trailing) {
+            if let onAction {
+                // Keep the Menu mounted above the click overlay so clicking "..." opens the menu
+                // cleanly and moving the pointer into the open popup never tears it down.
+                VStack(alignment: .trailing, spacing: 2.5) {
+                    Text(" ")
+                        .font(.system(size: 13.5, weight: .medium))
+                        .hidden()
+                        .allowsHitTesting(false)
+
+                    Menu {
+                        Button {
+                            onAction(conversation.isMuted ? "unmute" : "mute")
+                        } label: {
+                            Label(conversation.isMuted ? "Unmute Notifications" : "Mute Notifications",
+                                  systemImage: conversation.isMuted ? "bell" : "bell.slash")
+                        }
+                        Button {
+                            onAction(conversation.isPinned ? "unpin" : "pin")
+                        } label: {
+                            Label(conversation.isPinned ? "Unpin" : "Pin to Top",
+                                  systemImage: conversation.isPinned ? "pin.slash" : "pin")
+                        }
+                        Button {
+                            onAction(conversation.unread ? "mark_read" : "mark_unread")
+                        } label: {
+                            Label(conversation.unread ? "Mark as Read" : "Mark as Unread",
+                                  systemImage: conversation.unread ? "envelope.open" : "envelope.badge")
+                        }
+                        Button {
+                            onAction(conversation.isArchived ? "unarchive" : "archive")
+                        } label: {
+                            Label(conversation.isArchived ? "Move to Inbox" : "Archive",
+                                  systemImage: conversation.isArchived ? "tray.and.arrow.up" : "archivebox")
+                        }
+                        Divider()
+                        Button(role: .destructive) {
+                            onAction("delete")
+                        } label: {
+                            Label("Delete", systemImage: "trash")
+                        }
+                    } label: {
+                        Image(systemName: "ellipsis")
+                            .font(.system(size: 12, weight: .semibold))
+                            .foregroundStyle(secondaryColor)
+                            .frame(width: 24, height: 18)
+                            .contentShape(Rectangle())
+                    }
+                    .menuStyle(.borderlessButton)
+                    .menuIndicator(.hidden)
+                    .fixedSize()
+                    .frame(minWidth: 30, minHeight: 18, alignment: .trailing)
+                    .opacity(isHovered ? 1 : 0)
+                    .allowsHitTesting(isHovered)
+                    .onHover { hovering in
+                        isMenuHovered = hovering
+                    }
+
+                    Spacer(minLength: 0)
+                        .allowsHitTesting(false)
+                }
+                .padding(.trailing, 8)
+                .padding(.vertical, 6)
+            }
+        }
+        .contentShape(Rectangle())
     }
 
     public static func formatRelativeDate(_ date: Date, now: Date = Date()) -> String {
@@ -211,5 +248,79 @@ public struct ConversationRowView: View {
             return date.formatted(.dateTime.month(.abbreviated).day())
         }
         return date.formatted(.dateTime.month(.abbreviated).day().year())
+    }
+}
+
+/// Native AppKit click & hover surface for a sidebar conversation row.
+/// Sits above row text/avatars (and strictly below the hover "..." Menu) so:
+/// - Left-clicks select immediately on mouseDown, including first click in an unfocused window
+/// - Right-clicks / Ctrl-clicks fall through to SwiftUI's `.contextMenu`
+/// - Trackpad scroll events fall through to the enclosing `ScrollView`
+/// - AppKit `NSTrackingArea` clears hover cleanly on scroll/reorder (never leaves stale "..." menus)
+private struct SidebarRowInteractionOverlay: NSViewRepresentable {
+    let conversationId: String
+    let onSelect: () -> Void
+    let onHoverChanged: (Bool) -> Void
+
+    func makeNSView(context: Context) -> InteractionView {
+        let view = InteractionView()
+        view.identifier = NSUserInterfaceItemIdentifier("sidebar-row-\(conversationId)")
+        view.onSelect = onSelect
+        view.onHoverChanged = onHoverChanged
+        return view
+    }
+
+    func updateNSView(_ nsView: InteractionView, context: Context) {
+        nsView.identifier = NSUserInterfaceItemIdentifier("sidebar-row-\(conversationId)")
+        nsView.onSelect = onSelect
+        nsView.onHoverChanged = onHoverChanged
+    }
+
+    final class InteractionView: NSView {
+        var onSelect: (() -> Void)?
+        var onHoverChanged: ((Bool) -> Void)?
+        private var trackingArea: NSTrackingArea?
+
+        override func acceptsFirstMouse(for event: NSEvent?) -> Bool {
+            true
+        }
+
+        override func updateTrackingAreas() {
+            super.updateTrackingAreas()
+            if let existing = trackingArea {
+                removeTrackingArea(existing)
+            }
+            let area = NSTrackingArea(
+                rect: bounds,
+                options: [.mouseEnteredAndExited, .activeInKeyWindow, .inVisibleRect],
+                owner: self,
+                userInfo: nil
+            )
+            addTrackingArea(area)
+            trackingArea = area
+        }
+
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            if window == nil {
+                onHoverChanged?(false)
+            }
+        }
+
+        override func mouseEntered(with event: NSEvent) {
+            onHoverChanged?(true)
+        }
+
+        override func mouseExited(with event: NSEvent) {
+            onHoverChanged?(false)
+        }
+
+        override func mouseDown(with event: NSEvent) {
+            if event.modifierFlags.contains(.control) {
+                super.mouseDown(with: event)
+            } else {
+                onSelect?()
+            }
+        }
     }
 }
