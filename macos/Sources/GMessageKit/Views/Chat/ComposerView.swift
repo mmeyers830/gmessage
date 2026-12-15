@@ -120,36 +120,11 @@ public struct ComposerView: View {
 
             // Compact iMessage-style composer row
             HStack(alignment: .bottom, spacing: 8) {
-                Menu {
-                    Button {
-                        showFileImporter = true
-                    } label: {
-                        Label("Upload from Mac…", systemImage: "arrow.up.doc")
-                    }
-
-                    Button {
-                        showGooglePhotosSheet = true
-                    } label: {
-                        Label("Google Photos…", systemImage: "photo.stack")
-                    }
-
-                    Button {
-                        showGifPicker = true
-                    } label: {
-                        Label("Search GIFs…", systemImage: "magnifyingglass")
-                    }
-                } label: {
-                    Image(systemName: "plus")
-                        .font(.system(size: 13.5, weight: .semibold))
-                        .foregroundStyle(.secondary)
-                        .frame(width: 28, height: 28)
-                        .background(Color.primary.opacity(0.08), in: Circle())
-                        .contentShape(Circle())
-                }
-                .menuStyle(.borderlessButton)
-                .menuIndicator(.hidden)
-                .fixedSize()
-                .help("Attachments, Photos & GIFs")
+                AttachmentMenuButton(
+                    onUploadFile: { showFileImporter = true },
+                    onGooglePhotos: { showGooglePhotosSheet = true },
+                    onSearchGifs: { showGifPicker = true }
+                )
                 .padding(.bottom, 2)
 
                 // Expanding pill text field
@@ -949,5 +924,105 @@ private final class PasteAwareTextView: NSTextView {
         }
 
         super.paste(sender)
+    }
+}
+
+/// Pure SwiftUI circular "+" button backed by a native `NSMenu` popup.
+/// Avoids AppKit `NSPopUpButtonCell` (`.menuStyle(.borderlessButton)` / `.menuStyle(.button)`)
+/// stripping the circular background or drawing stray bezel/divider artifacts on macOS.
+private struct AttachmentMenuButton: View {
+    let onUploadFile: () -> Void
+    let onGooglePhotos: () -> Void
+    let onSearchGifs: () -> Void
+
+    @State private var isHovered = false
+    @State private var anchorBox = WeakNSViewBox()
+
+    var body: some View {
+        Button {
+            popUpMenu()
+        } label: {
+            Image(systemName: "plus")
+                .font(.system(size: 13.5, weight: .semibold))
+                .foregroundStyle(isHovered ? .primary : .secondary)
+                .frame(width: 28, height: 28)
+                .background(Color.primary.opacity(isHovered ? 0.14 : 0.09), in: Circle())
+                .contentShape(Circle())
+        }
+        .buttonStyle(.plain)
+        .background(MenuAnchorView(box: anchorBox))
+        .onHover { isHovered = $0 }
+        .help("Attachments, Photos & GIFs")
+    }
+
+    private func popUpMenu() {
+        guard let view = anchorBox.view else { return }
+        let target = MenuActionTarget(
+            onUploadFile: onUploadFile,
+            onGooglePhotos: onGooglePhotos,
+            onSearchGifs: onSearchGifs
+        )
+        let menu = NSMenu()
+        menu.autoenablesItems = false
+
+        let uploadItem = NSMenuItem(title: "Upload from Mac…", action: #selector(MenuActionTarget.uploadFile), keyEquivalent: "")
+        uploadItem.target = target
+        uploadItem.image = NSImage(systemSymbolName: "arrow.up.doc", accessibilityDescription: nil)
+        menu.addItem(uploadItem)
+
+        let photosItem = NSMenuItem(title: "Google Photos…", action: #selector(MenuActionTarget.googlePhotos), keyEquivalent: "")
+        photosItem.target = target
+        photosItem.image = NSImage(systemSymbolName: "photo.stack", accessibilityDescription: nil)
+        menu.addItem(photosItem)
+
+        let gifsItem = NSMenuItem(title: "Search GIFs…", action: #selector(MenuActionTarget.searchGifs), keyEquivalent: "")
+        gifsItem.target = target
+        gifsItem.image = NSImage(systemSymbolName: "magnifyingglass", accessibilityDescription: nil)
+        menu.addItem(gifsItem)
+
+        // Retain `target` for the duration of the synchronous modal menu tracking loop.
+        _ = withExtendedLifetime(target) {
+            menu.popUp(positioning: nil, at: NSPoint(x: 0, y: view.bounds.minY - 4), in: view)
+        }
+        isHovered = false
+    }
+
+    private final class WeakNSViewBox {
+        weak var view: NSView?
+    }
+
+    private final class MenuActionTarget: NSObject {
+        let onUploadFile: () -> Void
+        let onGooglePhotos: () -> Void
+        let onSearchGifs: () -> Void
+
+        init(onUploadFile: @escaping () -> Void, onGooglePhotos: @escaping () -> Void, onSearchGifs: @escaping () -> Void) {
+            self.onUploadFile = onUploadFile
+            self.onGooglePhotos = onGooglePhotos
+            self.onSearchGifs = onSearchGifs
+        }
+
+        @objc func uploadFile() { onUploadFile() }
+        @objc func googlePhotos() { onGooglePhotos() }
+        @objc func searchGifs() { onSearchGifs() }
+    }
+
+    private struct MenuAnchorView: NSViewRepresentable {
+        let box: WeakNSViewBox
+
+        func makeNSView(context: Context) -> AnchorView {
+            let v = AnchorView()
+            v.identifier = NSUserInterfaceItemIdentifier("composer-attachment-button")
+            box.view = v
+            return v
+        }
+
+        func updateNSView(_ nsView: AnchorView, context: Context) {
+            box.view = nsView
+        }
+
+        final class AnchorView: NSView {
+            override func hitTest(_ point: NSPoint) -> NSView? { nil }
+        }
     }
 }

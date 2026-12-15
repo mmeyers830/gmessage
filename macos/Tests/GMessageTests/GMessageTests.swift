@@ -1224,6 +1224,13 @@ struct GMessageTests {
         await pump(0.2)
 
         let composerRect = composer.convert(composer.bounds, to: nil)
+        let plusButton: NSView? = findView(in: hosting, matching: { $0.identifier?.rawValue == "composer-attachment-button" })
+        #expect(plusButton != nil, "Attachment '+' button anchor should be present in composer")
+        if let plusButton {
+            let plusRect = plusButton.convert(plusButton.bounds, to: nil)
+            #expect(abs(plusRect.width - 28) < 0.5 && abs(plusRect.height - 28) < 0.5, "Attachment '+' button must stay 28x28, got \(plusRect.size)")
+            #expect(abs(plusRect.midY - composerRect.midY) <= 2.5, "Attachment '+' button (midY=\(plusRect.midY)) must vertically align with composer pill (midY=\(composerRect.midY))")
+        }
         let popupRect = findPopupWindowFrame()
         #expect(popupRect != nil, "Emoji autocomplete popup should appear when typing :grim")
         if let popupRect {
@@ -1241,6 +1248,13 @@ struct GMessageTests {
                 hosting.cacheDisplay(in: hosting.bounds, to: rep)
                 if let png = rep.representation(using: .png, properties: [:]) {
                     try? png.write(to: URL(fileURLWithPath: shotDir).appendingPathComponent("emoji-autocomplete.png"))
+                }
+            }
+            let composerCrop = NSRect(x: 0, y: hosting.bounds.height - 76, width: hosting.bounds.width, height: 76)
+            if let cRep = hosting.bitmapImageRepForCachingDisplay(in: composerCrop) {
+                hosting.cacheDisplay(in: composerCrop, to: cRep)
+                if let png = cRep.representation(using: .png, properties: [:]) {
+                    try? png.write(to: URL(fileURLWithPath: shotDir).appendingPathComponent("composer-bar.png"))
                 }
             }
             // Also render EmojiPickerView snapshot on a realistic dark popover surface
