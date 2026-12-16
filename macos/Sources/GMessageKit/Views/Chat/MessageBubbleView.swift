@@ -238,11 +238,11 @@ public struct MessageBubbleView: View {
     }
 
     private var visualMediaAttachments: [MediaAttachment] {
-        renderableAttachments.filter { $0.isImage }
+        renderableAttachments.filter { $0.isImage || $0.isVideo || $0.isPDF }
     }
 
     private var nonVisualAttachments: [MediaAttachment] {
-        renderableAttachments.filter { !$0.isImage }
+        renderableAttachments.filter { !$0.isImage && !$0.isVideo && !$0.isPDF }
     }
 
     private var hasTextBubbleContent: Bool {
@@ -299,8 +299,15 @@ public struct MessageBubbleView: View {
                     if let p = reply.preview, !p.isEmpty { return p }
                     if let ref = referenced {
                         if !ref.text.isEmpty { return ref.text }
-                        if let att = ref.attachments?.first {
-                            return att.isImage ? "📷 Photo" : att.isVideo ? "🎥 Video" : "📎 Attachment"
+                        if let att = ref.attachments?.first(where: \.isRenderable) {
+                            if att.isGIF { return "GIF" }
+                            if att.isImage { return "📷 Photo" }
+                            if att.isVideo { return "🎥 Video" }
+                            if att.isAudio { return "🎤 Voice message" }
+                            if att.isPDF { return "📄 PDF" }
+                            if att.isVCard { return "👤 Contact" }
+                            if att.isCalendar { return "📅 Calendar invite" }
+                            return "📎 Attachment"
                         }
                     }
                     return "Replied message"
@@ -415,7 +422,7 @@ public struct MessageBubbleView: View {
 
     @ViewBuilder
     private func attachmentView(_ att: MediaAttachment) -> some View {
-        if att.mimeType.lowercased() == "image/gif" {
+        if att.isGIF {
             let gifSize = Self.fittedMediaSize(
                 width: att.width.map(CGFloat.init),
                 height: att.height.map(CGFloat.init),
@@ -523,9 +530,80 @@ public struct MessageBubbleView: View {
                     }
                     .help("Click to open in Quick Look")
             }
+        } else if att.isVideo {
+            VideoAttachmentCard(
+                attachment: att,
+                messageId: message.id,
+                api: state.api,
+                retryToken: state.status.connected,
+                onRequestFullMedia: { actionId in
+                    Task { await state.requestFullSizeMedia(messageId: message.id, actionMessageId: actionId) }
+                },
+                onOpenQuickLook: {
+                    state.openQuickLook(for: att)
+                }
+            )
+        } else if att.isPDF {
+            PDFAttachmentView(
+                attachment: att,
+                api: state.api,
+                retryToken: state.status.connected,
+                onOpenQuickLook: {
+                    state.openQuickLook(for: att)
+                }
+            )
+        } else if att.isAudio {
+            AudioAttachmentView(
+                attachment: att,
+                isFromMe: message.isFromMe,
+                api: state.api,
+                retryToken: state.status.connected,
+                onRequestFullMedia: { actionId in
+                    Task { await state.requestFullSizeMedia(messageId: message.id, actionMessageId: actionId) }
+                },
+                onOpenQuickLook: {
+                    state.openQuickLook(for: att)
+                }
+            )
+        } else if att.isVCard {
+            VCardAttachmentView(
+                attachment: att,
+                isFromMe: message.isFromMe,
+                api: state.api,
+                retryToken: state.status.connected,
+                onOpenQuickLook: {
+                    state.openQuickLook(for: att)
+                }
+            )
+        } else if att.isCalendar {
+            CalendarAttachmentView(
+                attachment: att,
+                isFromMe: message.isFromMe,
+                api: state.api,
+                retryToken: state.status.connected,
+                onOpenQuickLook: {
+                    state.openQuickLook(for: att)
+                }
+            )
+        } else if !att.hasRemoteMedia && (att.localPath?.isEmpty ?? true),
+                  let actionId = att.actionMessageId, !actionId.isEmpty {
+            Button {
+                Task { await state.requestFullSizeMedia(messageId: message.id, actionMessageId: actionId) }
+            } label: {
+                HStack(spacing: 8) {
+                    Image(systemName: "arrow.down.circle.fill")
+                        .font(.system(size: 16))
+                    Text("Load \(att.fileName?.isEmpty == false ? att.fileName! : "attachment") from phone")
+                        .font(.system(size: 12.5, weight: .medium))
+                        .lineLimit(1)
+                }
+                .foregroundStyle(message.isFromMe ? .white : Color.accentColor)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 7)
+            }
+            .buttonStyle(.plain)
         } else {
-            let icon = att.isVideo ? "film" : att.isAudio ? "waveform" : "doc.fill"
-            mediaFileRow(att, icon: icon)
+            mediaFileRow(att, icon: att.fileIconName)
                 .onTapGesture {
                     state.openQuickLook(for: att)
                 }

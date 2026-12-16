@@ -37,6 +37,13 @@ type markReadWatermark struct {
 	markedAt  time.Time
 }
 
+type mediaFetchCall struct {
+	done chan struct{}
+	path string
+	mime string
+	err  error
+}
+
 type Engine struct {
 	store  *store.Store
 	logger zerolog.Logger
@@ -87,6 +94,8 @@ type Engine struct {
 	outboxClaimMu sync.Mutex
 	draftSeq      map[string]uint64 // guarded by outboxClaimMu
 	sessionSaveMu sync.Mutex
+	mediaFetchMu  sync.Mutex
+	mediaInFlight map[string]*mediaFetchCall // guarded by mediaFetchMu
 
 	// Event fan-out for SSE subscribers
 	subMu       sync.RWMutex
@@ -111,6 +120,7 @@ func New(st *store.Store, logger zerolog.Logger) *Engine {
 		pendingMarkRead:    make(map[string]string),
 		recentMarkRead:     make(map[string]markReadWatermark),
 		draftSeq:           make(map[string]uint64),
+		mediaInFlight:      make(map[string]*mediaFetchCall),
 		subscribers:        make(map[chan protocol.Event]struct{}),
 		ctx:                ctx,
 		cancel:             cancel,
@@ -4405,7 +4415,7 @@ func atomicWriteFile(path string, data []byte, perm os.FileMode) error {
 }
 
 func extForMimeType(mimeType string) string {
-	switch strings.ToLower(strings.Split(mimeType, ";")[0]) {
+	switch strings.ToLower(strings.TrimSpace(strings.Split(mimeType, ";")[0])) {
 	case "image/heic":
 		return ".heic"
 	case "image/heif":
@@ -4418,16 +4428,60 @@ func extForMimeType(mimeType string) string {
 		return ".gif"
 	case "image/webp":
 		return ".webp"
-	case "video/mp4":
+	case "image/avif":
+		return ".avif"
+	case "image/bmp":
+		return ".bmp"
+	case "image/tiff":
+		return ".tiff"
+	case "video/mp4", "video/x-m4v":
 		return ".mp4"
 	case "video/quicktime":
 		return ".mov"
-	case "audio/mp4":
+	case "video/3gpp":
+		return ".3gp"
+	case "video/3gpp2":
+		return ".3g2"
+	case "video/webm":
+		return ".webm"
+	case "video/x-matroska":
+		return ".mkv"
+	case "audio/mp4", "audio/x-m4a":
 		return ".m4a"
 	case "audio/mpeg":
 		return ".mp3"
+	case "audio/aac", "audio/x-aac":
+		return ".aac"
+	case "audio/amr", "audio/amr-wb":
+		return ".amr"
+	case "audio/x-caf", "audio/caf":
+		return ".caf"
+	case "audio/ogg", "audio/opus":
+		return ".ogg"
+	case "audio/wav", "audio/x-wav", "audio/wave":
+		return ".wav"
+	case "audio/flac":
+		return ".flac"
+	case "audio/aiff", "audio/x-aiff":
+		return ".aiff"
+	case "audio/3gpp":
+		return ".3gp"
 	case "application/pdf":
 		return ".pdf"
+	case "text/vcard", "text/x-vcard", "text/directory":
+		return ".vcf"
+	case "text/calendar", "text/x-calendar", "application/ics":
+		return ".ics"
+	case "text/plain":
+		return ".txt"
+	case "text/csv":
+		return ".csv"
+	case "application/json":
+		return ".json"
+	case "application/zip":
+		return ".zip"
+	case "application/vnd.apple.pkpass":
+		return ".pkpass"
 	}
 	if exts, _ := mime.ExtensionsByType(mimeType); len(exts) > 0 {
 		return exts[0]
@@ -4435,34 +4489,95 @@ func extForMimeType(mimeType string) string {
 	return ".bin"
 }
 
+func (e *Engine) lookupCachedMedia(cacheKey, mimeType string) (string, string, bool) {
+	entries, err := os.ReadDir(e.store.MediaDir())
+	if err != nil {
+		return "", "", false
+	}
+	for _, ent := range entries {
+		if ent.IsDir() {
+			continue
+		}
+		name := ent.Name()
+		if strings.Contains(name, ".tmp.") {
+			continue
+		}
+		matched := name == cacheKey ||
+			strings.HasPrefix(name, cacheKey+".") ||
+			(strings.HasPrefix(cacheKey, "local_") && strings.HasPrefix(name, cacheKey+"_"))
+		if !matched {
+			continue
+		}
+		path := filepath.Join(e.store.MediaDir(), name)
+		if st, err := os.Stat(path); err == nil && st.Size() > 0 {
+			resolved := mimeType
+			if resolved == "" {
+				resolved = mime.TypeByExtension(filepath.Ext(path))
+			}
+			return path, resolved, true
+		}
+	}
+	return "", "", false
+}
+
 func (e *Engine) GetMediaFile(ctx context.Context, mediaID, keyB64, mimeType string) (string, string, error) {
 	cacheKey := safeMediaCacheKey(mediaID)
 	// 1. Check disk cache using exact prefix boundary (never glob-match metacharacters or sibling prefixes)
-	if entries, err := os.ReadDir(e.store.MediaDir()); err == nil {
-		for _, ent := range entries {
-			if ent.IsDir() {
-				continue
-			}
-			name := ent.Name()
-			if strings.Contains(name, ".tmp.") {
-				continue
-			}
-			matched := name == cacheKey ||
-				strings.HasPrefix(name, cacheKey+".") ||
-				(strings.HasPrefix(cacheKey, "local_") && strings.HasPrefix(name, cacheKey+"_"))
-			if !matched {
-				continue
-			}
-			path := filepath.Join(e.store.MediaDir(), name)
-			if st, err := os.Stat(path); err == nil && st.Size() > 0 {
-				if mimeType == "" {
-					mimeType = mime.TypeByExtension(filepath.Ext(path))
-				}
-				return path, mimeType, nil
-			}
-		}
+	if path, resolved, ok := e.lookupCachedMedia(cacheKey, mimeType); ok {
+		return path, resolved, nil
 	}
 
+	// 2. Deduplicate concurrent downloads of the same media blob (e.g. AVURLAsset range probes + thumbnail + playback)
+	e.mediaFetchMu.Lock()
+	if call, exists := e.mediaInFlight[cacheKey]; exists {
+		e.mediaFetchMu.Unlock()
+		select {
+		case <-call.done:
+			if call.err != nil {
+				return "", "", call.err
+			}
+			resolved := mimeType
+			if resolved == "" {
+				resolved = call.mime
+			}
+			return call.path, resolved, nil
+		case <-ctx.Done():
+			return "", "", ctx.Err()
+		}
+	}
+	// Re-check disk cache under lock in case another goroutine just completed
+	if path, resolved, ok := e.lookupCachedMedia(cacheKey, mimeType); ok {
+		e.mediaFetchMu.Unlock()
+		return path, resolved, nil
+	}
+	call := &mediaFetchCall{done: make(chan struct{})}
+	e.mediaInFlight[cacheKey] = call
+	e.mediaFetchMu.Unlock()
+
+	// Run the shared download on an engine-scoped context so a single cancelled range probe
+	// doesn't abort an in-progress large video download for concurrent/immediate follow-up requests.
+	go func() {
+		dlCtx, dlCancel := context.WithTimeout(e.ctx, 5*time.Minute)
+		defer dlCancel()
+		path, resolved, err := e.downloadAndCacheMedia(dlCtx, cacheKey, mediaID, keyB64, mimeType)
+		call.path = path
+		call.mime = resolved
+		call.err = err
+		e.mediaFetchMu.Lock()
+		delete(e.mediaInFlight, cacheKey)
+		e.mediaFetchMu.Unlock()
+		close(call.done)
+	}()
+
+	select {
+	case <-call.done:
+		return call.path, call.mime, call.err
+	case <-ctx.Done():
+		return "", "", ctx.Err()
+	}
+}
+
+func (e *Engine) downloadAndCacheMedia(ctx context.Context, cacheKey, mediaID, keyB64, mimeType string) (string, string, error) {
 	mediaEpoch := e.store.Epoch()
 	e.mu.RLock()
 	c := e.client
@@ -4482,34 +4597,107 @@ func (e *Engine) GetMediaFile(ctx context.Context, mediaID, keyB64, mimeType str
 		return "", "", err
 	}
 	defer reader.Close()
-	data, err := io.ReadAll(reader)
+
+	// Stream directly to a temp file on disk instead of buffering multi-dozen-MB videos in Go RAM.
+	if err := os.MkdirAll(e.store.MediaDir(), 0o700); err != nil {
+		return "", "", err
+	}
+	tmp, err := os.CreateTemp(e.store.MediaDir(), cacheKey+".tmp.*")
 	if err != nil {
 		return "", "", err
+	}
+	tmpPath := tmp.Name()
+	cleanupTmp := true
+	defer func() {
+		if cleanupTmp {
+			_ = os.Remove(tmpPath)
+		}
+	}()
+	_ = tmp.Chmod(0o600)
+
+	var sniffBuf [512]byte
+	sniffN := 0
+	buf := make([]byte, 64*1024)
+	var totalWritten int64
+	for {
+		n, readErr := reader.Read(buf)
+		if n > 0 {
+			if sniffN < len(sniffBuf) {
+				copied := copy(sniffBuf[sniffN:], buf[:n])
+				sniffN += copied
+			}
+			if _, wErr := tmp.Write(buf[:n]); wErr != nil {
+				_ = tmp.Close()
+				return "", "", wErr
+			}
+			totalWritten += int64(n)
+		}
+		if readErr == io.EOF {
+			break
+		}
+		if readErr != nil {
+			_ = tmp.Close()
+			return "", "", readErr
+		}
+	}
+	if err := tmp.Close(); err != nil {
+		return "", "", err
+	}
+	if totalWritten == 0 {
+		return "", "", errors.New("empty media payload")
 	}
 	if e.currentAccountGen() != mediaAccountGen {
 		return "", "", errors.New("unpaired while downloading media")
 	}
+
+	head := sniffBuf[:sniffN]
 	if mimeType == "" || mimeType == "application/octet-stream" {
-		detected := http.DetectContentType(data)
-		if len(data) >= 12 && string(data[4:8]) == "ftyp" {
-			brand := string(data[8:12])
-			if brand == "heic" || brand == "heix" || brand == "hevc" || brand == "mif1" {
+		detected := http.DetectContentType(head)
+		if len(head) >= 12 && string(head[4:8]) == "ftyp" {
+			brand := string(head[8:12])
+			switch brand {
+			case "heic", "heix", "hevc", "mif1":
 				detected = "image/heic"
+			case "avif", "avis":
+				detected = "image/avif"
+			case "qt  ":
+				detected = "video/quicktime"
+			case "M4A ":
+				detected = "audio/mp4"
+			case "3gp4", "3gp5", "3gp6", "3g2a":
+				detected = "video/3gpp"
+			case "mp41", "mp42", "isom", "M4V ", "avc1":
+				detected = "video/mp4"
 			}
+		} else if len(head) >= 4 && string(head[:4]) == "caff" {
+			detected = "audio/x-caf"
+		} else if len(head) >= 5 && string(head[:5]) == "#!AMR" {
+			detected = "audio/amr"
+		} else if len(head) >= 4 && string(head[:4]) == "OggS" {
+			detected = "audio/ogg"
+		} else if len(head) >= 4 && string(head[:4]) == "fLaC" {
+			detected = "audio/flac"
+		} else if len(head) >= 5 && string(head[:5]) == "%PDF-" {
+			detected = "application/pdf"
+		} else if headStr := strings.TrimSpace(string(head)); strings.HasPrefix(headStr, "BEGIN:VCARD") {
+			detected = "text/vcard"
+		} else if strings.HasPrefix(headStr, "BEGIN:VCALENDAR") {
+			detected = "text/calendar"
 		}
 		mimeType = detected
 	}
 	ext := extForMimeType(mimeType)
 	outPath := filepath.Join(e.store.MediaDir(), cacheKey+ext)
-	var writeErr error
+	var renameErr error
 	if !e.store.RunIfEpoch(mediaEpoch, func() {
-		writeErr = atomicWriteFile(outPath, data, 0o600)
+		renameErr = os.Rename(tmpPath, outPath)
 	}) {
 		return "", "", errors.New("unpaired while downloading media")
 	}
-	if writeErr != nil {
-		return "", "", writeErr
+	if renameErr != nil {
+		return "", "", renameErr
 	}
+	cleanupTmp = false
 	return outPath, mimeType, nil
 }
 
@@ -4957,8 +5145,11 @@ func (e *Engine) convertMessage(rm *gmproto.Message, conv *protocol.Conversation
 						resolvedMime = mediaFormatToMime(mc.GetFormat())
 					}
 				}
-				// Skip empty Apple iMessage plugin metadata stubs (e.g. URLBalloonProvider) that carry no actual media
-				if strings.HasPrefix(strings.ToLower(resolvedMime), "apple/plugin:") &&
+				// Skip empty Apple iMessage plugin stubs (e.g. URLBalloonProvider) and RCS bot metadata stubs that carry no actual media
+				lowerResolved := strings.ToLower(resolvedMime)
+				isMetadataStub := strings.HasPrefix(lowerResolved, "apple/plugin:") ||
+					strings.HasPrefix(lowerResolved, "application/vnd.gsma.bot")
+				if isMetadataStub &&
 					mc.GetMediaID() == "" &&
 					mc.GetThumbnailMediaID() == "" &&
 					len(mc.GetMediaData()) == 0 {
@@ -4978,15 +5169,18 @@ func (e *Engine) convertMessage(rm *gmproto.Message, conv *protocol.Conversation
 					ActionMessageID:  info.GetActionMessageID(),
 				}
 
-				// Persist inline protobuf thumbnail/media bytes directly to local cache when no remote MediaID exists
-				if att.MediaID == "" && len(mc.GetMediaData()) > 0 {
+				// Persist inline protobuf thumbnail/media bytes directly to local cache.
+				// Google Messages frequently sends small JPEG preview bytes even for videos,
+				// so sniff the actual inline bytes for the file extension (never save JPEG bytes as .mov).
+				if len(mc.GetMediaData()) > 0 {
 					inlineBytes := mc.GetMediaData()
+					detectedInlineMime := http.DetectContentType(inlineBytes)
 					if att.MimeType == "" || att.MimeType == "application/octet-stream" {
-						att.MimeType = http.DetectContentType(inlineBytes)
+						att.MimeType = detectedInlineMime
 					}
-					ext := ".jpg"
-					if exts, _ := mime.ExtensionsByType(att.MimeType); len(exts) > 0 {
-						ext = exts[0]
+					ext := extForMimeType(detectedInlineMime)
+					if ext == ".bin" {
+						ext = ".jpg"
 					}
 					inlineSum := sha256.Sum256([]byte(fmt.Sprintf("%s_%d", rm.GetMessageID(), idx)))
 					inlineID := "inline_" + hex.EncodeToString(inlineSum[:12])
@@ -4995,15 +5189,23 @@ func (e *Engine) convertMessage(rm *gmproto.Message, conv *protocol.Conversation
 						_ = atomicWriteFile(localPath, inlineBytes, 0o600)
 					}
 					att.LocalPath = localPath
-					if att.ThumbnailMediaID == "" {
+					if att.MediaID == "" && att.ThumbnailMediaID == "" {
 						att.MediaID = inlineID
 					}
 				}
 
-				// If we only have a thumbnail or inline preview for an image/video, ask the phone in the background for full-size media
+				// If we only have a thumbnail/inline preview or stub for media/attachments, ask the phone in the background for full-size media
 				lowerMime := strings.ToLower(att.MimeType)
-				isVisualMedia := strings.HasPrefix(lowerMime, "image/") || strings.HasPrefix(lowerMime, "video/") || lowerMime == ""
-				if mc.GetMediaID() == "" && info.GetActionMessageID() != "" && isVisualMedia {
+				isAutoFetchable := strings.HasPrefix(lowerMime, "image/") ||
+					strings.HasPrefix(lowerMime, "video/") ||
+					strings.HasPrefix(lowerMime, "audio/") ||
+					lowerMime == "application/pdf" ||
+					lowerMime == "text/vcard" ||
+					lowerMime == "text/x-vcard" ||
+					lowerMime == "text/calendar" ||
+					lowerMime == "text/x-calendar" ||
+					lowerMime == ""
+				if mc.GetMediaID() == "" && info.GetActionMessageID() != "" && isAutoFetchable {
 					e.requestFullSizeImageOnce(rm.GetMessageID(), info.GetActionMessageID())
 				}
 
@@ -5215,10 +5417,30 @@ func mediaFormatToMime(f gmproto.MediaFormats) string {
 		return "image/webp"
 	case strings.Contains(name, "HEIF"), strings.Contains(name, "HEIC"):
 		return "image/heic"
+	case strings.Contains(name, "QUICKTIME"):
+		return "video/quicktime"
+	case strings.Contains(name, "3GP") && strings.Contains(name, "VIDEO"):
+		return "video/3gpp"
+	case strings.Contains(name, "WEBM"):
+		return "video/webm"
+	case strings.Contains(name, "MP4") && strings.Contains(name, "AUDIO"):
+		return "audio/mp4"
 	case strings.Contains(name, "MP4"):
 		return "video/mp4"
-	case strings.Contains(name, "AUDIO"), strings.Contains(name, "AAC"), strings.Contains(name, "OGG"), strings.Contains(name, "AMR"):
+	case strings.Contains(name, "AMR"):
+		return "audio/amr"
+	case strings.Contains(name, "OGG"):
+		return "audio/ogg"
+	case strings.Contains(name, "MP3"), strings.Contains(name, "MPEG"):
+		return "audio/mpeg"
+	case strings.Contains(name, "WAV"):
+		return "audio/wav"
+	case strings.Contains(name, "AUDIO"), strings.Contains(name, "AAC"):
 		return "audio/mp4"
+	case strings.Contains(name, "VCARD"):
+		return "text/vcard"
+	case strings.Contains(name, "CAL"), strings.Contains(name, "ICS"), strings.Contains(name, "VCS"):
+		return "text/calendar"
 	case strings.Contains(name, "PDF"):
 		return "application/pdf"
 	default:
@@ -5264,15 +5486,23 @@ func formatMessagePreview(msg protocol.Message) string {
 }
 
 func attachmentPreviewLabel(att protocol.MediaAttachment) string {
+	mimeLower := strings.ToLower(att.MimeType)
+	extLower := strings.ToLower(filepath.Ext(att.FileName))
 	switch {
-	case strings.HasPrefix(att.MimeType, "image/gif"):
+	case strings.HasPrefix(mimeLower, "image/gif") || extLower == ".gif":
 		return "GIF"
-	case strings.HasPrefix(att.MimeType, "image/"):
+	case strings.HasPrefix(mimeLower, "image/"):
 		return "Picture"
-	case strings.HasPrefix(att.MimeType, "video/"):
+	case strings.HasPrefix(mimeLower, "video/") || extLower == ".mp4" || extLower == ".mov" || extLower == ".m4v":
 		return "Video"
-	case strings.HasPrefix(att.MimeType, "audio/"):
+	case strings.HasPrefix(mimeLower, "audio/") || extLower == ".caf" || extLower == ".amr" || extLower == ".m4a" || extLower == ".mp3" || extLower == ".wav":
 		return "Voice message"
+	case mimeLower == "text/vcard" || mimeLower == "text/x-vcard" || extLower == ".vcf":
+		return "Contact card"
+	case mimeLower == "text/calendar" || mimeLower == "text/x-calendar" || extLower == ".ics" || extLower == ".vcs":
+		return "Calendar invite"
+	case mimeLower == "application/pdf" || extLower == ".pdf":
+		return "PDF document"
 	default:
 		if att.FileName != "" {
 			return att.FileName

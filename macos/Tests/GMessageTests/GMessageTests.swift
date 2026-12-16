@@ -1,4 +1,6 @@
 import AppKit
+import AVFoundation
+import AVKit
 import Foundation
 import SwiftUI
 import Testing
@@ -1304,5 +1306,462 @@ struct GMessageTests {
         composer.insertText(":+1:", replacementRange: NSRange(location: NSNotFound, length: 0))
         await pump(0.12)
         #expect(composer.string == "uh oh 😬 👍 ", "Completed :+1: must auto-convert to 👍 + space, got: \(composer.string)")
+    }
+
+    @Test("Live AppKit UI: video attachments extract poster frames, format duration, build .mp4 URLs, and render inline video preview")
+    @MainActor
+    func liveAppKitVideoPreviewAndInlinePlayback() async throws {
+        _ = NSApplication.shared
+        NSApp.setActivationPolicy(.regular)
+
+        // 1. Duration formatting & video media URL container extension
+        #expect(VideoPreviewLoader.formatDuration(2.1) == "0:02")
+        #expect(VideoPreviewLoader.formatDuration(65) == "1:05")
+        #expect(VideoPreviewLoader.formatDuration(3723) == "1:02:03")
+
+        let ep = CoreEndpoint(baseURL: URL(string: "http://127.0.0.1:45555")!, token: "tok")
+        let api = APIClient(endpoint: ep)
+        let remoteVid = MediaAttachment(
+            mediaId: "c304a538/737AAZit",
+            thumbnailMediaId: nil,
+            fileName: "IMG_3644.mp4",
+            mimeType: "video/mp4",
+            size: 40_806_847,
+            width: 720,
+            height: 1280,
+            decryptionKeyB64: "abc+def=",
+            thumbKeyB64: nil,
+            localPath: nil,
+            actionMessageId: "111052"
+        )
+        let vidURL = try #require(api.mediaURL(for: remoteVid, thumbnail: false))
+        #expect(vidURL.path.hasSuffix("/api/media/video.mp4"), "Video URL must include .mp4 path extension for AVURLAsset, got \(vidURL.absoluteString)")
+
+        // 2. Synthesize a real portrait H.264 MP4 clip on disk (360x640, 2 seconds) with a vivid gradient + sun scene
+        let tmpDir = FileManager.default.temporaryDirectory.appendingPathComponent("GMessageVideoTest-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+        let mp4URL = tmpDir.appendingPathComponent("IMG_3644.mp4")
+
+        try await Self.writeSampleMP4(to: mp4URL, width: 360, height: 640, frames: 30, fps: 15)
+
+        // 3. Extract poster preview & verify real frame, duration, and portrait dimensions
+        VideoPreviewCache.shared.clear()
+        let extracted = try #require(await VideoPreviewLoader.extractPreview(from: mp4URL))
+        #expect(extracted.thumbnail.size.width > 100 && extracted.thumbnail.size.height > 100)
+        #expect(extracted.naturalSize?.width == 360 && extracted.naturalSize?.height == 640)
+        let dur = try #require(extracted.durationSeconds)
+        #expect(dur >= 1.5 && dur <= 2.5)
+
+        // 4. Render a live ChatDetailView with the portrait video attachment (matching Wifey chat)
+        let state = AppState()
+        let videoAtt = MediaAttachment(
+            mediaId: "local-vid-test-1",
+            thumbnailMediaId: nil,
+            fileName: "IMG_3644.mp4",
+            mimeType: "video/mp4",
+            size: 2_548_573,
+            width: 360,
+            height: 640,
+            decryptionKeyB64: nil,
+            thumbKeyB64: nil,
+            localPath: mp4URL.path,
+            actionMessageId: nil
+        )
+        let conv = Conversation(
+            id: "c-wifey-vid",
+            name: "Wifey",
+            previewText: "🎥 Video",
+            lastMessageId: "m-vid-2",
+            lastMessageTimestamp: 1_700_000_250_000,
+            unread: false,
+            unreadCount: 0,
+            isGroupChat: false,
+            isRcs: true,
+            isArchived: false,
+            isSpam: false,
+            isPinned: true,
+            isMuted: false,
+            readOnly: false,
+            avatarHexColor: "#EAB308",
+            groupAvatarUrl: nil,
+            defaultOutgoingId: nil,
+            simNumber: nil,
+            participants: [
+                Participant(id: "p-wifey", firstName: "Wifey", fullName: "Wifey", phoneNumber: "+14155551234", formattedNumber: "(415) 555-1234", avatarHexColor: nil, contactId: nil, isMe: false)
+            ],
+            draft: nil
+        )
+        state.conversations = [conv]
+        state.selectedConversationId = conv.id
+        state.messagesByConversation[conv.id] = [
+            Message(
+                id: "m-vid-1", tmpId: nil, conversationId: conv.id,
+                senderId: "p-wifey", senderName: "Wifey", senderNumber: "+14155551234",
+                isFromMe: false, timestamp: 1_700_000_200_000, text: "",
+                subject: nil, status: "incoming", statusText: nil, isRcs: true,
+                isSystem: false, attachments: [videoAtt], reactions: nil, replyTo: nil,
+                linkPreview: nil, otpCode: nil
+            ),
+            Message(
+                id: "m-vid-2", tmpId: nil, conversationId: conv.id,
+                senderId: "p-wifey", senderName: "Wifey", senderNumber: "+14155551234",
+                isFromMe: false, timestamp: 1_700_000_250_000, text: "Look how cute this video is!",
+                subject: nil, status: "incoming", statusText: nil, isRcs: true,
+                isSystem: false, attachments: nil, reactions: nil, replyTo: nil,
+                linkPreview: nil, otpCode: nil
+            ),
+        ]
+
+        let rootView = ChatDetailView(state: state, conversation: conv)
+            .frame(width: 640, height: 560)
+        let hosting = NSHostingView(rootView: rootView)
+        hosting.frame = NSRect(x: 0, y: 0, width: 640, height: 560)
+
+        let window = NSWindow(
+            contentRect: NSRect(x: 120, y: 120, width: 640, height: 560),
+            styleMask: [.titled, .closable, .resizable],
+            backing: .buffered,
+            defer: false
+        )
+        window.appearance = NSAppearance(named: .darkAqua)
+        window.contentView = hosting
+        window.makeKeyAndOrderFront(nil)
+        defer { window.orderOut(nil) }
+
+        func findView<T: NSView>(in root: NSView, matching predicate: (T) -> Bool = { _ in true }) -> T? {
+            if let match = root as? T, predicate(match) { return match }
+            for sub in root.subviews {
+                if let found: T = findView(in: sub, matching: predicate) { return found }
+            }
+            return nil
+        }
+
+        func drainRunLoopSync(_ seconds: TimeInterval = 0.02) {
+            RunLoop.main.run(until: Date().addingTimeInterval(seconds))
+        }
+
+        // Wait for async thumbnail load & SwiftUI layout
+        for _ in 0..<15 {
+            try? await Task.sleep(for: .milliseconds(50))
+            drainRunLoopSync(0.02)
+            if VideoPreviewCache.shared.entry(for: VideoPreviewLoader.cacheKey(for: videoAtt)) != nil {
+                break
+            }
+        }
+        try? await Task.sleep(for: .milliseconds(150))
+        drainRunLoopSync(0.03)
+
+        let videoCard: NSView? = findView(in: hosting, matching: { $0.identifier?.rawValue == "video-card-\(videoAtt.id)" })
+        #expect(videoCard != nil, "Video preview card must render in chat timeline")
+        if let videoCard {
+            let rect = videoCard.convert(videoCard.bounds, to: nil)
+            // Portrait 360x640 fitted to max 300x340 -> 191x340
+            #expect(rect.height > rect.width, "Portrait video card must preserve portrait aspect ratio, got \(rect.size)")
+            #expect(rect.height >= 300 && rect.height <= 345, "Expected fitted portrait height ~340, got \(rect.height)")
+            #expect(rect.width >= 180 && rect.width <= 205, "Expected fitted portrait width ~191, got \(rect.width)")
+        }
+
+        if let shotDir = ProcessInfo.processInfo.environment["GMESSAGE_TEST_SCREENSHOT_DIR"], !shotDir.isEmpty {
+            if let rep = hosting.bitmapImageRepForCachingDisplay(in: hosting.bounds) {
+                hosting.cacheDisplay(in: hosting.bounds, to: rep)
+                if let png = rep.representation(using: .png, properties: [:]) {
+                    try? png.write(to: URL(fileURLWithPath: shotDir).appendingPathComponent("video-preview.png"))
+                }
+            }
+        }
+    }
+
+    private static func writeSampleMP4(to url: URL, width: Int, height: Int, frames: Int, fps: Int32) async throws {
+        let writer = try AVAssetWriter(outputURL: url, fileType: .mp4)
+        let settings: [String: Any] = [
+            AVVideoCodecKey: AVVideoCodecType.h264,
+            AVVideoWidthKey: width,
+            AVVideoHeightKey: height,
+        ]
+        let input = AVAssetWriterInput(mediaType: .video, outputSettings: settings)
+        let adaptor = AVAssetWriterInputPixelBufferAdaptor(
+            assetWriterInput: input,
+            sourcePixelBufferAttributes: [
+                kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32ARGB,
+                kCVPixelBufferWidthKey as String: width,
+                kCVPixelBufferHeightKey as String: height,
+            ]
+        )
+        writer.add(input)
+        writer.startWriting()
+        writer.startSession(atSourceTime: .zero)
+
+        let cs = CGColorSpaceCreateDeviceRGB()
+        for i in 0..<frames {
+            while !input.isReadyForMoreMediaData {
+                try await Task.sleep(for: .milliseconds(5))
+            }
+            var pb: CVPixelBuffer?
+            CVPixelBufferCreate(kCFAllocatorDefault, width, height, kCVPixelFormatType_32ARGB, nil, &pb)
+            guard let pixelBuffer = pb else { continue }
+            CVPixelBufferLockBaseAddress(pixelBuffer, [])
+            if let base = CVPixelBufferGetBaseAddress(pixelBuffer),
+               let ctx = CGContext(
+                data: base,
+                width: width,
+                height: height,
+                bitsPerComponent: 8,
+                bytesPerRow: CVPixelBufferGetBytesPerRow(pixelBuffer),
+                space: cs,
+                bitmapInfo: CGImageAlphaInfo.noneSkipFirst.rawValue
+               ) {
+                // Vivid sunset sky gradient + golden sun + horizon hills so the extracted poster frame is unmistakably rich
+                let colors = [
+                    CGColor(red: 0.14, green: 0.25, blue: 0.56, alpha: 1.0),
+                    CGColor(red: 0.85, green: 0.42, blue: 0.28, alpha: 1.0),
+                    CGColor(red: 0.98, green: 0.78, blue: 0.36, alpha: 1.0),
+                ] as CFArray
+                if let grad = CGGradient(colorsSpace: cs, colors: colors, locations: [0.0, 0.55, 1.0]) {
+                    ctx.drawLinearGradient(grad, start: CGPoint(x: 0, y: CGFloat(height)), end: CGPoint(x: 0, y: 0), options: [])
+                }
+                let sunY = CGFloat(height) * 0.48 + CGFloat(i) * 1.5
+                ctx.setFillColor(CGColor(red: 1.0, green: 0.94, blue: 0.72, alpha: 1.0))
+                ctx.fillEllipse(in: CGRect(x: CGFloat(width) * 0.5 - 48, y: sunY - 48, width: 96, height: 96))
+                ctx.setFillColor(CGColor(red: 0.10, green: 0.18, blue: 0.24, alpha: 1.0))
+                ctx.fill(CGRect(x: 0, y: 0, width: width, height: Int(Double(height) * 0.26)))
+            }
+            CVPixelBufferUnlockBaseAddress(pixelBuffer, [])
+            adaptor.append(pixelBuffer, withPresentationTime: CMTime(value: CMTimeValue(i), timescale: fps))
+        }
+        input.markAsFinished()
+        await writer.finishWriting()
+        if let err = writer.error {
+            throw err
+        }
+    }
+
+    @Test("Live AppKit UI: rich attachments render PDF previews, vCards, calendar invites, audio players, and filter RCS bot stubs")
+    @MainActor
+    func liveAppKitRichAttachmentPreviewsAndClassification() async throws {
+        _ = NSApplication.shared
+        NSApp.setActivationPolicy(.regular)
+
+        // 1. Extension-aware classification & RCS/Apple metadata stub filtering
+        let cafAudio = MediaAttachment(
+            mediaId: "m-caf", thumbnailMediaId: nil, fileName: "Audio Message.caf",
+            mimeType: "application/octet-stream", size: 178_242, width: nil, height: nil,
+            decryptionKeyB64: "abc=", thumbKeyB64: nil, localPath: nil, actionMessageId: nil
+        )
+        #expect(cafAudio.isAudio, "Audio Message.caf with application/octet-stream must classify as audio")
+        #expect(!cafAudio.isImage && !cafAudio.isVideo)
+
+        let ep = CoreEndpoint(baseURL: URL(string: "http://127.0.0.1:45555")!, token: "tok")
+        let api = APIClient(endpoint: ep)
+        let cafURL = try #require(api.mediaURL(for: cafAudio, thumbnail: false))
+        #expect(cafURL.path.hasSuffix("/api/media/audio.caf"), "Expected audio.caf URL path, got \(cafURL.absoluteString)")
+
+        let botStub = MediaAttachment(
+            mediaId: "", thumbnailMediaId: nil, fileName: nil,
+            mimeType: "application/vnd.gsma.botmessage.v1.0+json", size: 0, width: nil, height: nil,
+            decryptionKeyB64: nil, thumbKeyB64: nil, localPath: nil, actionMessageId: "110345"
+        )
+        #expect(!botStub.isRenderable, "Empty GSMA bot stub must not render as a file pill")
+
+        let zipAtt = MediaAttachment(
+            mediaId: "m-zip", thumbnailMediaId: nil, fileName: "photos.zip",
+            mimeType: "application/zip", size: 1024, width: nil, height: nil,
+            decryptionKeyB64: nil, thumbKeyB64: nil, localPath: nil, actionMessageId: nil
+        )
+        #expect(zipAtt.fileIconName == "doc.zipper")
+
+        // 2. Write real PDF, vCard (.vcf), Calendar (.ics), and WAV audio files to temp dir
+        let tmpDir = FileManager.default.temporaryDirectory.appendingPathComponent("GMessageRichAttTest-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+        let pdfURL = tmpDir.appendingPathComponent("Intermountain_Statement.pdf")
+        Self.writeSamplePDF(to: pdfURL)
+
+        let vcfURL = tmpDir.appendingPathComponent("Summit Lighting.vcf")
+        let vcfText = """
+        BEGIN:VCARD
+        VERSION:3.0
+        N:;Summit Lighting;;;
+        FN:Summit Lighting
+        ORG:Summit Lighting Co.
+        TEL;TYPE=WORK,VOICE:(801) 555-0199
+        END:VCARD
+        """
+        try vcfText.write(to: vcfURL, atomically: true, encoding: .utf8)
+
+        let icsURL = tmpDir.appendingPathComponent("Holiday_Program.ics")
+        let icsText = """
+        BEGIN:VCALENDAR
+        VERSION:2.0
+        BEGIN:VEVENT
+        SUMMARY:Avondale Preschool Christmas Program
+        DTSTART:20261218T093000
+        LOCATION:Avondale Auditorium
+        END:VEVENT
+        END:VCALENDAR
+        """
+        try icsText.write(to: icsURL, atomically: true, encoding: .utf8)
+
+        let wavURL = tmpDir.appendingPathComponent("Audio Message.wav")
+        try Self.writeSampleWAV(to: wavURL, durationSeconds: 2.0)
+
+        // Verify pure parsers
+        let parsedVCard = try #require(VCardSummary.parse(from: Data(contentsOf: vcfURL), fallbackFileName: "Summit Lighting.vcf"))
+        #expect(parsedVCard.displayName == "Summit Lighting")
+        #expect(parsedVCard.subtitle == "(801) 555-0199")
+
+        let parsedCal = try #require(CalendarEventSummary.parse(from: Data(contentsOf: icsURL), fallbackFileName: "Holiday_Program.ics"))
+        #expect(parsedCal.title == "Avondale Preschool Christmas Program")
+        #expect(parsedCal.startDate != nil)
+
+        // 3. Render all 4 rich attachment types inside a live ChatDetailView NSWindow
+        RichAttachmentCache.shared.clear()
+        let state = AppState()
+        let pdfAtt = MediaAttachment(
+            mediaId: "att-pdf-1", thumbnailMediaId: nil, fileName: "Intermountain_Statement.pdf",
+            mimeType: "application/pdf", size: 48_210, width: nil, height: nil,
+            decryptionKeyB64: nil, thumbKeyB64: nil, localPath: pdfURL.path, actionMessageId: nil
+        )
+        let vcfAtt = MediaAttachment(
+            mediaId: "att-vcf-1", thumbnailMediaId: nil, fileName: "Summit Lighting.vcf",
+            mimeType: "text/vcard", size: 151, width: nil, height: nil,
+            decryptionKeyB64: nil, thumbKeyB64: nil, localPath: vcfURL.path, actionMessageId: nil
+        )
+        let icsAtt = MediaAttachment(
+            mediaId: "att-ics-1", thumbnailMediaId: nil, fileName: "Holiday_Program.ics",
+            mimeType: "text/calendar", size: 220, width: nil, height: nil,
+            decryptionKeyB64: nil, thumbKeyB64: nil, localPath: icsURL.path, actionMessageId: nil
+        )
+        let audioAtt = MediaAttachment(
+            mediaId: "att-aud-1", thumbnailMediaId: nil, fileName: "Audio Message.wav",
+            mimeType: "application/octet-stream", size: 64_044, width: nil, height: nil,
+            decryptionKeyB64: nil, thumbKeyB64: nil, localPath: wavURL.path, actionMessageId: nil
+        )
+
+        let conv = Conversation(
+            id: "c-rich", name: "Wifey", previewText: "PDF document",
+            lastMessageId: "m-r4", lastMessageTimestamp: 1_700_000_400_000,
+            unread: false, unreadCount: 0, isGroupChat: false, isRcs: true,
+            isArchived: false, isSpam: false, isPinned: true, isMuted: false,
+            readOnly: false, avatarHexColor: "#EAB308", groupAvatarUrl: nil,
+            defaultOutgoingId: nil, simNumber: nil,
+            participants: [
+                Participant(id: "p-wifey", firstName: "Wifey", fullName: "Wifey", phoneNumber: "+14155551234", formattedNumber: "(415) 555-1234", avatarHexColor: nil, contactId: nil, isMe: false)
+            ],
+            draft: nil
+        )
+        state.conversations = [conv]
+        state.selectedConversationId = conv.id
+        state.messagesByConversation[conv.id] = [
+            Message(id: "m-r1", tmpId: nil, conversationId: conv.id, senderId: "p-wifey", senderName: "Wifey", senderNumber: "+14155551234", isFromMe: false, timestamp: 1_700_000_100_000, text: "", subject: nil, status: "incoming", statusText: nil, isRcs: true, isSystem: false, attachments: [pdfAtt, botStub], reactions: nil, replyTo: nil, linkPreview: nil, otpCode: nil),
+            Message(id: "m-r2", tmpId: nil, conversationId: conv.id, senderId: "p-wifey", senderName: "Wifey", senderNumber: "+14155551234", isFromMe: false, timestamp: 1_700_000_120_000, text: "", subject: nil, status: "incoming", statusText: nil, isRcs: true, isSystem: false, attachments: [audioAtt], reactions: nil, replyTo: nil, linkPreview: nil, otpCode: nil),
+            Message(id: "m-r3", tmpId: nil, conversationId: conv.id, senderId: "p-wifey", senderName: "Wifey", senderNumber: "+14155551234", isFromMe: false, timestamp: 1_700_000_140_000, text: "", subject: nil, status: "incoming", statusText: nil, isRcs: true, isSystem: false, attachments: [vcfAtt], reactions: nil, replyTo: nil, linkPreview: nil, otpCode: nil),
+            Message(id: "m-r4", tmpId: nil, conversationId: conv.id, senderId: "p-me", senderName: "Me", senderNumber: "+14155550000", isFromMe: true, timestamp: 1_700_000_160_000, text: "", subject: nil, status: "delivered", statusText: nil, isRcs: true, isSystem: false, attachments: [icsAtt], reactions: nil, replyTo: nil, linkPreview: nil, otpCode: nil),
+        ]
+
+        let rootView = ChatDetailView(state: state, conversation: conv)
+            .frame(width: 640, height: 640)
+        let hosting = NSHostingView(rootView: rootView)
+        hosting.frame = NSRect(x: 0, y: 0, width: 640, height: 640)
+
+        let window = NSWindow(
+            contentRect: NSRect(x: 120, y: 120, width: 640, height: 640),
+            styleMask: [.titled, .closable, .resizable],
+            backing: .buffered,
+            defer: false
+        )
+        window.appearance = NSAppearance(named: .darkAqua)
+        window.contentView = hosting
+        window.makeKeyAndOrderFront(nil)
+        defer { window.orderOut(nil) }
+
+        func findView<T: NSView>(in root: NSView, matching predicate: (T) -> Bool = { _ in true }) -> T? {
+            if let match = root as? T, predicate(match) { return match }
+            for sub in root.subviews {
+                if let found: T = findView(in: sub, matching: predicate) { return found }
+            }
+            return nil
+        }
+
+        func drainRunLoopSync(_ seconds: TimeInterval = 0.02) {
+            RunLoop.main.run(until: Date().addingTimeInterval(seconds))
+        }
+
+        for _ in 0..<15 {
+            try? await Task.sleep(for: .milliseconds(40))
+            drainRunLoopSync(0.02)
+            if RichAttachmentCache.shared.pdf(for: "pdf:\(pdfAtt.id)") != nil,
+               RichAttachmentCache.shared.vcard(for: "vcf:\(vcfAtt.id)") != nil,
+               RichAttachmentCache.shared.calendar(for: "ics:\(icsAtt.id)") != nil {
+                break
+            }
+        }
+        try? await Task.sleep(for: .milliseconds(120))
+        drainRunLoopSync(0.03)
+
+        #expect(findView(in: hosting, matching: { $0.identifier?.rawValue == "pdf-card-\(pdfAtt.id)" }) != nil)
+        #expect(findView(in: hosting, matching: { $0.identifier?.rawValue == "audio-card-\(audioAtt.id)" }) != nil)
+        #expect(findView(in: hosting, matching: { $0.identifier?.rawValue == "vcard-card-\(vcfAtt.id)" }) != nil)
+        #expect(findView(in: hosting, matching: { $0.identifier?.rawValue == "calendar-card-\(icsAtt.id)" }) != nil)
+
+        if let shotDir = ProcessInfo.processInfo.environment["GMESSAGE_TEST_SCREENSHOT_DIR"], !shotDir.isEmpty {
+            if let rep = hosting.bitmapImageRepForCachingDisplay(in: hosting.bounds) {
+                hosting.cacheDisplay(in: hosting.bounds, to: rep)
+                if let png = rep.representation(using: .png, properties: [:]) {
+                    try? png.write(to: URL(fileURLWithPath: shotDir).appendingPathComponent("rich-attachments.png"))
+                }
+            }
+        }
+    }
+
+    private static func writeSamplePDF(to url: URL) {
+        var mediaBox = CGRect(x: 0, y: 0, width: 420, height: 540)
+        guard let ctx = CGContext(url as CFURL, mediaBox: &mediaBox, nil) else { return }
+        ctx.beginPDFPage(nil)
+        ctx.setFillColor(CGColor(red: 1, green: 1, blue: 1, alpha: 1))
+        ctx.fill(mediaBox)
+        // Header band + document layout blocks so thumbnail looks like a real crisp PDF
+        ctx.setFillColor(CGColor(red: 0.14, green: 0.36, blue: 0.72, alpha: 1))
+        ctx.fill(CGRect(x: 0, y: 468, width: 420, height: 72))
+        ctx.setFillColor(CGColor(red: 0.92, green: 0.94, blue: 0.98, alpha: 1))
+        ctx.fill(CGRect(x: 28, y: 375, width: 364, height: 64))
+        ctx.setFillColor(CGColor(red: 0.25, green: 0.27, blue: 0.32, alpha: 0.85))
+        for row in 0..<7 {
+            let y = CGFloat(330 - row * 34)
+            let w: CGFloat = row % 3 == 2 ? 230 : 340
+            ctx.fill(CGRect(x: 28, y: y, width: w, height: 11))
+        }
+        ctx.endPDFPage()
+        ctx.closePDF()
+    }
+
+    private static func writeSampleWAV(to url: URL, durationSeconds: Double) throws {
+        let sampleRate: UInt32 = 16_000
+        let numSamples = UInt32(Double(sampleRate) * durationSeconds)
+        let dataSize = numSamples * 2
+        var data = Data()
+        func appendLE<T: FixedWidthInteger>(_ v: T) {
+            var le = v.littleEndian
+            withUnsafeBytes(of: &le) { data.append(contentsOf: $0) }
+        }
+        data.append(contentsOf: "RIFF".utf8)
+        appendLE(UInt32(36 + dataSize))
+        data.append(contentsOf: "WAVE".utf8)
+        data.append(contentsOf: "fmt ".utf8)
+        appendLE(UInt32(16))
+        appendLE(UInt16(1)) // PCM
+        appendLE(UInt16(1)) // mono
+        appendLE(sampleRate)
+        appendLE(sampleRate * 2)
+        appendLE(UInt16(2))
+        appendLE(UInt16(16))
+        data.append(contentsOf: "data".utf8)
+        appendLE(dataSize)
+        for i in 0..<numSamples {
+            let sample = Int16(sin(2.0 * .pi * 440.0 * Double(i) / Double(sampleRate)) * 4000.0)
+            appendLE(sample)
+        }
+        try data.write(to: url)
     }
 }

@@ -11,6 +11,7 @@ public struct APIError: LocalizedError, Sendable {
 public actor APIClient {
     private let endpoint: CoreEndpoint
     private let session: URLSession
+    private let mediaSession: URLSession
     private let decoder: JSONDecoder
     private let encoder: JSONEncoder
 
@@ -20,6 +21,10 @@ public actor APIClient {
         config.timeoutIntervalForRequest = 30
         config.timeoutIntervalForResource = 300
         self.session = URLSession(configuration: config)
+        let mediaConfig = URLSessionConfiguration.default
+        mediaConfig.timeoutIntervalForRequest = 180
+        mediaConfig.timeoutIntervalForResource = 600
+        self.mediaSession = URLSession(configuration: mediaConfig)
         self.decoder = JSONDecoder()
         self.encoder = JSONEncoder()
     }
@@ -42,9 +47,20 @@ public actor APIClient {
             return nil
         }
         let key = useThumb ? (attachment.thumbKeyB64 ?? attachment.decryptionKeyB64) : (attachment.decryptionKeyB64 ?? attachment.thumbKeyB64)
-        let url = endpoint.baseURL
+        var url = endpoint.baseURL
             .appendingPathComponent("api")
             .appendingPathComponent("media")
+        if attachment.isVideo && !useThumb {
+            // Give AVURLAsset / AVPlayer an explicit container extension in the URL path
+            let ext = Self.fileExtension(for: attachment.mimeType, fallbackName: attachment.fileName)
+            let safeExt = ext == "bin" ? "mp4" : ext
+            url = url.appendingPathComponent("video.\(safeExt)")
+        } else if attachment.isAudio && !useThumb {
+            // Give AVURLAsset / AVPlayer an explicit audio extension (including .caf, .m4a, .mp3, .amr)
+            let ext = Self.fileExtension(for: attachment.mimeType, fallbackName: attachment.fileName)
+            let safeExt = ext == "bin" ? "m4a" : ext
+            url = url.appendingPathComponent("audio.\(safeExt)")
+        }
         var comps = URLComponents(url: url, resolvingAgainstBaseURL: false)
         var items = [
             URLQueryItem(name: "id", value: id),
@@ -389,34 +405,57 @@ public actor APIClient {
             throw APIError(statusCode: 400, message: "Missing media URL")
         }
 
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("GMessagePreview", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let idHash = SHA256.hash(data: Data(attachment.id.utf8)).prefix(6).map { String(format: "%02x", $0) }.joined()
+        let expectedExt = Self.fileExtension(for: attachment.mimeType, fallbackName: attachment.fileName)
+        let expectedBase: String = {
+            if let fn = attachment.fileName?.trimmingCharacters(in: .whitespacesAndNewlines), !fn.isEmpty {
+                let last = (fn as NSString).lastPathComponent
+                return last.contains(".") ? last : "\(last).\(expectedExt)"
+            }
+            return "attachment.\(expectedExt)"
+        }()
+        let cachedDest = dir.appendingPathComponent("\(idHash)-\(expectedBase)")
+        if let attrs = try? FileManager.default.attributesOfItem(atPath: cachedDest.path),
+           let size = attrs[.size] as? NSNumber, size.int64Value > 0 {
+            return cachedDest
+        }
+
         var seen = Set<String>()
         var lastError: Error = APIError(statusCode: 502, message: "Could not download attachment")
-        var downloadedData: Data?
+        var downloadedTmpURL: URL?
         var responseMime: String?
 
         for url in candidates {
             guard seen.insert(url.absoluteString).inserted else { continue }
             do {
-                let (data, resp) = try await session.data(from: url)
-                guard let http = resp as? HTTPURLResponse else { continue }
+                let (tmpURL, resp) = try await mediaSession.download(from: url)
+                guard let http = resp as? HTTPURLResponse else {
+                    try? FileManager.default.removeItem(at: tmpURL)
+                    continue
+                }
                 let contentType = (http.value(forHTTPHeaderField: "Content-Type") ?? "").lowercased()
-                if (200..<300).contains(http.statusCode), !data.isEmpty, !contentType.contains("application/json") {
-                    downloadedData = data
+                let fileSize = (try? FileManager.default.attributesOfItem(atPath: tmpURL.path)[.size] as? NSNumber)?.int64Value ?? 0
+                if (200..<300).contains(http.statusCode), fileSize > 0, !contentType.contains("application/json") {
+                    downloadedTmpURL = tmpURL
                     responseMime = contentType.split(separator: ";").first.map(String.init)
                     break
                 }
-                if let errObj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                if let errData = try? Data(contentsOf: tmpURL),
+                   let errObj = try? JSONSerialization.jsonObject(with: errData) as? [String: Any],
                    let msg = errObj["error"] as? String {
                     lastError = APIError(statusCode: http.statusCode, message: msg)
                 } else {
                     lastError = APIError(statusCode: http.statusCode, message: "HTTP \(http.statusCode)")
                 }
+                try? FileManager.default.removeItem(at: tmpURL)
             } catch {
                 lastError = error
             }
         }
 
-        guard let data = downloadedData else {
+        guard let tmpURL = downloadedTmpURL else {
             if let localPath = attachment.localPath, FileManager.default.fileExists(atPath: localPath) {
                 return URL(fileURLWithPath: localPath)
             }
@@ -426,9 +465,6 @@ public actor APIClient {
             ? responseMime!
             : attachment.mimeType
         let ext = Self.fileExtension(for: effectiveMime, fallbackName: attachment.fileName)
-        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("GMessagePreview", isDirectory: true)
-        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        let idHash = SHA256.hash(data: Data(attachment.id.utf8)).prefix(6).map { String(format: "%02x", $0) }.joined()
         let baseRaw: String = {
             if let fn = attachment.fileName?.trimmingCharacters(in: .whitespacesAndNewlines), !fn.isEmpty {
                 let last = (fn as NSString).lastPathComponent
@@ -441,7 +477,8 @@ public actor APIClient {
         }()
         let fileName = "\(idHash)-\(baseRaw)"
         let dest = dir.appendingPathComponent(fileName)
-        try data.write(to: dest, options: .atomic)
+        try? FileManager.default.removeItem(at: dest)
+        try FileManager.default.moveItem(at: tmpURL, to: dest)
         return dest
     }
 
@@ -515,11 +552,34 @@ public actor APIClient {
         case "gif": return "image/gif"
         case "webp": return "image/webp"
         case "heic": return "image/heic"
+        case "heif": return "image/heif"
+        case "avif": return "image/avif"
+        case "bmp": return "image/bmp"
+        case "tif", "tiff": return "image/tiff"
         case "mp4", "m4v": return "video/mp4"
         case "mov": return "video/quicktime"
+        case "3gp": return "video/3gpp"
+        case "3g2": return "video/3gpp2"
+        case "webm": return "video/webm"
+        case "mkv": return "video/x-matroska"
         case "mp3": return "audio/mpeg"
         case "m4a": return "audio/mp4"
+        case "aac": return "audio/aac"
+        case "amr": return "audio/amr"
+        case "caf": return "audio/x-caf"
+        case "ogg", "opus": return "audio/ogg"
+        case "wav": return "audio/wav"
+        case "flac": return "audio/flac"
+        case "aif", "aiff": return "audio/aiff"
         case "pdf": return "application/pdf"
+        case "vcf": return "text/vcard"
+        case "ics": return "text/calendar"
+        case "vcs": return "text/x-calendar"
+        case "txt": return "text/plain"
+        case "csv": return "text/csv"
+        case "json": return "application/json"
+        case "zip": return "application/zip"
+        case "pkpass": return "application/vnd.apple.pkpass"
         default: return "application/octet-stream"
         }
     }
@@ -542,20 +602,43 @@ public actor APIClient {
     }
 
     public nonisolated static func fileExtension(for mime: String, fallbackName: String?) -> String {
-        if let name = fallbackName, name.contains("."), let ext = name.split(separator: ".").last, !ext.isEmpty, ext.count <= 5 {
+        if let name = fallbackName, name.contains("."), let ext = name.split(separator: ".").last, !ext.isEmpty, ext.count <= 6 {
             return String(ext)
         }
-        switch mime.lowercased() {
+        let baseMime = mime.lowercased().split(separator: ";").first.map { $0.trimmingCharacters(in: .whitespaces) } ?? ""
+        switch baseMime {
         case "image/jpeg": return "jpg"
         case "image/png": return "png"
         case "image/gif": return "gif"
         case "image/webp": return "webp"
         case "image/heic": return "heic"
-        case "video/mp4": return "mp4"
+        case "image/heif": return "heif"
+        case "image/avif": return "avif"
+        case "image/bmp": return "bmp"
+        case "image/tiff": return "tiff"
+        case "video/mp4", "video/x-m4v": return "mp4"
         case "video/quicktime": return "mov"
-        case "audio/mp4": return "m4a"
+        case "video/3gpp": return "3gp"
+        case "video/3gpp2": return "3g2"
+        case "video/webm": return "webm"
+        case "video/x-matroska": return "mkv"
+        case "audio/mp4", "audio/x-m4a": return "m4a"
         case "audio/mpeg": return "mp3"
+        case "audio/aac", "audio/x-aac": return "aac"
+        case "audio/amr", "audio/amr-wb": return "amr"
+        case "audio/x-caf", "audio/caf": return "caf"
+        case "audio/ogg", "audio/opus": return "ogg"
+        case "audio/wav", "audio/x-wav", "audio/wave": return "wav"
+        case "audio/flac": return "flac"
+        case "audio/aiff", "audio/x-aiff": return "aiff"
         case "application/pdf": return "pdf"
+        case "text/vcard", "text/x-vcard", "text/directory": return "vcf"
+        case "text/calendar", "text/x-calendar", "application/ics": return "ics"
+        case "text/plain": return "txt"
+        case "text/csv": return "csv"
+        case "application/json": return "json"
+        case "application/zip": return "zip"
+        case "application/vnd.apple.pkpass": return "pkpass"
         default: return "bin"
         }
     }

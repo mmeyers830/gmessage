@@ -212,9 +212,27 @@ public struct ConversationInfoView: View {
                                                     } else {
                                                         Image(systemName: "photo").foregroundStyle(.secondary)
                                                     }
+                                                } else if att.isVideo {
+                                                    if needsPhoneFetch {
+                                                        Image(systemName: "arrow.down.circle").foregroundStyle(Color.accentColor)
+                                                    } else {
+                                                        VideoThumbnailTile(
+                                                            attachment: att,
+                                                            api: state.api,
+                                                            retryToken: state.status.connected
+                                                        )
+                                                    }
                                                 } else {
-                                                    Image(systemName: att.isVideo ? "film" : att.isAudio ? "waveform" : "doc.fill")
-                                                        .foregroundStyle(.secondary)
+                                                    VStack(spacing: 3) {
+                                                        Image(systemName: att.fileIconName)
+                                                            .font(.system(size: 18))
+                                                            .foregroundStyle(att.isPDF ? .red : .secondary)
+                                                        if !att.fileExtension.isEmpty {
+                                                            Text(att.fileExtension.uppercased())
+                                                                .font(.system(size: 9, weight: .semibold))
+                                                                .foregroundStyle(.secondary)
+                                                        }
+                                                    }
                                                 }
                                             }
                                             .clipShape(RoundedRectangle(cornerRadius: 8))

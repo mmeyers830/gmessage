@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -1183,5 +1184,82 @@ func TestMarkReadWatermarkSuppressesStaleUnreadEchoes(t *testing.T) {
 	eng.mu.RUnlock()
 	if stillHasWM {
 		t.Fatalf("expected manual mark_unread to clear recentMarkRead watermark")
+	}
+}
+
+func TestConvertVideoInlinePreviewSavesJpegNotMov(t *testing.T) {
+	dir := t.TempDir()
+	st, err := store.Open(dir)
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer st.Close()
+	eng := New(st, zerolog.New(io.Discard))
+	defer eng.Close()
+
+	// Minimal valid JPEG header so http.DetectContentType returns image/jpeg
+	fakeJPEG := []byte{0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10, 'J', 'F', 'I', 'F', 0x00, 0x01, 0x01, 0x00, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0xFF, 0xD9}
+	raw := &gmproto.Message{
+		MessageID:      "msg-vid-1",
+		ConversationID: "conv-1",
+		Timestamp:      1700000050000000,
+		MessageInfo: []*gmproto.MessageInfo{
+			{
+				Data: &gmproto.MessageInfo_MediaContent{
+					MediaContent: &gmproto.MediaContent{
+						MediaID:   "remote-video-id/abc",
+						MediaName: "IMG_1234.MOV",
+						MimeType:  "video/quicktime",
+						Size:      40806847,
+						MediaData: fakeJPEG,
+					},
+				},
+			},
+		},
+	}
+
+	converted := eng.convertMessage(raw, nil)
+	if len(converted.Attachments) != 1 {
+		t.Fatalf("expected 1 attachment, got %d", len(converted.Attachments))
+	}
+	att := converted.Attachments[0]
+	if att.MediaID != "remote-video-id/abc" {
+		t.Fatalf("expected remote MediaID preserved, got %q", att.MediaID)
+	}
+	if att.MimeType != "video/quicktime" {
+		t.Fatalf("expected video/quicktime mimeType, got %q", att.MimeType)
+	}
+	if !strings.HasSuffix(att.LocalPath, ".jpg") {
+		t.Fatalf("expected inline JPEG preview saved as .jpg (not .mov), got %q", att.LocalPath)
+	}
+	if !strings.Contains(filepath.Base(att.LocalPath), "inline_") {
+		t.Fatalf("expected inline_ prefix on inline video preview path, got %q", att.LocalPath)
+	}
+
+	// Empty GSMA RCS bot metadata stubs must be skipped so they don't render as broken file bubbles
+	botMsg := &gmproto.Message{
+		MessageID:      "msg-bot-1",
+		ConversationID: "conv-1",
+		Timestamp:      1700000060000000,
+		MessageInfo: []*gmproto.MessageInfo{
+			{
+				Data: &gmproto.MessageInfo_MediaContent{
+					MediaContent: &gmproto.MediaContent{
+						MimeType: "application/vnd.gsma.botmessage.v1.0+json",
+					},
+				},
+			},
+			{
+				Data: &gmproto.MessageInfo_MediaContent{
+					MediaContent: &gmproto.MediaContent{
+						MimeType: "application/vnd.gsma.botsuggestion.response.v1.0+json",
+					},
+				},
+			},
+		},
+	}
+	convertedBot := eng.convertMessage(botMsg, nil)
+	if len(convertedBot.Attachments) != 0 {
+		t.Fatalf("expected empty GSMA bot metadata stubs to be skipped, got %+v", convertedBot.Attachments)
 	}
 }

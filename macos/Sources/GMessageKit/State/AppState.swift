@@ -761,6 +761,8 @@ public final class AppState {
         URLCache.shared.removeAllCachedResponses()
         RemoteMediaImageCache.clear()
         GIFImageCache.shared.clear()
+        VideoPreviewCache.shared.clear()
+        RichAttachmentCache.shared.clear()
         cookieClearTask?.cancel()
         cookieClearTask = Task {
             await self.clearGoogleWebViewCookies()
@@ -1488,6 +1490,35 @@ public final class AppState {
             list.append(item)
         }
         pendingAttachments[conversationId] = list
+
+        if mime.hasPrefix("video/") {
+            let itemId = item.id
+            Task { [weak self] in
+                let scoped = url.startAccessingSecurityScopedResource()
+                defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+                guard let preview = await VideoPreviewLoader.extractPreview(from: url, maxDimension: 200),
+                      let tiff = preview.thumbnail.tiffRepresentation,
+                      let rep = NSBitmapImageRep(data: tiff),
+                      let jpg = rep.representation(using: .jpeg, properties: [.compressionFactor: 0.8]) else {
+                    return
+                }
+                guard let self else { return }
+                if var items = self.pendingAttachments[conversationId],
+                   let idx = items.firstIndex(where: { $0.id == itemId }) {
+                    let cur = items[idx]
+                    items[idx] = PendingAttachment(
+                        id: cur.id,
+                        kind: cur.kind,
+                        data: cur.data,
+                        fileURL: cur.fileURL,
+                        fileName: cur.fileName,
+                        mimeType: cur.mimeType,
+                        thumbnailData: jpg
+                    )
+                    self.pendingAttachments[conversationId] = items
+                }
+            }
+        }
     }
 
     public func addPendingImageData(_ data: Data, fileName: String = "image.png", mimeType: String = "image/png", to conversationId: String) {

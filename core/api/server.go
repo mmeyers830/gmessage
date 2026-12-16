@@ -8,6 +8,7 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
@@ -449,7 +450,11 @@ func (s *Server) handleGetMedia(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer f.Close()
-	_, _ = io.Copy(w, f)
+	modTime := time.Time{}
+	if st, statErr := f.Stat(); statErr == nil {
+		modTime = st.ModTime()
+	}
+	http.ServeContent(w, r, filepath.Base(path), modTime, f)
 }
 
 func (s *Server) handleRequestFullMedia(w http.ResponseWriter, r *http.Request) {

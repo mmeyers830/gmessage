@@ -334,17 +334,43 @@ public struct ComposerView: View {
                             .overlay(Image(systemName: "photo").foregroundStyle(.secondary))
                     }
                 case .file:
-                    VStack(spacing: 4) {
-                        Image(systemName: "doc.fill")
-                            .font(.title3)
-                            .foregroundStyle(Color.accentColor)
-                        Text(att.fileName)
-                            .font(.system(size: 10))
-                            .lineLimit(1)
-                            .padding(.horizontal, 4)
+                    if att.mimeType.hasPrefix("video/"),
+                       let thumb = att.thumbnailData,
+                       let img = NSImage(data: thumb) {
+                        ZStack {
+                            Image(nsImage: img)
+                                .resizable()
+                                .scaledToFill()
+                                .frame(width: 78, height: 68)
+                                .clipped()
+                            Color.black.opacity(0.22)
+                            Image(systemName: "play.circle.fill")
+                                .font(.system(size: 22))
+                                .foregroundStyle(.white.opacity(0.92))
+                                .shadow(color: .black.opacity(0.4), radius: 3, y: 1)
+                        }
+                        .frame(width: 78, height: 68)
+                    } else {
+                        let icon: String = {
+                            if att.mimeType.hasPrefix("video/") { return "film" }
+                            if att.mimeType.hasPrefix("audio/") { return "waveform" }
+                            if att.mimeType == "application/pdf" { return "doc.richtext.fill" }
+                            if att.mimeType.contains("vcard") { return "person.crop.circle.fill" }
+                            if att.mimeType.contains("calendar") { return "calendar" }
+                            return "doc.fill"
+                        }()
+                        VStack(spacing: 4) {
+                            Image(systemName: icon)
+                                .font(.title3)
+                                .foregroundStyle(att.mimeType == "application/pdf" ? .red : Color.accentColor)
+                            Text(att.fileName)
+                                .font(.system(size: 10))
+                                .lineLimit(1)
+                                .padding(.horizontal, 4)
+                        }
+                        .frame(width: 78, height: 68)
+                        .background(Color.primary.opacity(0.07))
                     }
-                    .frame(width: 78, height: 68)
-                    .background(Color.primary.opacity(0.07))
                 }
             }
             .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))

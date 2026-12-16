@@ -158,9 +158,85 @@ public struct MediaAttachment: Codable, Sendable, Identifiable, Hashable {
     public let localPath: String?
     public let actionMessageId: String?
 
-    public var isImage: Bool { mimeType.hasPrefix("image/") }
-    public var isVideo: Bool { mimeType.hasPrefix("video/") }
-    public var isAudio: Bool { mimeType.hasPrefix("audio/") }
+    public var fileExtension: String {
+        if let name = fileName, !name.isEmpty {
+            let ext = URL(fileURLWithPath: name).pathExtension.lowercased()
+            if !ext.isEmpty { return ext }
+        }
+        if let localPath, !localPath.isEmpty {
+            let ext = URL(fileURLWithPath: localPath).pathExtension.lowercased()
+            if !ext.isEmpty { return ext }
+        }
+        return ""
+    }
+
+    private var normalizedMime: String {
+        mimeType.lowercased().split(separator: ";").first.map { $0.trimmingCharacters(in: .whitespaces) } ?? ""
+    }
+
+    public var isGIF: Bool {
+        normalizedMime == "image/gif" || fileExtension == "gif"
+    }
+
+    public var isImage: Bool {
+        if normalizedMime.hasPrefix("image/") { return true }
+        if normalizedMime.isEmpty || normalizedMime == "application/octet-stream" {
+            return ["jpg", "jpeg", "png", "gif", "webp", "heic", "heif", "avif", "bmp", "tif", "tiff"].contains(fileExtension)
+        }
+        return false
+    }
+
+    public var isVideo: Bool {
+        if normalizedMime.hasPrefix("video/") { return true }
+        if normalizedMime.isEmpty || normalizedMime == "application/octet-stream" {
+            return ["mp4", "m4v", "mov", "3gp", "3g2", "webm", "mkv", "avi"].contains(fileExtension)
+        }
+        return false
+    }
+
+    public var isAudio: Bool {
+        if normalizedMime.hasPrefix("audio/") { return true }
+        if normalizedMime.isEmpty || normalizedMime == "application/octet-stream" {
+            return ["m4a", "mp3", "wav", "aac", "ogg", "opus", "caf", "amr", "flac", "aiff", "aif"].contains(fileExtension)
+        }
+        return false
+    }
+
+    public var isPDF: Bool {
+        normalizedMime == "application/pdf" || fileExtension == "pdf"
+    }
+
+    public var isVCard: Bool {
+        ["text/vcard", "text/x-vcard", "text/directory"].contains(normalizedMime) || fileExtension == "vcf"
+    }
+
+    public var isCalendar: Bool {
+        ["text/calendar", "text/x-calendar", "application/ics"].contains(normalizedMime) || ["ics", "vcs"].contains(fileExtension)
+    }
+
+    public var fileIconName: String {
+        if isVideo { return "film" }
+        if isAudio { return "waveform" }
+        if isPDF { return "doc.richtext.fill" }
+        if isVCard { return "person.crop.circle.fill" }
+        if isCalendar { return "calendar" }
+        switch fileExtension {
+        case "zip", "gz", "tar", "rar", "7z":
+            return "doc.zipper"
+        case "csv", "xls", "xlsx", "numbers":
+            return "tablecells.fill"
+        case "doc", "docx", "rtf", "pages":
+            return "doc.text.fill"
+        case "ppt", "pptx", "key":
+            return "rectangle.on.rectangle.angled"
+        case "txt", "md", "json", "xml", "log":
+            return "doc.plaintext.fill"
+        case "pkpass":
+            return "wallet.pass.fill"
+        default:
+            return "doc.fill"
+        }
+    }
 
     /// True when `localPath` points to a tiny inline protobuf blur preview (e.g. 60x80 `inline_*.heic`)
     /// rather than a full local file saved on disk.
@@ -181,10 +257,8 @@ public struct MediaAttachment: Codable, Sendable, Identifiable, Hashable {
     }
 
     public var isRenderable: Bool {
-        if mimeType.lowercased().hasPrefix("apple/plugin:") &&
-            (localPath?.isEmpty ?? true) &&
-            mediaId.isEmpty &&
-            (thumbnailMediaId?.isEmpty ?? true) {
+        let isEmptyStub = (localPath?.isEmpty ?? true) && mediaId.isEmpty && (thumbnailMediaId?.isEmpty ?? true)
+        if isEmptyStub && (normalizedMime.hasPrefix("apple/plugin:") || normalizedMime.hasPrefix("application/vnd.gsma.bot")) {
             return false
         }
         return true

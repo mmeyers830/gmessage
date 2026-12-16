@@ -151,8 +151,15 @@ public final class NotificationService: NSObject, UNUserNotificationCenterDelega
 
         if !message.text.isEmpty {
             content.body = message.text
-        } else if let att = message.attachments?.first {
-            content.body = att.isImage ? "Sent a photo" : att.isVideo ? "Sent a video" : att.isAudio ? "Sent a voice message" : "Sent an attachment"
+        } else if let att = message.attachments?.first(where: \.isRenderable) {
+            if att.isGIF { content.body = "Sent a GIF" }
+            else if att.isImage { content.body = "Sent a photo" }
+            else if att.isVideo { content.body = "Sent a video" }
+            else if att.isAudio { content.body = "Sent a voice message" }
+            else if att.isPDF { content.body = "Sent a PDF" }
+            else if att.isVCard { content.body = "Sent a contact card" }
+            else if att.isCalendar { content.body = "Sent a calendar invite" }
+            else { content.body = "Sent an attachment" }
         } else {
             content.body = "New message from \(senderDisplay)"
         }
