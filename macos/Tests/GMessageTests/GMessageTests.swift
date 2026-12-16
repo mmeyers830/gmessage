@@ -1298,7 +1298,12 @@ struct GMessageTests {
             keyCode: 48
         ))
         window.sendEvent(tabEvent)
-        await pump(0.12)
+        for _ in 0..<10 {
+            await pump(0.05)
+            if composer.string == "uh oh 😬 " && findPopupWindowFrame() == nil {
+                break
+            }
+        }
         #expect(composer.string == "uh oh 😬 ", "Tab must replace :grim with 😬 + space, got: \(composer.string)")
         #expect(findPopupWindowFrame() == nil, "Popup must dismiss after accepting suggestion")
 
