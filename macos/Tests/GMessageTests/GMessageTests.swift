@@ -6,7 +6,7 @@ import SwiftUI
 import Testing
 @testable import GMessageKit
 
-@Suite("GMessageKit Unit Tests")
+@Suite("GMessageKit Unit Tests", .serialized)
 struct GMessageTests {
     @Test("Phone number normalization strips punctuation and leading US country code")
     func phoneNormalization() {
