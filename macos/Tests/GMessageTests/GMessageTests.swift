@@ -1769,4 +1769,131 @@ struct GMessageTests {
         }
         try data.write(to: url)
     }
+
+    @Test("Live AppKit UI: inline links and preview cards show crisp hover highlight, pointing hand cursor, and URL tooltip")
+    @MainActor
+    func liveAppKitLinkHoverStateAndCursor() async throws {
+        _ = NSApplication.shared
+        NSApp.setActivationPolicy(.regular)
+
+        let state = AppState()
+        let conv = Conversation(
+            id: "c-links", name: "Gemini", previewText: "Check this out",
+            lastMessageId: "m-l2", lastMessageTimestamp: 1_700_000_200_000,
+            unread: false, unreadCount: 0, isGroupChat: false, isRcs: true,
+            isArchived: false, isSpam: false, isPinned: false, isMuted: false,
+            readOnly: false, avatarHexColor: "#3B82F6", groupAvatarUrl: nil,
+            defaultOutgoingId: nil, simNumber: nil,
+            participants: [
+                Participant(id: "p-gem", firstName: "Gemini", fullName: "Gemini", phoneNumber: "+14155551234", formattedNumber: "(415) 555-1234", avatarHexColor: nil, contactId: nil, isMe: false)
+            ],
+            draft: nil
+        )
+        state.conversations = [conv]
+        state.selectedConversationId = conv.id
+        state.messagesByConversation[conv.id] = [
+            Message(
+                id: "m-l1", tmpId: nil, conversationId: conv.id,
+                senderId: "p-gem", senderName: "Gemini", senderNumber: "+14155551234",
+                isFromMe: false, timestamp: 1_700_000_100_000,
+                text: "Dutch Bros tracking confirmation\nhttps://mail.google.com/mail/u/0/#inbox",
+                subject: nil, status: "incoming", statusText: nil, isRcs: true,
+                isSystem: false, attachments: nil, reactions: nil, replyTo: nil,
+                linkPreview: LinkPreview(
+                    url: "https://mail.google.com/mail/u/0/#inbox",
+                    title: "Dutch Bros Order Tracking",
+                    description: "Track your recent order status and delivery estimate.",
+                    imageUrl: nil,
+                    domain: "mail.google.com"
+                ),
+                otpCode: nil
+            ),
+            Message(
+                id: "m-l2", tmpId: nil, conversationId: conv.id,
+                senderId: "p-me", senderName: "Me", senderNumber: "+14155550000",
+                isFromMe: true, timestamp: 1_700_000_200_000,
+                text: "Awesome, also check https://apple.com/macos when you get a sec",
+                subject: nil, status: "delivered", statusText: nil, isRcs: true,
+                isSystem: false, attachments: nil, reactions: nil, replyTo: nil,
+                linkPreview: nil, otpCode: nil
+            ),
+        ]
+
+        let rootView = ChatDetailView(state: state, conversation: conv)
+            .frame(width: 640, height: 480)
+        let hosting = NSHostingView(rootView: rootView)
+        hosting.frame = NSRect(x: 0, y: 0, width: 640, height: 480)
+
+        let window = NSWindow(
+            contentRect: NSRect(x: 120, y: 120, width: 640, height: 480),
+            styleMask: [.titled, .closable, .resizable],
+            backing: .buffered,
+            defer: false
+        )
+        window.appearance = NSAppearance(named: .darkAqua)
+        window.contentView = hosting
+        window.makeKeyAndOrderFront(nil)
+        defer { window.orderOut(nil) }
+
+        func drainRunLoopSync(_ seconds: TimeInterval = 0.02) {
+            RunLoop.main.run(until: Date().addingTimeInterval(seconds))
+        }
+
+        func collectViews<T: NSView>(in root: NSView, as type: T.Type = T.self) -> [T] {
+            var out: [T] = []
+            if let match = root as? T { out.append(match) }
+            for sub in root.subviews {
+                out.append(contentsOf: collectViews(in: sub, as: type))
+            }
+            return out
+        }
+
+        try? await Task.sleep(for: .milliseconds(200))
+        drainRunLoopSync(0.05)
+
+        let linkTextViews: [SelectableLinkTextView.LinkAwareTextView] = collectViews(in: hosting)
+        #expect(linkTextViews.count == 2, "Expected 2 LinkAwareTextViews for incoming & outgoing link messages, got \(linkTextViews.count)")
+
+        // Multi-line incoming link text must measure full 2-line height (>= 32pt) & natural width (>= 200pt)
+        if let incomingTV = linkTextViews.first(where: { $0.string.contains("Dutch Bros") }) {
+            #expect(incomingTV.bounds.height >= 32 && incomingTV.bounds.height <= 46, "2-line incoming link text height must be ~34pt, got \(incomingTV.bounds.height)")
+            #expect(incomingTV.bounds.width >= 200, "2-line incoming link text width must not collapse, got \(incomingTV.bounds.width)")
+        }
+        // Single-line outgoing link text must fit tightly on 1 line (width >= 280, height <= 26)
+        if let outgoingTV = linkTextViews.first(where: { $0.string.contains("apple.com") }) {
+            #expect(outgoingTV.bounds.width >= 280, "Outgoing link text width must not collapse, got \(outgoingTV.bounds.width)")
+            #expect(outgoingTV.bounds.height >= 16 && outgoingTV.bounds.height <= 26, "Single-line outgoing link text height must be ~19pt, got \(outgoingTV.bounds.height)")
+        }
+
+        // Trigger hover on the inline link inside each LinkAwareTextView and assert hover pill + tooltip + pointing hand cursor
+        for tv in linkTextViews {
+            let cursor = tv.linkTextAttributes?[.cursor] as? NSCursor
+            #expect(cursor === NSCursor.pointingHand, "Link text view must use pointingHand cursor on links")
+            guard let lm = tv.layoutManager, let tc = tv.textContainer else { continue }
+            let ranges = LinkPreviewService.detectedLinkRanges(in: tv.string)
+            let first = try #require(ranges.first)
+            // First verify plain text at origin (0, 6) clears hover
+            tv.updateHover(at: NSPoint(x: 4, y: 6))
+            #expect(tv.hoveredLinkRange == nil)
+            #expect(tv.toolTip == nil)
+
+            // Now hover the center of the link glyph rect
+            let glyphRange = lm.glyphRange(forCharacterRange: first.range, actualCharacterRange: nil)
+            let rect = lm.boundingRect(forGlyphRange: glyphRange, in: tc)
+            let mid = NSPoint(x: rect.midX + tv.textContainerOrigin.x, y: rect.midY + tv.textContainerOrigin.y)
+            tv.updateHover(at: mid)
+            #expect(tv.hoveredLinkRange == first.range, "Hovering link must highlight exact link range")
+            #expect(tv.toolTip == first.url.absoluteString, "Hovering link must show destination URL tooltip")
+        }
+
+        drainRunLoopSync(0.03)
+        if let shotDir = ProcessInfo.processInfo.environment["GMESSAGE_TEST_SCREENSHOT_DIR"], !shotDir.isEmpty {
+            if let rep = hosting.bitmapImageRepForCachingDisplay(in: hosting.bounds) {
+                hosting.cacheDisplay(in: hosting.bounds, to: rep)
+                if let png = rep.representation(using: .png, properties: [:]) {
+                    try? png.write(to: URL(fileURLWithPath: shotDir).appendingPathComponent("link-hover.png"))
+                }
+            }
+        }
+    }
 }

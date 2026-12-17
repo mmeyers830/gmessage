@@ -15,6 +15,7 @@ public struct MessageBubbleView: View {
     @Environment(\.colorScheme) private var colorScheme
     @Bindable private var linkPreviewService = LinkPreviewService.shared
     @State private var isHovered = false
+    @State private var isTextHovered = false
     @State private var isHoveringReactions = false
     @State private var hoveredReactionEmoji: String?
     @State private var showReactionPopover = false
@@ -357,29 +358,41 @@ public struct MessageBubbleView: View {
             }
 
             if !message.text.isEmpty {
-                Text(LinkPreviewService.attributedText(from: message.text, isFromMe: message.isFromMe))
-                    .font(.system(size: 13.5))
-                    .foregroundStyle(message.isFromMe ? .white : .primary)
-                    .tint(message.isFromMe ? .white : Color.accentColor)
-                    .textSelection(.enabled)
+                if LinkPreviewService.hasLinks(in: message.text) {
+                    SelectableLinkTextView(
+                        text: message.text,
+                        isFromMe: message.isFromMe,
+                        colorScheme: colorScheme,
+                        onHoverChange: { hovering in
+                            isTextHovered = hovering
+                        }
+                    )
+                } else {
+                    Text(message.text)
+                        .font(.system(size: 13.5))
+                        .foregroundStyle(message.isFromMe ? .white : .primary)
+                        .textSelection(.enabled)
+                }
             }
 
             if let cached = detectedURL.flatMap({ linkPreviewService.preview(for: $0.absoluteString) }) {
-                richLinkPreviewCard(
+                RichLinkPreviewCard(
                     urlString: cached.url,
                     title: cached.title,
                     description: cached.description,
                     domain: cached.siteName ?? cached.domain,
-                    imageLocalPath: cached.imageLocalPath
+                    imageLocalPath: cached.imageLocalPath,
+                    isFromMe: message.isFromMe
                 )
             } else if let lp = message.linkPreview {
                 let safeImagePath = lp.imageUrl.flatMap { linkPreviewService.cachedImagePath(for: $0) }
-                richLinkPreviewCard(
+                RichLinkPreviewCard(
                     urlString: lp.url,
                     title: lp.title,
                     description: lp.description,
                     domain: lp.domain ?? lp.url,
-                    imageLocalPath: safeImagePath
+                    imageLocalPath: safeImagePath,
+                    isFromMe: message.isFromMe
                 )
             }
         }
@@ -640,70 +653,6 @@ public struct MessageBubbleView: View {
         .background((onColoredBubble ? Color.black.opacity(0.12) : Color.primary.opacity(0.06)), in: RoundedRectangle(cornerRadius: 10))
     }
 
-    private func richLinkPreviewCard(
-        urlString: String,
-        title: String?,
-        description: String?,
-        domain: String,
-        imageLocalPath: String?
-    ) -> some View {
-        Button {
-            if let url = URL(string: urlString),
-               let scheme = url.scheme?.lowercased(),
-               scheme == "http" || scheme == "https" {
-                NSWorkspace.shared.open(url)
-            }
-        } label: {
-            VStack(alignment: .leading, spacing: 0) {
-                if let path = imageLocalPath, let img = NSImage(contentsOfFile: path) {
-                    Image(nsImage: img)
-                        .resizable()
-                        .scaledToFill()
-                        .frame(maxWidth: 270, maxHeight: 145)
-                        .clipped()
-                }
-
-                VStack(alignment: .leading, spacing: 3) {
-                    if let title, !title.isEmpty {
-                        Text(title)
-                            .font(.system(size: 12.5, weight: .semibold))
-                            .foregroundStyle(message.isFromMe ? .white : .primary)
-                            .lineLimit(2)
-                            .multilineTextAlignment(.leading)
-                    }
-                    if let description, !description.isEmpty {
-                        Text(description)
-                            .font(.system(size: 11.5))
-                            .foregroundStyle(message.isFromMe ? .white.opacity(0.84) : .secondary)
-                            .lineLimit(2)
-                            .multilineTextAlignment(.leading)
-                    }
-                    HStack(spacing: 4) {
-                        Image(systemName: "safari")
-                            .font(.system(size: 10))
-                        Text(domain)
-                            .font(.system(size: 10.5, weight: .medium))
-                            .lineLimit(1)
-                    }
-                    .foregroundStyle(message.isFromMe ? .white.opacity(0.78) : Color.accentColor)
-                    .padding(.top, 1)
-                }
-                .padding(9)
-            }
-            .frame(maxWidth: 270, alignment: .leading)
-            .background(
-                (message.isFromMe ? Color.black.opacity(0.16) : Color.primary.opacity(0.06)),
-                in: RoundedRectangle(cornerRadius: 11, style: .continuous)
-            )
-            .clipShape(RoundedRectangle(cornerRadius: 11, style: .continuous))
-            .overlay(
-                RoundedRectangle(cornerRadius: 11, style: .continuous)
-                    .strokeBorder(message.isFromMe ? Color.white.opacity(0.14) : Color.primary.opacity(0.08), lineWidth: 0.75)
-            )
-        }
-        .buttonStyle(.plain)
-    }
-
     private func otpCopyButton(_ code: String) -> some View {
         Button {
             state.copyToClipboard(code, label: "Copied verification code \(code)")
@@ -831,7 +780,8 @@ public struct MessageBubbleView: View {
     }
 
     private var hoverActions: some View {
-        HStack(spacing: 3) {
+        let showActions = isHovered || isTextHovered || showReactionPopover
+        return HStack(spacing: 3) {
             Button {
                 showReactionPopover.toggle()
             } label: {
@@ -865,9 +815,9 @@ public struct MessageBubbleView: View {
             .help("Reply")
         }
         .padding(.bottom, hasReactions ? 18 : 0)
-        .opacity(isHovered || showReactionPopover ? 1 : 0)
-        .allowsHitTesting(isHovered || showReactionPopover)
-        .animation(.easeInOut(duration: 0.12), value: isHovered)
+        .opacity(showActions ? 1 : 0)
+        .allowsHitTesting(showActions)
+        .animation(.easeInOut(duration: 0.12), value: showActions)
     }
 
     @ViewBuilder

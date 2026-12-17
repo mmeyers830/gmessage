@@ -342,22 +342,39 @@ public final class LinkPreviewService {
         return nil
     }
 
+    /// Returns all detected link ranges and URLs in `text` (http/https/mailto/tel).
+    public nonisolated static func detectedLinkRanges(in text: String) -> [(range: NSRange, url: URL)] {
+        guard !text.isEmpty, let detector = sharedLinkDetector else {
+            return []
+        }
+        let nsRange = NSRange(text.startIndex..<text.endIndex, in: text)
+        var out: [(NSRange, URL)] = []
+        for match in detector.matches(in: text, options: [], range: nsRange) {
+            guard let url = match.url,
+                  let scheme = url.scheme?.lowercased(),
+                  ["http", "https", "mailto", "tel"].contains(scheme) else {
+                continue
+            }
+            out.append((match.range, url))
+        }
+        return out
+    }
+
+    public nonisolated static func hasLinks(in text: String) -> Bool {
+        !detectedLinkRanges(in: text).isEmpty
+    }
+
     /// Converts message text into an AttributedString with clickable underlined URLs.
     public nonisolated static func attributedText(from text: String, isFromMe: Bool) -> AttributedString {
         var attr = AttributedString(text)
-        guard !text.isEmpty, let detector = sharedLinkDetector else {
-            return attr
-        }
-        let nsRange = NSRange(text.startIndex..<text.endIndex, in: text)
-        for match in detector.matches(in: text, options: [], range: nsRange) {
-            guard let url = match.url,
-                  let swiftRange = Range(match.range, in: text),
+        for item in detectedLinkRanges(in: text) {
+            guard let swiftRange = Range(item.range, in: text),
                   let lower = AttributedString.Index(swiftRange.lowerBound, within: attr),
                   let upper = AttributedString.Index(swiftRange.upperBound, within: attr) else {
                 continue
             }
             let attrRange = lower..<upper
-            attr[attrRange].link = url
+            attr[attrRange].link = item.url
             attr[attrRange].underlineStyle = .single
             if isFromMe {
                 attr[attrRange].foregroundColor = .white
