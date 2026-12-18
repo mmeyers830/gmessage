@@ -5051,6 +5051,56 @@ func (e *Engine) GoogleCookies() map[string]string {
 	return out
 }
 
+func normalizePhoneDigits(raw string) string {
+	var b strings.Builder
+	b.Grow(len(raw))
+	for i := 0; i < len(raw); i++ {
+		if raw[i] >= '0' && raw[i] <= '9' {
+			b.WriteByte(raw[i])
+		}
+	}
+	digits := b.String()
+	if len(digits) == 11 && digits[0] == '1' {
+		return digits[1:]
+	}
+	return digits
+}
+
+// normalizeConversationParticipants ensures duplicate self-profile records returned by
+// Google Messages (e.g. contactId == "profile" or another participantID sharing the user's
+// own phone number with isMe == false) are consistently marked IsMe = true while keeping
+// every participant ID intact for historical message/reaction sender attribution.
+func normalizeConversationParticipants(parts []protocol.Participant, defaultOutgoingID string) {
+	selfPhones := make(map[string]bool)
+	for _, p := range parts {
+		if p.IsMe || (defaultOutgoingID != "" && p.ID == defaultOutgoingID) || p.ContactID == "profile" {
+			phone := p.PhoneNumber
+			if phone == "" {
+				phone = p.FormattedNumber
+			}
+			if d := normalizePhoneDigits(phone); d != "" {
+				selfPhones[d] = true
+			}
+		}
+	}
+	for i := range parts {
+		if parts[i].IsMe {
+			continue
+		}
+		if (defaultOutgoingID != "" && parts[i].ID == defaultOutgoingID) || parts[i].ContactID == "profile" {
+			parts[i].IsMe = true
+			continue
+		}
+		phone := parts[i].PhoneNumber
+		if phone == "" {
+			phone = parts[i].FormattedNumber
+		}
+		if d := normalizePhoneDigits(phone); d != "" && selfPhones[d] {
+			parts[i].IsMe = true
+		}
+	}
+}
+
 func convertConversation(rc *gmproto.Conversation) protocol.Conversation {
 	if rc == nil {
 		return protocol.Conversation{}
@@ -5069,6 +5119,7 @@ func convertConversation(rc *gmproto.Conversation) protocol.Conversation {
 			IsMe:            p.GetIsMe(),
 		})
 	}
+	normalizeConversationParticipants(parts, rc.GetDefaultOutgoingID())
 
 	preview := formatLatestMessagePreview(rc.GetLatestMessage(), rc.GetLatestMessageID() != "")
 

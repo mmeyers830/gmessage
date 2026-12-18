@@ -98,7 +98,7 @@ public struct QuickSwitcherView: View {
                                             participantId: conv.primaryOtherParticipant?.id,
                                             hexColor: conv.avatarHexColor,
                                             isGroup: conv.isGroupChat,
-                                            participants: conv.participants,
+                                            participants: conv.otherParticipants,
                                             size: 30,
                                             api: state.api
                                         )

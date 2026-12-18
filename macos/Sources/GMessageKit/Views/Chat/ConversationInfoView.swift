@@ -46,7 +46,7 @@ public struct ConversationInfoView: View {
                             participantId: conversation.primaryOtherParticipant?.id,
                             hexColor: conversation.avatarHexColor,
                             isGroup: conversation.isGroupChat,
-                            participants: conversation.participants,
+                            participants: conversation.otherParticipants,
                             size: 68,
                             api: state.api
                         )
@@ -116,16 +116,22 @@ public struct ConversationInfoView: View {
                     Divider()
 
                     // Participants
+                    let displayedParticipants: [Participant] = conversation.isGroupChat
+                        ? conversation.uniqueParticipants
+                        : (conversation.otherParticipants.isEmpty ? conversation.uniqueParticipants : conversation.otherParticipants)
+
                     VStack(alignment: .leading, spacing: 10) {
-                        Text(conversation.isGroupChat ? "Participants (\(conversation.participants.count))" : "Contact Details")
+                        Text(conversation.isGroupChat ? "Participants (\(conversation.participantCount))" : "Contact Details")
                             .font(.caption.weight(.semibold))
                             .foregroundStyle(.secondary)
                             .padding(.horizontal, 14)
 
-                        ForEach(conversation.participants.filter { !$0.isMe }) { p in
+                        ForEach(displayedParticipants) { p in
+                            let isSelf = conversation.isSelfParticipant(p)
+                            let resolvedName = ContactsService.shared.resolvedName(forPhone: p.phoneNumber, fallback: p.displayName)
                             HStack(spacing: 10) {
                                 AvatarView(
-                                    name: ContactsService.shared.resolvedName(forPhone: p.phoneNumber, fallback: p.displayName),
+                                    name: resolvedName,
                                     phoneNumber: p.phoneNumber,
                                     participantId: p.id,
                                     hexColor: p.avatarHexColor,
@@ -133,8 +139,19 @@ public struct ConversationInfoView: View {
                                     api: state.api
                                 )
                                 VStack(alignment: .leading, spacing: 1) {
-                                    Text(ContactsService.shared.resolvedName(forPhone: p.phoneNumber, fallback: p.displayName))
-                                        .font(.system(size: 13, weight: .medium))
+                                    HStack(spacing: 6) {
+                                        Text(resolvedName)
+                                            .font(.system(size: 13, weight: .medium))
+                                            .lineLimit(1)
+                                        if isSelf && conversation.isGroupChat {
+                                            Text("You")
+                                                .font(.system(size: 10, weight: .semibold))
+                                                .foregroundStyle(.secondary)
+                                                .padding(.horizontal, 6)
+                                                .padding(.vertical, 1.5)
+                                                .background(Color.primary.opacity(0.08), in: Capsule())
+                                        }
+                                    }
                                     if let num = p.formattedNumber ?? p.phoneNumber, !num.isEmpty {
                                         Text(num)
                                             .font(.caption)
@@ -142,7 +159,8 @@ public struct ConversationInfoView: View {
                                     }
                                 }
                                 Spacer()
-                                if let num = p.phoneNumber, !num.isEmpty {
+                                if !(isSelf && conversation.isGroupChat),
+                                   let num = p.phoneNumber, !num.isEmpty {
                                     Button {
                                         state.copyToClipboard(num, label: "Copied \(num)")
                                     } label: {

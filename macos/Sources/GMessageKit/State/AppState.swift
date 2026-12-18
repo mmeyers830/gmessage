@@ -327,12 +327,7 @@ public final class AppState {
     /// Resolves participant IDs on a reaction into readable display names ("You", contact names, etc.).
     public func resolvedReactorNames(for reaction: Reaction, in conversation: Conversation) -> [String] {
         var myIds = selfParticipantIDs(for: conversation.id)
-        if let outId = conversation.defaultOutgoingId, !outId.isEmpty {
-            myIds.insert(outId)
-        }
-        for p in conversation.participants where p.isMe && !p.id.isEmpty {
-            myIds.insert(p.id)
-        }
+        myIds.formUnion(conversation.selfParticipantIDs)
 
         let threadMessages = messagesByConversation[conversation.id] ?? []
         var names: [String] = []
@@ -371,7 +366,7 @@ public final class AppState {
                 }
                 return false
             }) {
-                if match.isMe {
+                if conversation.isSelfParticipant(match) {
                     includesMe = true
                     continue
                 }
@@ -1160,7 +1155,7 @@ public final class AppState {
                     fromMacContacts: false
                 ))
             } else {
-                for p in conv.participants where !p.isMe {
+                for p in conv.otherParticipants {
                     guard let phone = (p.phoneNumber ?? p.formattedNumber)?.trimmingCharacters(in: .whitespacesAndNewlines),
                           !phone.isEmpty else { continue }
                     let key = PhoneNormalizer.digitsOnly(phone)
@@ -1786,12 +1781,7 @@ public final class AppState {
     public func selfParticipantIDs(for conversationId: String) -> Set<String> {
         var ids: Set<String> = ["me"]
         if let conv = conversations.first(where: { $0.id == conversationId }) {
-            if let outId = conv.defaultOutgoingId, !outId.isEmpty {
-                ids.insert(outId)
-            }
-            for p in conv.participants where p.isMe && !p.id.isEmpty {
-                ids.insert(p.id)
-            }
+            ids.formUnion(conv.selfParticipantIDs)
         }
         return ids
     }

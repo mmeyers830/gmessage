@@ -125,8 +125,113 @@ public struct Conversation: Codable, Sendable, Identifiable, Hashable {
     public var participants: [Participant]
     public var draft: String?
 
+    private static func participantPhoneDigits(_ participant: Participant) -> String {
+        PhoneNormalizer.digitsOnly(participant.phoneNumber ?? participant.formattedNumber ?? "")
+    }
+
+    private static func participantDedupeKey(_ participant: Participant) -> String {
+        let digits = participantPhoneDigits(participant)
+        if !digits.isEmpty { return "phone:\(digits)" }
+        let raw = (participant.phoneNumber ?? participant.formattedNumber ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+        if !raw.isEmpty { return "raw:\(raw)" }
+        return "id:\(participant.id)"
+    }
+
+    private var selfPhoneDigits: Set<String> {
+        var digitsSet: Set<String> = []
+        for p in participants {
+            let directlySelf = p.isMe
+                || (!p.id.isEmpty && p.id == defaultOutgoingId)
+                || p.contactId == "profile"
+            if directlySelf {
+                let digits = Self.participantPhoneDigits(p)
+                if !digits.isEmpty {
+                    digitsSet.insert(digits)
+                }
+            }
+        }
+        return digitsSet
+    }
+
+    private func isSelf(_ participant: Participant, selfDigits: Set<String>) -> Bool {
+        if participant.isMe { return true }
+        if !participant.id.isEmpty && participant.id == defaultOutgoingId { return true }
+        if participant.contactId == "profile" { return true }
+        let digits = Self.participantPhoneDigits(participant)
+        return !digits.isEmpty && selfDigits.contains(digits)
+    }
+
+    /// Returns true when `participant` represents the local user, including Google Messages'
+    /// duplicate self-profile entries (`contactId == "profile"` or matching your own number)
+    /// that arrive with `isMe == false`.
+    public func isSelfParticipant(_ participant: Participant) -> Bool {
+        isSelf(participant, selfDigits: selfPhoneDigits)
+    }
+
+    /// All participant IDs belonging to the local user in this conversation.
+    public var selfParticipantIDs: Set<String> {
+        var ids: Set<String> = []
+        if let outId = defaultOutgoingId, !outId.isEmpty {
+            ids.insert(outId)
+        }
+        let selfDigits = selfPhoneDigits
+        for p in participants where !p.id.isEmpty && isSelf(p, selfDigits: selfDigits) {
+            ids.insert(p.id)
+        }
+        return ids
+    }
+
+    /// Canonical single self participant entry, preferring the primary outgoing `isMe` record.
+    public var selfParticipant: Participant? {
+        let selfDigits = selfPhoneDigits
+        let selves = participants.filter { isSelf($0, selfDigits: selfDigits) }
+        return selves.first(where: { $0.isMe && $0.id == defaultOutgoingId })
+            ?? selves.first(where: { $0.isMe })
+            ?? selves.first
+    }
+
+    /// Deduplicated non-self participants in conversation order.
+    public var otherParticipants: [Participant] {
+        let selfDigits = selfPhoneDigits
+        var ordered: [Participant] = []
+        var indexByKey: [String: Int] = [:]
+        for p in participants {
+            if isSelf(p, selfDigits: selfDigits) { continue }
+
+            let key = Self.participantDedupeKey(p)
+            if let existingIdx = indexByKey[key] {
+                let existing = ordered[existingIdx]
+                let existingHasName = !(existing.fullName ?? existing.firstName ?? "").isEmpty
+                let candidateHasName = !(p.fullName ?? p.firstName ?? "").isEmpty
+                if !existingHasName && candidateHasName {
+                    ordered[existingIdx] = p
+                }
+            } else {
+                indexByKey[key] = ordered.count
+                ordered.append(p)
+            }
+        }
+        return ordered
+    }
+
+    /// Deduplicated participants representing each unique person in the conversation (others + you once).
+    public var uniqueParticipants: [Participant] {
+        var result = otherParticipants
+        if let me = selfParticipant {
+            result.append(me)
+        }
+        return result
+    }
+
+    /// Total unique people in the conversation (deduplicating duplicate self-profile entries).
+    public var participantCount: Int {
+        uniqueParticipants.count
+    }
+
     public var primaryOtherParticipant: Participant? {
-        participants.first(where: { !$0.isMe })
+        otherParticipants.first ?? (isGroupChat ? nil : selfParticipant)
     }
 
     public var primaryPhoneNumber: String? {

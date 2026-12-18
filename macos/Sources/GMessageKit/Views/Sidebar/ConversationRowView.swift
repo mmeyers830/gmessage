@@ -59,7 +59,7 @@ public struct ConversationRowView: View {
                     participantId: conversation.primaryOtherParticipant?.id,
                     hexColor: conversation.avatarHexColor,
                     isGroup: conversation.isGroupChat,
-                    participants: conversation.participants,
+                    participants: conversation.otherParticipants,
                     size: 38,
                     api: api
                 )

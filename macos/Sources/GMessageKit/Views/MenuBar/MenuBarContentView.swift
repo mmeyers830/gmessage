@@ -55,7 +55,7 @@ public struct MenuBarContentView: View {
                                 participantId: conv.primaryOtherParticipant?.id,
                                 hexColor: conv.avatarHexColor,
                                 isGroup: conv.isGroupChat,
-                                participants: conv.participants,
+                                participants: conv.otherParticipants,
                                 size: 24,
                                 api: state.api
                             )

@@ -53,7 +53,7 @@ public struct MainSplitView: View {
                                 participantId: conv.primaryOtherParticipant?.id,
                                 hexColor: conv.avatarHexColor,
                                 isGroup: conv.isGroupChat,
-                                participants: conv.participants,
+                                participants: conv.otherParticipants,
                                 size: 26,
                                 api: state.api
                             )
@@ -81,7 +81,7 @@ public struct MainSplitView: View {
                                         .font(.system(size: 10.5))
                                         .foregroundStyle(Color.accentColor)
                                 } else if conv.isGroupChat {
-                                    Text("\(conv.participants.count) people")
+                                    Text("\(conv.participantCount) people")
                                         .font(.system(size: 10.5))
                                         .foregroundStyle(.secondary)
                                 } else if let phone = conv.primaryPhoneNumber, phone != state.resolvedConversationName(conv) {

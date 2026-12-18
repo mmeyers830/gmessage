@@ -1896,4 +1896,201 @@ struct GMessageTests {
             }
         }
     }
+
+    @Test("Group participant count deduplicates duplicate self-profile entries and preserves ID attribution")
+    @MainActor
+    func groupParticipantDeduplication() throws {
+        // Exact Gotham City structure: primary self (2974, isMe=true) + 10 others + duplicate self profile (2971, isMe=false)
+        let gotham = Conversation(
+            id: "1749", name: "Gotham City", previewText: "See you there",
+            lastMessageId: "m1", lastMessageTimestamp: 1_700_000_000_000,
+            unread: false, unreadCount: 0, isGroupChat: true, isRcs: true,
+            isArchived: false, isSpam: false, isPinned: false, isMuted: false,
+            readOnly: false, avatarHexColor: "#5BB974", groupAvatarUrl: nil,
+            defaultOutgoingId: "2974", simNumber: 1,
+            participants: [
+                Participant(id: "2974", firstName: nil, fullName: "Matt Meyers", phoneNumber: "+13852337597", formattedNumber: "(385) 233-7597", avatarHexColor: "#5BB974", contactId: nil, isMe: true),
+                Participant(id: "21", firstName: "Sam", fullName: "Sam Staples", phoneNumber: "+14253673670", formattedNumber: "(425) 367-3670", avatarHexColor: "#5BB974", contactId: "c1", isMe: false),
+                Participant(id: "277", firstName: "Wifey", fullName: "Wifey", phoneNumber: "+18017072792", formattedNumber: "(801) 707-2792", avatarHexColor: "#FCC934", contactId: "c2", isMe: false),
+                Participant(id: "1134", firstName: "Sean", fullName: "Sean", phoneNumber: "+18016041054", formattedNumber: "(801) 604-1054", avatarHexColor: "#4ECDE6", contactId: "c3", isMe: false),
+                Participant(id: "1688", firstName: "Hamid", fullName: "Hamid", phoneNumber: "+18014486636", formattedNumber: "(801) 448-6636", avatarHexColor: "#AF5CF7", contactId: "c4", isMe: false),
+                Participant(id: "1689", firstName: "Pete", fullName: "Pete", phoneNumber: "+18602277665", formattedNumber: "(860) 227-7665", avatarHexColor: "#AF5CF7", contactId: "c5", isMe: false),
+                Participant(id: "1692", firstName: "Brandon", fullName: "Brandon", phoneNumber: "+17604158004", formattedNumber: "(760) 415-8004", avatarHexColor: "#FF63B8", contactId: "c6", isMe: false),
+                Participant(id: "1942", firstName: "Caitlin", fullName: "Caitlin", phoneNumber: "+15033583555", formattedNumber: "(503) 358-3555", avatarHexColor: "#FCC934", contactId: "c7", isMe: false),
+                Participant(id: "2541", firstName: "Emily", fullName: "Emily Benson", phoneNumber: "+18018399829", formattedNumber: "(801) 839-9829", avatarHexColor: "#FA903E", contactId: "c8", isMe: false),
+                Participant(id: "2883", firstName: "Elise", fullName: "Elise", phoneNumber: "+17604584047", formattedNumber: "(760) 458-4047", avatarHexColor: "#FA903E", contactId: "c9", isMe: false),
+                Participant(id: "2948", firstName: nil, fullName: nil, phoneNumber: "+12184648826", formattedNumber: "(218) 464-8826", avatarHexColor: "#FCC934", contactId: nil, isMe: false),
+                Participant(id: "2971", firstName: "Matt", fullName: "Matt Meyers", phoneNumber: "+13852337597", formattedNumber: "+13852337597", avatarHexColor: "#5BB974", contactId: "profile", isMe: false),
+            ],
+            draft: nil
+        )
+
+        #expect(gotham.participants.count == 12)
+        #expect(gotham.otherParticipants.count == 10)
+        #expect(gotham.uniqueParticipants.count == 11)
+        #expect(gotham.participantCount == 11)
+        #expect(gotham.selfParticipant?.id == "2974")
+        #expect(gotham.selfParticipantIDs == Set(["2974", "2971"]))
+        #expect(!gotham.otherParticipants.contains(where: { $0.id == "2971" || $0.id == "2974" }))
+
+        // Reaction from duplicate self ID ("2971") must attribute to "You"
+        let state = AppState()
+        state.conversations = [gotham]
+        #expect(state.selfParticipantIDs(for: gotham.id).contains("2971"))
+        let reaction = Reaction(emoji: "❤️", participantIds: ["2971", "21"])
+        #expect(state.resolvedReactorNames(for: reaction, in: gotham) == ["You", "Sam Staples"])
+
+        // Extra phone-less profile record (2973) + duplicate non-self phone number must also deduplicate
+        let multiDup = Conversation(
+            id: "1289", name: "Camon, Logan", previewText: "Hi",
+            lastMessageId: "m2", lastMessageTimestamp: 1_700_000_000_000,
+            unread: false, unreadCount: 0, isGroupChat: true, isRcs: false,
+            isArchived: false, isSpam: false, isPinned: false, isMuted: false,
+            readOnly: false, avatarHexColor: "#5BB974", groupAvatarUrl: nil,
+            defaultOutgoingId: "2974", simNumber: 1,
+            participants: [
+                Participant(id: "2974", firstName: nil, fullName: "Matt Meyers", phoneNumber: "+13852337597", formattedNumber: "(385) 233-7597", avatarHexColor: "#5BB974", contactId: nil, isMe: true),
+                Participant(id: "140", firstName: nil, fullName: nil, phoneNumber: "+18013720226", formattedNumber: nil, avatarHexColor: nil, contactId: nil, isMe: false),
+                Participant(id: "140-named", firstName: "Camon", fullName: "Camon Schneider", phoneNumber: "801-372-0226", formattedNumber: "(801) 372-0226", avatarHexColor: "#5BB974", contactId: "c10", isMe: false),
+                Participant(id: "342", firstName: "Logan", fullName: "Logan Schneider", phoneNumber: "+18013600588", formattedNumber: "(801) 360-0588", avatarHexColor: "#AF5CF7", contactId: "c11", isMe: false),
+                Participant(id: "2971", firstName: "Matt", fullName: "Matt Meyers", phoneNumber: "+13852337597", formattedNumber: "+13852337597", avatarHexColor: "#5BB974", contactId: "profile", isMe: false),
+                Participant(id: "2973", firstName: "Matt", fullName: "Matt Meyers", phoneNumber: nil, formattedNumber: nil, avatarHexColor: "#EE675C", contactId: "profile", isMe: false),
+            ],
+            draft: nil
+        )
+        #expect(multiDup.otherParticipants.count == 2)
+        #expect(multiDup.otherParticipants.first?.fullName == "Camon Schneider")
+        #expect(multiDup.participantCount == 3)
+
+        // 1:1 Note-to-Self keeps primaryOtherParticipant pointing to self rather than nil
+        let selfChat = Conversation(
+            id: "34", name: "Matt Meyers", previewText: "Note",
+            lastMessageId: "m3", lastMessageTimestamp: 1_700_000_000_000,
+            unread: false, unreadCount: 0, isGroupChat: false, isRcs: true,
+            isArchived: false, isSpam: false, isPinned: false, isMuted: false,
+            readOnly: false, avatarHexColor: "#5BB974", groupAvatarUrl: nil,
+            defaultOutgoingId: "1", simNumber: 1,
+            participants: [
+                Participant(id: "2974", firstName: nil, fullName: "Matt Meyers", phoneNumber: "+13852337597", formattedNumber: "(385) 233-7597", avatarHexColor: "#5BB974", contactId: nil, isMe: true),
+                Participant(id: "3", firstName: "Matt", fullName: "Matt Meyers", phoneNumber: "+13852337597", formattedNumber: "+13852337597", avatarHexColor: "#5BB974", contactId: "c-self", isMe: false),
+                Participant(id: "2971", firstName: "Matt", fullName: "Matt Meyers", phoneNumber: "+13852337597", formattedNumber: "+13852337597", avatarHexColor: "#5BB974", contactId: "profile", isMe: false),
+                Participant(id: "2972", firstName: "Matt", fullName: "Matt Meyers", phoneNumber: "mmeyers830@gmail.com", formattedNumber: "mmeyers830@gmail.com", avatarHexColor: "#FCC934", contactId: "profile", isMe: false),
+            ],
+            draft: nil
+        )
+        #expect(selfChat.otherParticipants.isEmpty)
+        #expect(selfChat.participantCount == 1)
+        #expect(selfChat.primaryOtherParticipant?.id == "2974")
+    }
+
+    @Test("Live AppKit UI: Gotham City header and inspector show 11 participants without duplicate self")
+    @MainActor
+    func liveAppKitGroupParticipantCountAndInspector() async throws {
+        _ = NSApplication.shared
+        NSApp.setActivationPolicy(.regular)
+
+        let state = AppState()
+        let gotham = Conversation(
+            id: "1749", name: "Gotham City", previewText: "He's doing well!",
+            lastMessageId: "m1", lastMessageTimestamp: 1_700_000_000_000,
+            unread: false, unreadCount: 0, isGroupChat: true, isRcs: true,
+            isArchived: false, isSpam: false, isPinned: false, isMuted: false,
+            readOnly: false, avatarHexColor: "#5BB974", groupAvatarUrl: nil,
+            defaultOutgoingId: "2974", simNumber: 1,
+            participants: [
+                Participant(id: "2974", firstName: nil, fullName: "Matt Meyers", phoneNumber: "+13852337597", formattedNumber: "(385) 233-7597", avatarHexColor: "#5BB974", contactId: nil, isMe: true),
+                Participant(id: "21", firstName: "Sam", fullName: "Sam Staples", phoneNumber: "+14253673670", formattedNumber: "(425) 367-3670", avatarHexColor: "#5BB974", contactId: "c1", isMe: false),
+                Participant(id: "277", firstName: "Wifey", fullName: "Wifey", phoneNumber: "+18017072792", formattedNumber: "(801) 707-2792", avatarHexColor: "#FCC934", contactId: "c2", isMe: false),
+                Participant(id: "1134", firstName: "Sean", fullName: "Sean", phoneNumber: "+18016041054", formattedNumber: "(801) 604-1054", avatarHexColor: "#4ECDE6", contactId: "c3", isMe: false),
+                Participant(id: "1688", firstName: "Hamid", fullName: "Hamid", phoneNumber: "+18014486636", formattedNumber: "(801) 448-6636", avatarHexColor: "#AF5CF7", contactId: "c4", isMe: false),
+                Participant(id: "1689", firstName: "Pete", fullName: "Pete", phoneNumber: "+18602277665", formattedNumber: "(860) 227-7665", avatarHexColor: "#AF5CF7", contactId: "c5", isMe: false),
+                Participant(id: "1692", firstName: "Brandon", fullName: "Brandon", phoneNumber: "+17604158004", formattedNumber: "(760) 415-8004", avatarHexColor: "#FF63B8", contactId: "c6", isMe: false),
+                Participant(id: "1942", firstName: "Caitlin", fullName: "Caitlin", phoneNumber: "+15033583555", formattedNumber: "(503) 358-3555", avatarHexColor: "#FCC934", contactId: "c7", isMe: false),
+                Participant(id: "2541", firstName: "Emily", fullName: "Emily Benson", phoneNumber: "+18018399829", formattedNumber: "(801) 839-9829", avatarHexColor: "#FA903E", contactId: "c8", isMe: false),
+                Participant(id: "2883", firstName: "Elise", fullName: "Elise", phoneNumber: "+17604584047", formattedNumber: "(760) 458-4047", avatarHexColor: "#FA903E", contactId: "c9", isMe: false),
+                Participant(id: "2948", firstName: nil, fullName: nil, phoneNumber: "+12184648826", formattedNumber: "(218) 464-8826", avatarHexColor: "#FCC934", contactId: nil, isMe: false),
+                Participant(id: "2971", firstName: "Matt", fullName: "Matt Meyers", phoneNumber: "+13852337597", formattedNumber: "+13852337597", avatarHexColor: "#5BB974", contactId: "profile", isMe: false),
+            ],
+            draft: nil
+        )
+        state.conversations = [gotham]
+        state.selectedConversationId = gotham.id
+        state.showInspector = true
+
+        let preview = VStack(spacing: 0) {
+            // Mirror MainSplitView toolbar header subtitle
+            HStack(spacing: 8) {
+                AvatarView(
+                    name: gotham.name,
+                    phoneNumber: gotham.primaryPhoneNumber,
+                    participantId: gotham.primaryOtherParticipant?.id,
+                    hexColor: gotham.avatarHexColor,
+                    isGroup: gotham.isGroupChat,
+                    participants: gotham.otherParticipants,
+                    size: 28,
+                    api: nil
+                )
+                VStack(alignment: .leading, spacing: 1) {
+                    HStack(spacing: 5) {
+                        Text(gotham.name)
+                            .font(.system(size: 13.5, weight: .semibold))
+                        Text("RCS")
+                            .font(.system(size: 9, weight: .bold))
+                            .padding(.horizontal, 5)
+                            .padding(.vertical, 1)
+                            .background(Color.accentColor.opacity(0.16), in: Capsule())
+                            .foregroundStyle(Color.accentColor)
+                    }
+                    Text("\(gotham.participantCount) people")
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(.secondary)
+                }
+                Spacer()
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 10)
+            .background(Color(nsColor: .windowBackgroundColor))
+
+            Divider()
+
+            ConversationInfoView(state: state, conversation: gotham)
+                .background(Color(nsColor: .windowBackgroundColor))
+        }
+        .frame(width: 340, height: 820)
+        .background(Color(nsColor: .windowBackgroundColor))
+        .preferredColorScheme(.dark)
+
+        let hosting = NSHostingView(rootView: preview)
+        hosting.frame = NSRect(x: 0, y: 0, width: 340, height: 820)
+
+        let window = NSWindow(
+            contentRect: NSRect(x: 120, y: 80, width: 340, height: 820),
+            styleMask: [.titled, .closable],
+            backing: .buffered,
+            defer: false
+        )
+        window.appearance = NSAppearance(named: .darkAqua)
+        window.contentView = hosting
+        window.makeKeyAndOrderFront(nil)
+        defer { window.orderOut(nil) }
+
+        func drainRunLoopSync(_ seconds: TimeInterval = 0.05) {
+            RunLoop.main.run(until: Date().addingTimeInterval(seconds))
+        }
+
+        try? await Task.sleep(for: .milliseconds(200))
+        drainRunLoopSync()
+
+        #expect(gotham.participantCount == 11)
+        #expect(gotham.uniqueParticipants.count == 11)
+
+        if let shotDir = ProcessInfo.processInfo.environment["GMESSAGE_TEST_SCREENSHOT_DIR"], !shotDir.isEmpty {
+            if let rep = hosting.bitmapImageRepForCachingDisplay(in: hosting.bounds) {
+                hosting.cacheDisplay(in: hosting.bounds, to: rep)
+                if let png = rep.representation(using: .png, properties: [:]) {
+                    try? png.write(to: URL(fileURLWithPath: shotDir).appendingPathComponent("gotham-participants.png"))
+                }
+            }
+        }
+    }
 }

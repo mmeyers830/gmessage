@@ -1263,3 +1263,56 @@ func TestConvertVideoInlinePreviewSavesJpegNotMov(t *testing.T) {
 		t.Fatalf("expected empty GSMA bot metadata stubs to be skipped, got %+v", convertedBot.Attachments)
 	}
 }
+
+func TestConvertConversationMarksDuplicateSelfParticipants(t *testing.T) {
+	st, err := store.Open(t.TempDir())
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer st.Close()
+	eng := New(st, zerolog.Nop())
+	defer eng.Close()
+
+	rawConv := &gmproto.Conversation{
+		ConversationID:    "1749",
+		Name:              "Gotham City",
+		IsGroupChat:       true,
+		DefaultOutgoingID: "2974",
+		Participants: []*gmproto.Participant{
+			{ID: &gmproto.SmallInfo{ParticipantID: "2974", Number: "+13852337597"}, FullName: "Matt Meyers", IsMe: true},
+			{ID: &gmproto.SmallInfo{ParticipantID: "21", Number: "+14253673670"}, FullName: "Sam Staples", ContactID: "2482i62341fba", IsMe: false},
+			{ID: &gmproto.SmallInfo{ParticipantID: "277", Number: "+18017072792"}, FullName: "Wifey", ContactID: "2482i6546eaf6", IsMe: false},
+			{ID: &gmproto.SmallInfo{ParticipantID: "2971", Number: "+13852337597"}, FullName: "Matt Meyers", ContactID: "profile", IsMe: false},
+			{ID: &gmproto.SmallInfo{ParticipantID: "2973"}, FullName: "Matt Meyers", ContactID: "profile", IsMe: false},
+		},
+	}
+
+	conv := convertConversation(rawConv)
+	if len(conv.Participants) != 5 {
+		t.Fatalf("expected all 5 raw participants preserved for ID attribution, got %d", len(conv.Participants))
+	}
+
+	byID := make(map[string]protocol.Participant, len(conv.Participants))
+	for _, p := range conv.Participants {
+		byID[p.ID] = p
+	}
+	if !byID["2974"].IsMe || !byID["2971"].IsMe || !byID["2973"].IsMe {
+		t.Fatalf("expected primary and duplicate self-profile participants to have IsMe=true, got 2974=%v 2971=%v 2973=%v",
+			byID["2974"].IsMe, byID["2971"].IsMe, byID["2973"].IsMe)
+	}
+	if byID["21"].IsMe || byID["277"].IsMe {
+		t.Fatalf("expected non-self participants to keep IsMe=false, got 21=%v 277=%v", byID["21"].IsMe, byID["277"].IsMe)
+	}
+
+	// Historical messages sent with duplicate self participant ID ("2971") must resolve as IsFromMe=true
+	rawMsg := &gmproto.Message{
+		MessageID:      "m-2971",
+		ConversationID: "1749",
+		ParticipantID:  "2971",
+		Timestamp:      1700000070000000,
+	}
+	convertedMsg := eng.convertMessage(rawMsg, &conv)
+	if !convertedMsg.IsFromMe {
+		t.Fatalf("expected message from duplicate self participant 2971 to have IsFromMe=true")
+	}
+}
