@@ -392,9 +392,8 @@ public actor APIClient {
 
     public func downloadMediaToTempFile(attachment: MediaAttachment) async throws -> URL {
         // Never short-circuit to a tiny 60x80 inline protobuf preview when a crisp remote media/thumbnail ID exists
-        if let localPath = attachment.localPath,
-           FileManager.default.fileExists(atPath: localPath),
-           (!attachment.isInlinePreviewPath || !attachment.hasRemoteMedia) {
+        if let localPath = attachment.usableLocalPath,
+           FileManager.default.fileExists(atPath: localPath) {
             return URL(fileURLWithPath: localPath)
         }
         let candidates = [

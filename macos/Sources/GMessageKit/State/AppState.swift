@@ -2423,7 +2423,7 @@ public final class AppState {
     public func openQuickLook(for attachment: MediaAttachment) {
         guard let api else { return }
         Task {
-            let hasLocalFile = attachment.localPath.map { FileManager.default.fileExists(atPath: $0) } ?? false
+            let hasLocalFile = attachment.usableLocalPath.map { FileManager.default.fileExists(atPath: $0) } ?? false
             if !hasLocalFile && status.state == .paused {
                 await resumeSync(clearManual: true)
             }

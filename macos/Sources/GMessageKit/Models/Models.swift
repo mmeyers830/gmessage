@@ -343,11 +343,19 @@ public struct MediaAttachment: Codable, Sendable, Identifiable, Hashable {
         }
     }
 
-    /// True when `localPath` points to a tiny inline protobuf blur preview (e.g. 60x80 `inline_*.heic`)
+    /// True when `localPath` points to a tiny inline protobuf blur preview (e.g. 60x80 `inline_*.jpg`)
     /// rather than a full local file saved on disk.
     public var isInlinePreviewPath: Bool {
         guard let localPath, !localPath.isEmpty else { return false }
         return URL(fileURLWithPath: localPath).lastPathComponent.hasPrefix("inline_")
+    }
+
+    /// Local file path suitable for full-resolution display or playback. Yields to remote
+    /// `mediaId`/`thumbnailMediaId` when `localPath` is only a tiny `inline_*` blur preview.
+    public var usableLocalPath: String? {
+        guard let localPath, !localPath.isEmpty else { return nil }
+        if isInlinePreviewPath && hasRemoteMedia { return nil }
+        return localPath
     }
 
     /// True when a full or remote-thumbnail media blob can be fetched from Google's media CDN.

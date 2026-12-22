@@ -2,8 +2,10 @@ import AppKit
 import AVFoundation
 import AVKit
 import Foundation
+import ImageIO
 import SwiftUI
 import Testing
+import UniformTypeIdentifiers
 @testable import GMessageKit
 
 @Suite("GMessageKit Unit Tests", .serialized)
@@ -2089,6 +2091,173 @@ struct GMessageTests {
                 hosting.cacheDisplay(in: hosting.bounds, to: rep)
                 if let png = rep.representation(using: .png, properties: [:]) {
                     try? png.write(to: URL(fileURLWithPath: shotDir).appendingPathComponent("gotham-participants.png"))
+                }
+            }
+        }
+    }
+
+    @Test("Live AppKit UI: delivered GIF ignores tiny inline_*.jpg blur preview and loads full animated GIF from remote URL")
+    @MainActor
+    func liveAppKitDeliveredGIFLoadsRemoteInsteadOfInlineBlur() async throws {
+        _ = NSApplication.shared
+        NSApp.setActivationPolicy(.regular)
+
+        let tmpDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("gmessage-gif-test-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+        // 1. Create a tiny 61x55 pixelated inline blur JPEG (matching Google Messages' 896-byte inline_*.jpg)
+        let inlinePath = tmpDir.appendingPathComponent("inline_3062a66e87836a8ad291b5cf.jpg")
+        let blurRep = try #require(NSBitmapImageRep(
+            bitmapDataPlanes: nil, pixelsWide: 61, pixelsHigh: 55,
+            bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false,
+            colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0
+        ))
+        NSGraphicsContext.saveGraphicsState()
+        NSGraphicsContext.current = NSGraphicsContext(bitmapImageRep: blurRep)
+        NSColor(red: 0.25, green: 0.35, blue: 0.45, alpha: 1).setFill()
+        NSRect(x: 0, y: 0, width: 61, height: 55).fill()
+        NSColor(red: 0.72, green: 0.56, blue: 0.38, alpha: 1).setFill()
+        NSRect(x: 12, y: 10, width: 37, height: 30).fill()
+        NSGraphicsContext.restoreGraphicsState()
+        let jpegData = try #require(blurRep.representation(using: .jpeg, properties: [.compressionFactor: 0.2]))
+        try jpegData.write(to: inlinePath)
+
+        // 2. Create a crisp 2-frame 245x220 animated GIF file to serve from a local file URL (simulating remote media download)
+        let gifPath = tmpDir.appendingPathComponent("remote_animation.gif")
+        func makeFrame(accent: NSColor, label: String) throws -> CGImage {
+            let rep = try #require(NSBitmapImageRep(
+                bitmapDataPlanes: nil, pixelsWide: 245, pixelsHigh: 220,
+                bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false,
+                colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0
+            ))
+            NSGraphicsContext.saveGraphicsState()
+            NSGraphicsContext.current = NSGraphicsContext(bitmapImageRep: rep)
+            NSColor(red: 0.08, green: 0.12, blue: 0.22, alpha: 1).setFill()
+            NSRect(x: 0, y: 0, width: 245, height: 220).fill()
+            accent.setFill()
+            NSBezierPath(roundedRect: NSRect(x: 16, y: 16, width: 213, height: 188), xRadius: 18, yRadius: 18).fill()
+            let attrs: [NSAttributedString.Key: Any] = [
+                .font: NSFont.systemFont(ofSize: 28, weight: .bold),
+                .foregroundColor: NSColor.white,
+            ]
+            NSString(string: label).draw(at: NSPoint(x: 42, y: 92), withAttributes: attrs)
+            NSGraphicsContext.restoreGraphicsState()
+            return try #require(rep.cgImage)
+        }
+        let dest = try #require(CGImageDestinationCreateWithURL(gifPath as CFURL, UTType.gif.identifier as CFString, 2, nil))
+        let gifProps: [CFString: Any] = [kCGImagePropertyGIFDictionary: [kCGImagePropertyGIFLoopCount: 0]]
+        let frameProps: [CFString: Any] = [kCGImagePropertyGIFDictionary: [kCGImagePropertyGIFDelayTime: 0.25]]
+        CGImageDestinationSetProperties(dest, gifProps as CFDictionary)
+        CGImageDestinationAddImage(dest, try makeFrame(accent: NSColor(red: 0.14, green: 0.56, blue: 0.96, alpha: 1), label: "CRISP GIF"), frameProps as CFDictionary)
+        CGImageDestinationAddImage(dest, try makeFrame(accent: NSColor(red: 0.18, green: 0.72, blue: 0.52, alpha: 1), label: "FRAME 2"), frameProps as CFDictionary)
+        #expect(CGImageDestinationFinalize(dest))
+
+        // 3. Verify MediaAttachment.usableLocalPath behavior
+        let deliveredGif = MediaAttachment(
+            mediaId: "f92e68d1-5a84-4e0a-97e2-f76d39308193/a89AAZjO28cDL5vFQDNGxaRdg",
+            thumbnailMediaId: "f92e68d1-5a84-4e0a-97e2-f76d39308193/a89AAZjO28cDL5vFQDNGxaRdg",
+            fileName: "animation.gif",
+            mimeType: "image/gif",
+            size: 1_111_522,
+            width: 245,
+            height: 220,
+            decryptionKeyB64: "abc",
+            thumbKeyB64: "abc",
+            localPath: inlinePath.path,
+            actionMessageId: "111556"
+        )
+        #expect(deliveredGif.isGIF)
+        #expect(deliveredGif.isInlinePreviewPath)
+        #expect(deliveredGif.hasRemoteMedia)
+        #expect(deliveredGif.usableLocalPath == nil, "Delivered GIF with remote mediaId must NOT treat inline_*.jpg as usableLocalPath")
+
+        let optimisticLocalGif = MediaAttachment(
+            mediaId: "local_3bc72f3c",
+            thumbnailMediaId: nil,
+            fileName: "animation.gif",
+            mimeType: "image/gif",
+            size: 1_111_522,
+            width: 245,
+            height: 220,
+            decryptionKeyB64: nil,
+            thumbKeyB64: nil,
+            localPath: gifPath.path,
+            actionMessageId: nil
+        )
+        #expect(optimisticLocalGif.usableLocalPath == gifPath.path)
+
+        // 4. Mount live AnimatedGIFView passing BOTH remote GIF URL and inline_*.jpg localPath (testing defense in depth)
+        let preview = HStack(spacing: 18) {
+            VStack(spacing: 6) {
+                Text("Before (inline_*.jpg 61×55)")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.secondary)
+                if let blurImg = NSImage(contentsOfFile: inlinePath.path) {
+                    Image(nsImage: blurImg)
+                        .resizable()
+                        .frame(width: 245, height: 220)
+                        .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+                }
+            }
+            VStack(spacing: 6) {
+                Text("After (AnimatedGIFView remote 245×220)")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.secondary)
+                AnimatedGIFView(
+                    url: gifPath,
+                    localPath: inlinePath.path,
+                    placeholderPath: inlinePath.path,
+                    retryToken: true
+                )
+                .frame(width: 245, height: 220)
+                .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+            }
+        }
+        .padding(20)
+        .background(Color(nsColor: .windowBackgroundColor))
+        .preferredColorScheme(.dark)
+
+        let hosting = NSHostingView(rootView: preview)
+        hosting.frame = NSRect(x: 0, y: 0, width: 560, height: 290)
+        let window = NSWindow(
+            contentRect: NSRect(x: 120, y: 120, width: 560, height: 290),
+            styleMask: [.titled, .closable],
+            backing: .buffered,
+            defer: false
+        )
+        window.appearance = NSAppearance(named: .darkAqua)
+        window.contentView = hosting
+        window.makeKeyAndOrderFront(nil)
+        defer { window.orderOut(nil) }
+
+        func drainRunLoopSync(_ seconds: TimeInterval = 0.05) {
+            RunLoop.main.run(until: Date().addingTimeInterval(seconds))
+        }
+        func collectImageViews(in root: NSView) -> [NSImageView] {
+            var out: [NSImageView] = []
+            if let iv = root as? NSImageView { out.append(iv) }
+            for sub in root.subviews { out.append(contentsOf: collectImageViews(in: sub)) }
+            return out
+        }
+
+        try? await Task.sleep(for: .milliseconds(250))
+        drainRunLoopSync()
+
+        let imageViews = collectImageViews(in: hosting)
+        let animatedIV = try #require(imageViews.first(where: { $0.animates }), "Expected live NSImageView with animates == true")
+        let loadedImg = try #require(animatedIV.image)
+        let bmp = try #require(loadedImg.representations.compactMap { $0 as? NSBitmapImageRep }.first)
+        #expect(bmp.pixelsWide == 245 && bmp.pixelsHigh == 220, "Expected full 245x220 GIF instead of 61x55 inline blur, got \(bmp.pixelsWide)x\(bmp.pixelsHigh)")
+        let frameCount = (bmp.value(forProperty: .frameCount) as? NSNumber)?.intValue ?? 0
+        #expect(frameCount == 2, "Expected animated multi-frame GIF (2 frames), got \(frameCount)")
+
+        if let shotDir = ProcessInfo.processInfo.environment["GMESSAGE_TEST_SCREENSHOT_DIR"], !shotDir.isEmpty {
+            if let rep = hosting.bitmapImageRepForCachingDisplay(in: hosting.bounds) {
+                hosting.cacheDisplay(in: hosting.bounds, to: rep)
+                if let png = rep.representation(using: .png, properties: [:]) {
+                    try? png.write(to: URL(fileURLWithPath: shotDir).appendingPathComponent("gif-inline-fix.png"))
                 }
             }
         }

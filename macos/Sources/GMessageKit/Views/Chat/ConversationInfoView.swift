@@ -211,16 +211,17 @@ public struct ConversationInfoView: View {
                                             .frame(height: 68)
                                             .overlay {
                                                 if att.isImage {
-                                                    if let local = att.localPath, let img = NSImage(contentsOfFile: local) {
+                                                    if let local = att.usableLocalPath, let img = NSImage(contentsOfFile: local) {
                                                         Image(nsImage: img)
                                                             .resizable()
                                                             .scaledToFill()
-                                                    } else if state.api?.mediaURL(for: att, thumbnail: true) != nil {
+                                                    } else if state.api?.mediaURL(for: att, thumbnail: true) != nil || state.api?.mediaURL(for: att, thumbnail: false) != nil {
                                                         RemoteMediaImageView(
                                                             attachment: att,
                                                             api: state.api,
                                                             contentMode: .fill,
                                                             placeholderSize: nil,
+                                                            inlinePlaceholderPath: att.isInlinePreviewPath ? att.localPath : nil,
                                                             retryToken: state.status.connected
                                                         ) {
                                                             Image(systemName: "photo").foregroundStyle(.secondary)

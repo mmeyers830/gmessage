@@ -436,28 +436,52 @@ public struct MessageBubbleView: View {
     @ViewBuilder
     private func attachmentView(_ att: MediaAttachment) -> some View {
         if att.isGIF {
-            let gifSize = Self.fittedMediaSize(
-                width: att.width.map(CGFloat.init),
-                height: att.height.map(CGFloat.init),
-                maxWidth: 280,
-                maxHeight: 240,
-                fallback: CGSize(width: 240, height: 180)
-            )
-            AnimatedGIFView(
-                url: state.api?.mediaURL(for: att, thumbnail: false),
-                localPath: att.localPath,
-                retryToken: state.status.connected
-            )
-            .frame(width: gifSize.width, height: gifSize.height)
-            .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
-            .overlay(
-                RoundedRectangle(cornerRadius: 16, style: .continuous)
-                    .strokeBorder(Color.primary.opacity(0.08), lineWidth: 0.5)
-            )
-            .onTapGesture {
-                state.openQuickLook(for: att)
+            let remoteURL = att.hasRemoteMedia ? state.api?.mediaURL(for: att, thumbnail: false) : nil
+            let fallbackURL = att.hasRemoteMedia ? state.api?.mediaURL(for: att, thumbnail: true) : nil
+            if remoteURL == nil && fallbackURL == nil && att.usableLocalPath == nil,
+               let actionId = att.actionMessageId, !actionId.isEmpty {
+                Button {
+                    Task { await state.requestFullSizeMedia(messageId: message.id, actionMessageId: actionId) }
+                } label: {
+                    HStack(spacing: 8) {
+                        Image(systemName: "arrow.down.circle.fill")
+                            .font(.system(size: 18))
+                        Text("Load GIF from phone")
+                            .font(.system(size: 12.5, weight: .medium))
+                    }
+                    .foregroundStyle(Color.accentColor)
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 10)
+                    .background(Color.primary.opacity(0.07), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                }
+                .buttonStyle(.plain)
+                .help("Request GIF download from your paired phone")
+            } else {
+                let gifSize = Self.fittedMediaSize(
+                    width: att.width.map(CGFloat.init),
+                    height: att.height.map(CGFloat.init),
+                    maxWidth: 280,
+                    maxHeight: 240,
+                    fallback: CGSize(width: 240, height: 180)
+                )
+                AnimatedGIFView(
+                    url: remoteURL ?? fallbackURL,
+                    fallbackURL: fallbackURL,
+                    localPath: att.usableLocalPath,
+                    placeholderPath: att.isInlinePreviewPath ? att.localPath : nil,
+                    retryToken: state.status.connected
+                )
+                .frame(width: gifSize.width, height: gifSize.height)
+                .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 16, style: .continuous)
+                        .strokeBorder(Color.primary.opacity(0.08), lineWidth: 0.5)
+                )
+                .onTapGesture {
+                    state.openQuickLook(for: att)
+                }
+                .help("Click to open GIF in Quick Look")
             }
-            .help("Click to open GIF in Quick Look")
         } else if att.isImage {
             if att.hasRemoteMedia, state.api?.mediaURL(for: att, thumbnail: false) != nil {
                 RemoteMediaImageView(
