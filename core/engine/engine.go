@@ -2131,11 +2131,12 @@ func (e *Engine) handleEventWithClient(src *libgm.Client, rawEvt any) {
 				return
 			}
 			becameVisible = wasEmptyPlaceholder && !nowEmptyPlaceholder
-			// Keep conversation preview & timestamp up-to-date immediately (skip empty downloading MMS stubs)
+			// Keep conversation preview, timestamp, and RCS/SMS state up-to-date immediately (skip empty downloading MMS stubs)
 			if conv != nil && !msg.IsSystem && !nowEmptyPlaceholder && !isDownloading && msg.Timestamp >= conv.LastMessageTimestamp {
 				alreadyCounted := conv.LastMessageID == msg.ID
 				conv.LastMessageID = msg.ID
 				conv.LastMessageTimestamp = msg.Timestamp
+				conv.IsRCS = msg.IsRCS
 				if preview := formatMessagePreview(msg); preview != "" {
 					conv.PreviewText = preview
 				}
@@ -2177,6 +2178,9 @@ func (e *Engine) handleEventWithClient(src *libgm.Client, rawEvt any) {
 				ConversationID: updatedConv.ID,
 				Conversation:   updatedConv,
 			})
+		} else if conv == nil && !msg.IsSystem && !nowEmptyPlaceholder && !isDownloading && msg.ConversationID != "" {
+			// A live message arrived for a conversation not yet cached locally; refresh conversation list
+			go e.FullSync(e.ctx)
 		}
 
 		if (isDownloading || nowEmptyPlaceholder) && msg.ConversationID != "" {
@@ -2592,6 +2596,12 @@ func (e *Engine) FullSync(ctx context.Context) error {
 		return nil
 	}
 
+	// Notify clients immediately once inbox + archive conversation metadata (previews, timestamps, SMS/RCS flags)
+	// are up-to-date in SQLite, instead of making the sidebar wait for Step 4's multi-thread message backfill.
+	if e.isClientActive(c, syncCtx) {
+		e.broadcast(protocol.Event{Type: "conversations_synced", Timestamp: protocol.NowMs()})
+	}
+
 	// 3. Sync Google Contacts for fast autocomplete (bound to session context)
 	contactCtx := sessionCtx
 	if contactCtx == nil {
@@ -2746,6 +2756,7 @@ func (e *Engine) FetchMessagesPageFromPhone(ctx context.Context, convID string, 
 	var minFetchedTS int64
 	var latestFetchedID string
 	var latestFetchedTS int64
+	var latestFetchedMsg *protocol.Message
 	changed := false
 	for i := len(rawMsgs) - 1; i >= 0; i-- {
 		if !e.isClientActive(c, ctx) || e.currentAccountGen() != fetchAccountGen {
@@ -2796,6 +2807,10 @@ func (e *Engine) FetchMessagesPageFromPhone(ctx context.Context, convID string, 
 		if msg.ID != "" && !(msg.TmpID != "" && msg.ID == msg.TmpID) && !msg.IsSystem && msg.Timestamp >= latestFetchedTS {
 			latestFetchedTS = msg.Timestamp
 			latestFetchedID = msg.ID
+			if !isEmptyIncomingMessage(msg) && !isIncomingDownloadingStatus(rm.GetMessageStatus().GetStatus()) {
+				cp := msg
+				latestFetchedMsg = &cp
+			}
 		}
 	}
 	for _, r := range rehomed {
@@ -2826,10 +2841,11 @@ func (e *Engine) FetchMessagesPageFromPhone(ctx context.Context, convID string, 
 			pruneMinTS = minFetchedTS + 1
 		}
 		var (
-			pruned   []string
-			pruneErr error
-			stale    []protocol.Message
-			staleErr error
+			pruned      []string
+			pruneErr    error
+			stale       []protocol.Message
+			staleErr    error
+			updatedConv *protocol.Conversation
 		)
 		if !e.store.RunIfEpoch(fetchEpoch, func() {
 			_ = e.store.MarkConversationHistorySynced(convID)
@@ -2837,8 +2853,35 @@ func (e *Engine) FetchMessagesPageFromPhone(ctx context.Context, convID string, 
 				pruned, pruneErr = e.store.DeleteMessagesNotInWindow(convID, pruneMinTS, 0, fetchedIDs)
 			}
 			stale, staleErr = e.store.MarkStaleSendingInConversationAsFailed(convID, protocol.NowMs()-20_000, inFlight)
+			// Keep conversation sidebar preview, timestamp, and SMS/RCS state aligned if fetched messages
+			// are strictly newer than the stored conversation header (never clobbering newer reaction previews).
+			if latestFetchedMsg != nil {
+				if curConv, err := e.store.GetConversation(convID); err == nil && curConv != nil {
+					needsUpdate := latestFetchedMsg.Timestamp > curConv.LastMessageTimestamp ||
+						(latestFetchedMsg.Timestamp == curConv.LastMessageTimestamp && (curConv.LastMessageID == "" || curConv.PreviewText == ""))
+					if needsUpdate {
+						curConv.LastMessageID = latestFetchedMsg.ID
+						curConv.LastMessageTimestamp = latestFetchedMsg.Timestamp
+						curConv.IsRCS = latestFetchedMsg.IsRCS
+						if preview := formatMessagePreview(*latestFetchedMsg); preview != "" {
+							curConv.PreviewText = preview
+						}
+						_ = e.store.UpsertConversation(*curConv)
+						cp := *curConv
+						updatedConv = &cp
+					}
+				}
+			}
 		}) {
 			return e.store.ListMessages(convID, int(count), beforeTS, beforeID)
+		}
+		if updatedConv != nil {
+			e.broadcast(protocol.Event{
+				Type:           "conversation",
+				Timestamp:      protocol.NowMs(),
+				ConversationID: updatedConv.ID,
+				Conversation:   updatedConv,
+			})
 		}
 		if shouldPrune && pruneErr == nil {
 			if len(pruned) > 0 {
@@ -5357,6 +5400,18 @@ func (e *Engine) convertMessage(rm *gmproto.Message, conv *protocol.Conversation
 		convID = conv.ID
 	}
 
+	isRCS := status == "read"
+	switch rm.GetType() {
+	case 3, 4:
+		isRCS = true
+	case 1, 2:
+		// Explicit SMS (1) or MMS (2) — do not inherit a stale conv.IsRCS=true when a thread falls back from RCS to SMS
+	default:
+		if conv != nil && conv.IsRCS {
+			isRCS = true
+		}
+	}
+
 	return protocol.Message{
 		ID:             rm.GetMessageID(),
 		TmpID:          rm.GetTmpID(),
@@ -5370,7 +5425,7 @@ func (e *Engine) convertMessage(rm *gmproto.Message, conv *protocol.Conversation
 		Subject:        rm.GetSubject(),
 		Status:         status,
 		StatusText:     rm.GetMessageStatus().GetStatusText(),
-		IsRCS:          rm.GetType() == 3 || rm.GetType() == 4 || status == "read" || (conv != nil && conv.IsRCS),
+		IsRCS:          isRCS,
 		IsSystem:       isSystem,
 		Attachments:    attachments,
 		Reactions:      reactions,

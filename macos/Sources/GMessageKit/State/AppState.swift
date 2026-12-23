@@ -959,6 +959,12 @@ public final class AppState {
                 }
             }
 
+        case "conversations_synced":
+            guard !isUnpairing, status.state != .unpaired, status.state != .pairing else { break }
+            Task {
+                await refreshConversationsAndContacts()
+            }
+
         case "sync_complete", "sse_reconnected":
             guard !isUnpairing, status.state != .unpaired, status.state != .pairing else { break }
             // Drop cached arrays for non-selected threads so prewarm & future clicks read fresh SQLite data
@@ -1406,6 +1412,9 @@ public final class AppState {
                 }
             } else {
                 messagesByConversation[conversationId] = fresh
+            }
+            if let latest = (messagesByConversation[conversationId] ?? []).last(where: { !$0.isSystem && !$0.previewSummary.isEmpty }) {
+                reconcileConversationSummary(from: latest)
             }
         }
     }
@@ -2594,6 +2603,31 @@ public final class AppState {
             })
         }
         messagesByConversation[msg.conversationId] = list
+        reconcileConversationSummary(from: msg)
+    }
+
+    /// Keeps the sidebar conversation preview, date, sort order, and SMS/RCS badge in sync
+    /// whenever newer visible messages arrive or are fetched for a thread (strictly newer timestamp
+    /// so we never clobber a newer reaction preview such as "❤️ to ...").
+    public func reconcileConversationSummary(from msg: Message) {
+        guard !msg.isSystem else { return }
+        let preview = msg.previewSummary
+        guard !preview.isEmpty else { return }
+        guard let idx = conversations.firstIndex(where: { $0.id == msg.conversationId }) else { return }
+        var conv = conversations[idx]
+        let shouldUpdate = msg.timestamp > conv.lastMessageTimestamp
+            || (msg.timestamp == conv.lastMessageTimestamp && ((conv.lastMessageId?.isEmpty ?? true) || conv.previewText.isEmpty))
+        guard shouldUpdate else { return }
+
+        conv.lastMessageId = msg.id
+        conv.lastMessageTimestamp = msg.timestamp
+        conv.previewText = preview
+        conv.isRcs = msg.isRcs
+        conversations[idx] = conv
+        if let sIdx = searchResults?.conversations.firstIndex(where: { $0.id == conv.id }) {
+            searchResults?.conversations[sIdx] = conv
+        }
+        conversations.sort(by: conversationSort)
     }
 
     public func syncDockBadge() {

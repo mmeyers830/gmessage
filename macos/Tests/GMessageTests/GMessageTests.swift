@@ -2262,4 +2262,151 @@ struct GMessageTests {
             }
         }
     }
+
+    @Test("Live AppKit UI: SMS messages update sidebar preview, relative date, RCS/SMS badge, and sort order")
+    @MainActor
+    func liveAppKitSMSSidebarPreviewAndDateReconciliation() async throws {
+        _ = NSApplication.shared
+        NSApp.setActivationPolicy(.regular)
+
+        let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
+        let dec5Ms = nowMs - (17 * 24 * 60 * 60 * 1000)
+        let earlierTodayMs = nowMs - (3 * 60 * 60 * 1000)
+        let justNowMs = nowMs - (2 * 60 * 1000)
+
+        let wifey = Conversation(
+            id: "291", name: "Wifey", previewText: "Well now I can see the blue sky hahaha",
+            lastMessageId: "114023", lastMessageTimestamp: earlierTodayMs,
+            unread: false, unreadCount: 0, isGroupChat: false, isRcs: true,
+            isArchived: false, isSpam: false, isPinned: false, isMuted: false,
+            readOnly: false, avatarHexColor: "#FCC934", groupAvatarUrl: nil,
+            defaultOutgoingId: "2974", simNumber: 1,
+            participants: [
+                Participant(id: "277", firstName: "Wifey", fullName: "Wifey", phoneNumber: "+18017072792", formattedNumber: "(801) 707-2792", avatarHexColor: "#FCC934", contactId: nil, isMe: false)
+            ],
+            draft: nil
+        )
+        let meganBefore = Conversation(
+            id: "470", name: "Megan Gardner", previewText: "Okay sounds good, just let me know when you want to stop by",
+            lastMessageId: "112859", lastMessageTimestamp: dec5Ms,
+            unread: false, unreadCount: 0, isGroupChat: false, isRcs: true,
+            isArchived: false, isSpam: false, isPinned: false, isMuted: false,
+            readOnly: false, avatarHexColor: "#FCC934", groupAvatarUrl: nil,
+            defaultOutgoingId: "2974", simNumber: 1,
+            participants: [
+                Participant(id: "1554", firstName: "Megan", fullName: "Megan Gardner", phoneNumber: "+18018749393", formattedNumber: "(801) 874-9393", avatarHexColor: "#FCC934", contactId: nil, isMe: false)
+            ],
+            draft: nil
+        )
+
+        let beforeState = AppState()
+        beforeState.conversations = [wifey, meganBefore]
+
+        let afterState = AppState()
+        afterState.conversations = [wifey, meganBefore]
+
+        // Newer SMS arrives on Megan Gardner (switching thread from RCS -> SMS)
+        let smsMsg = Message(
+            id: "114040", tmpId: nil, conversationId: "470",
+            senderId: "2974", senderName: "You", senderNumber: "+13852337597",
+            isFromMe: true, timestamp: justNowMs,
+            text: "That's perfect, thank you!",
+            subject: nil, status: "sent", statusText: nil, isRcs: false,
+            isSystem: false, attachments: nil, reactions: nil, replyTo: nil,
+            linkPreview: nil, otpCode: nil
+        )
+        afterState.reconcileConversationSummary(from: smsMsg)
+
+        let updatedMegan = try #require(afterState.conversations.first)
+        #expect(updatedMegan.id == "470", "Megan Gardner should sort to the top after newer SMS")
+        #expect(updatedMegan.previewText == "That's perfect, thank you!")
+        #expect(updatedMegan.lastMessageTimestamp == justNowMs)
+        #expect(updatedMegan.isRcs == false, "Thread should switch from RCS to SMS")
+
+        // Verify a newer reaction preview on the conversation is NOT clobbered by an older message
+        var withReaction = updatedMegan
+        withReaction.lastMessageId = "114041"
+        withReaction.lastMessageTimestamp = justNowMs + 60_000
+        withReaction.previewText = "❤️ to “That's perfect, thank you!”"
+        let reactionState = AppState()
+        reactionState.conversations = [withReaction]
+        reactionState.reconcileConversationSummary(from: smsMsg)
+        #expect(reactionState.conversations[0].previewText == "❤️ to “That's perfect, thank you!”")
+        #expect(reactionState.conversations[0].lastMessageTimestamp == justNowMs + 60_000)
+
+        // Render Before vs After sidebar rows in a live AppKit window for visual inspection
+        let preview = HStack(alignment: .top, spacing: 16) {
+            VStack(alignment: .leading, spacing: 6) {
+                Text("Before (stuck on old RCS date/preview)")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.secondary)
+                    .padding(.horizontal, 8)
+                ForEach(beforeState.conversations) { conv in
+                    ConversationRowView(
+                        conversation: conv,
+                        isSelected: false,
+                        displayName: conv.name,
+                        draft: nil,
+                        typingLabel: nil,
+                        api: nil
+                    )
+                    .background(Color.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: 8))
+                }
+            }
+            .frame(width: 280)
+
+            VStack(alignment: .leading, spacing: 6) {
+                Text("After (SMS updates preview, date & order)")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.secondary)
+                    .padding(.horizontal, 8)
+                ForEach(afterState.conversations) { conv in
+                    ConversationRowView(
+                        conversation: conv,
+                        isSelected: conv.id == "470",
+                        displayName: conv.name,
+                        draft: nil,
+                        typingLabel: nil,
+                        api: nil
+                    )
+                    .background(
+                        (conv.id == "470" ? Color.accentColor : Color.primary.opacity(0.04)),
+                        in: RoundedRectangle(cornerRadius: 8)
+                    )
+                }
+            }
+            .frame(width: 280)
+        }
+        .padding(16)
+        .background(Color(nsColor: .windowBackgroundColor))
+        .preferredColorScheme(.dark)
+
+        let hosting = NSHostingView(rootView: preview)
+        hosting.frame = NSRect(x: 0, y: 0, width: 610, height: 195)
+        let window = NSWindow(
+            contentRect: NSRect(x: 120, y: 120, width: 610, height: 195),
+            styleMask: [.titled, .closable],
+            backing: .buffered,
+            defer: false
+        )
+        window.appearance = NSAppearance(named: .darkAqua)
+        window.contentView = hosting
+        window.makeKeyAndOrderFront(nil)
+        defer { window.orderOut(nil) }
+
+        func drainRunLoopSync(_ seconds: TimeInterval = 0.05) {
+            RunLoop.main.run(until: Date().addingTimeInterval(seconds))
+        }
+        try? await Task.sleep(for: .milliseconds(200))
+        drainRunLoopSync()
+
+        if let shotDir = ProcessInfo.processInfo.environment["GMESSAGE_TEST_SCREENSHOT_DIR"], !shotDir.isEmpty {
+            if let rep = hosting.bitmapImageRepForCachingDisplay(in: hosting.bounds) {
+                hosting.cacheDisplay(in: hosting.bounds, to: rep)
+                if let png = rep.representation(using: .png, properties: [:]) {
+                    try? png.write(to: URL(fileURLWithPath: shotDir).appendingPathComponent("sms-sidebar-preview-fix.png"))
+                }
+            }
+        }
+    }
 }

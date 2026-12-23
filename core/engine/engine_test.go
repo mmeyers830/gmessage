@@ -1316,3 +1316,79 @@ func TestConvertConversationMarksDuplicateSelfParticipants(t *testing.T) {
 		t.Fatalf("expected message from duplicate self participant 2971 to have IsFromMe=true")
 	}
 }
+
+func TestSMSFallbackUpdatesConversationPreviewTimestampAndIsRCS(t *testing.T) {
+	st, err := store.Open(t.TempDir())
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer st.Close()
+	eng := New(st, zerolog.Nop())
+	defer eng.Close()
+
+	dec5Ms := int64(1796498214070)
+	dec22Ms := int64(1798005816533)
+	_ = st.UpsertConversation(protocol.Conversation{
+		ID:                   "470",
+		Name:                 "Megan Gardner",
+		PreviewText:          "Okay sounds good, just let me know when you want to stop by",
+		LastMessageID:        "112859",
+		LastMessageTimestamp: dec5Ms,
+		IsRCS:                true,
+	})
+
+	sub := eng.Subscribe()
+	defer eng.Unsubscribe(sub)
+
+	// Incoming/outgoing SMS (Type=1) arrives on a thread previously marked IsRCS=true
+	eng.handleEvent(&libgm.WrappedMessage{
+		Message: &gmproto.Message{
+			MessageID:      "114040",
+			ConversationID: "470",
+			Timestamp:      dec22Ms * 1000,
+			Type:           1, // explicit SMS
+			MessageStatus:  &gmproto.MessageStatus{Status: gmproto.MessageStatusType_OUTGOING_COMPLETE},
+			MessageInfo: []*gmproto.MessageInfo{{
+				Data: &gmproto.MessageInfo_MessageContent{
+					MessageContent: &gmproto.MessageContent{Content: "That's perfect, thank you!"},
+				},
+			}},
+		},
+	})
+
+	storedMsg, err := st.GetMessage("114040")
+	if err != nil || storedMsg == nil {
+		t.Fatalf("expected SMS message 114040 stored, err=%v", err)
+	}
+	if storedMsg.IsRCS {
+		t.Fatalf("expected explicit Type=1 SMS message to have IsRCS=false even when prior conv.IsRCS was true")
+	}
+
+	storedConv, err := st.GetConversation("470")
+	if err != nil || storedConv == nil {
+		t.Fatalf("expected conversation 470 stored, err=%v", err)
+	}
+	if storedConv.LastMessageID != "114040" || storedConv.LastMessageTimestamp != dec22Ms {
+		t.Fatalf("expected conversation timestamp/ID updated to SMS 114040 (%d), got id=%q ts=%d",
+			dec22Ms, storedConv.LastMessageID, storedConv.LastMessageTimestamp)
+	}
+	if storedConv.PreviewText != "That's perfect, thank you!" {
+		t.Fatalf("expected conversation preview updated to SMS text, got %q", storedConv.PreviewText)
+	}
+	if storedConv.IsRCS {
+		t.Fatalf("expected conversation IsRCS flipped to false after SMS fallback")
+	}
+
+	sawConvBroadcast := false
+	for len(sub) > 0 {
+		ev := <-sub
+		if ev.Type == "conversation" && ev.Conversation != nil && ev.Conversation.ID == "470" {
+			if ev.Conversation.LastMessageTimestamp == dec22Ms && !ev.Conversation.IsRCS && ev.Conversation.PreviewText == "That's perfect, thank you!" {
+				sawConvBroadcast = true
+			}
+		}
+	}
+	if !sawConvBroadcast {
+		t.Fatalf("expected SSE conversation broadcast with updated SMS preview, timestamp, and IsRCS=false")
+	}
+}

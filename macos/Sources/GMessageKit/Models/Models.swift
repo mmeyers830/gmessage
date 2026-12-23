@@ -436,6 +436,27 @@ public struct Message: Codable, Sendable, Identifiable, Hashable {
         default: return nil
         }
     }
+
+    /// Single-line sidebar preview summary matching Go core's `formatMessagePreview`.
+    public var previewSummary: String {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmed.isEmpty {
+            return trimmed
+        }
+        if let att = attachments?.first(where: \.isRenderable) {
+            let label: String
+            if att.isGIF { label = "GIF" }
+            else if att.isImage { label = "Photo" }
+            else if att.isVideo { label = "Video" }
+            else if att.isAudio { label = "Voice message" }
+            else if att.isPDF { label = "PDF" }
+            else if att.isVCard { label = "Contact" }
+            else if att.isCalendar { label = "Calendar invite" }
+            else { label = att.fileName?.isEmpty == false ? att.fileName! : "Attachment" }
+            return isFromMe ? "You: \(label)" : label
+        }
+        return ""
+    }
 }
 
 public struct Contact: Codable, Sendable, Identifiable, Hashable {
