@@ -21,6 +21,7 @@ public struct ConversationListView: View {
                 TextField("Search messages", text: $state.searchQuery)
                     .textFieldStyle(.plain)
                     .font(.system(size: 12.5))
+                    .autocorrectionDisabled(true)
                     .focused($isSearchFocused)
                     .focusEffectDisabled()
                     .onKeyPress(.escape) {

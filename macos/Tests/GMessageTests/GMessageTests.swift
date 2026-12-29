@@ -2733,4 +2733,118 @@ struct GMessageTests {
             }
         }
     }
+
+    @Test("Bundle Info.plist opts out of implicit macOS OTP AutoFill and sidebar launch has no stray AutoFill popover")
+    @MainActor
+    func noImplicitOTPAutoFillPopoverOnSidebarLaunch() async throws {
+        // 1. Verify scripts/bundle-app.sh declares NSAutoFillRequiresTextContentTypeForOneTimeCodeOnMac = true
+        // so macOS 26+ SafariPlatformSupport never spawns an empty SPRoundedWindow (332x265) under Search messages.
+        let testFileURL = URL(fileURLWithPath: #filePath)
+        let repoRoot = testFileURL
+            .deletingLastPathComponent() // GMessageTests
+            .deletingLastPathComponent() // Tests
+            .deletingLastPathComponent() // macos
+            .deletingLastPathComponent() // repo root
+        let bundleScriptURL = repoRoot.appendingPathComponent("scripts/bundle-app.sh")
+        let scriptContents = try String(contentsOf: bundleScriptURL, encoding: .utf8)
+        #expect(
+            scriptContents.contains("<key>NSAutoFillRequiresTextContentTypeForOneTimeCodeOnMac</key>\n    <true/>"),
+            "scripts/bundle-app.sh must set NSAutoFillRequiresTextContentTypeForOneTimeCodeOnMac = true in Info.plist"
+        )
+
+        // 2. Render ConversationListView inside a live dark AppKit window and verify launch focus clears cleanly
+        _ = NSApplication.shared
+        NSApp.setActivationPolicy(.regular)
+
+        let state = AppState()
+        state.isStartingCore = false
+        state.status = StatusResponse(
+            state: .connected,
+            paired: true,
+            connected: true,
+            syncing: false,
+            phoneBatteryLow: false,
+            phoneConnection: "wifi",
+            rcsEnabled: true,
+            statusMessage: nil,
+            lastSyncAt: nil,
+            unreadTotal: 0,
+            pendingOutbox: 0,
+            accountGen: 1,
+            activePairing: nil,
+            simCards: nil
+        )
+        let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
+        let convs: [Conversation] = [
+            Conversation(
+                id: "c-pin-1", name: "Wifey", previewText: "See you at dinner!",
+                lastMessageId: "m-1", lastMessageTimestamp: nowMs - 120_000,
+                unread: false, unreadCount: 0, isGroupChat: false, isRcs: true,
+                isArchived: false, isSpam: false, isPinned: true, isMuted: false,
+                readOnly: false, avatarHexColor: "#EAB308", groupAvatarUrl: nil,
+                defaultOutgoingId: nil, simNumber: nil,
+                participants: [Participant(id: "p-1", firstName: "Wifey", fullName: "Wifey", phoneNumber: "+14155551111", formattedNumber: "(415) 555-1111", avatarHexColor: nil, contactId: nil, isMe: false)],
+                draft: nil
+            ),
+            Conversation(
+                id: "c-msg-2", name: "Brayden Schneider, Erik Olson", previewText: "You are a kind soul!",
+                lastMessageId: "m-2", lastMessageTimestamp: nowMs - 600_000,
+                unread: false, unreadCount: 0, isGroupChat: true, isRcs: true,
+                isArchived: false, isSpam: false, isPinned: false, isMuted: false,
+                readOnly: false, avatarHexColor: "#22C55E", groupAvatarUrl: nil,
+                defaultOutgoingId: nil, simNumber: nil,
+                participants: [
+                    Participant(id: "p-2", firstName: "Brayden", fullName: "Brayden Schneider", phoneNumber: "+14155552222", formattedNumber: nil, avatarHexColor: nil, contactId: nil, isMe: false),
+                    Participant(id: "p-3", firstName: "Erik", fullName: "Erik Olson", phoneNumber: "+14155553333", formattedNumber: nil, avatarHexColor: nil, contactId: nil, isMe: false),
+                ],
+                draft: nil
+            ),
+        ]
+        state.conversations = convs
+        state.selectedConversationId = convs[1].id
+
+        let rootView = MainSplitView(state: state)
+            .frame(width: 860, height: 560)
+            .preferredColorScheme(.dark)
+        let hosting = NSHostingView(rootView: rootView)
+        hosting.frame = NSRect(x: 0, y: 0, width: 860, height: 560)
+
+        let window = NSWindow(
+            contentRect: NSRect(x: 120, y: 120, width: 860, height: 560),
+            styleMask: [.titled, .closable, .resizable],
+            backing: .buffered,
+            defer: false
+        )
+        window.appearance = NSAppearance(named: .darkAqua)
+        window.contentView = hosting
+        window.makeKeyAndOrderFront(nil)
+        defer { window.orderOut(nil) }
+
+        func drainRunLoopSync(_ seconds: TimeInterval = 0.02) {
+            RunLoop.main.run(until: Date().addingTimeInterval(seconds))
+        }
+        for _ in 0..<6 {
+            try? await Task.sleep(for: .milliseconds(50))
+            drainRunLoopSync(0.02)
+        }
+
+        // Verify sidebar search field editor is not left focused on launch
+        let focusedFieldEditor = (window.firstResponder as? NSTextView)?.isFieldEditor ?? false
+        #expect(!focusedFieldEditor, "Sidebar Search messages field editor should not stay focused on window open")
+
+        // Verify no visible SPRoundedWindow (SafariPlatformSupport OTP AutoFill overlay) is onscreen
+        let visibleAutoFillWindows = NSApp.windows.filter {
+            NSStringFromClass(type(of: $0)) == "SPRoundedWindow" && $0.isVisible
+        }
+        #expect(visibleAutoFillWindows.isEmpty, "No visible SPRoundedWindow AutoFill overlay should appear on launch")
+
+        if let shotDir = ProcessInfo.processInfo.environment["GMESSAGE_TEST_SCREENSHOT_DIR"], !shotDir.isEmpty {
+            if let rep = hosting.bitmapImageRepForCachingDisplay(in: hosting.bounds) {
+                hosting.cacheDisplay(in: hosting.bounds, to: rep)
+                if let png = rep.representation(using: .png, properties: [:]) {
+                    try? png.write(to: URL(fileURLWithPath: shotDir).appendingPathComponent("sidebar-launch-clean.png"))
+                }
+            }
+        }
+    }
 }

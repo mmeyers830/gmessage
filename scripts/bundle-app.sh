@@ -94,6 +94,8 @@ cat > "$APP_DIR/Contents/Info.plist" <<EOF
     <string>14.0</string>
     <key>NSHighResolutionCapable</key>
     <true/>
+    <key>NSAutoFillRequiresTextContentTypeForOneTimeCodeOnMac</key>
+    <true/>
     <key>NSContactsUsageDescription</key>
     <string>GMessage uses macOS Contacts to show contact names, photos, and autocomplete suggestions.</string>
     <key>NSUserNotificationAlertStyle</key>
