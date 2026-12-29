@@ -76,8 +76,8 @@ public struct MainSplitView: View {
                                         .foregroundStyle(conv.isRcs ? Color.accentColor : Color.green)
                                 }
 
-                                if let typing = state.typingByConversation[conv.id] {
-                                    Text(typing.isEmpty ? "Typing…" : "\(typing) is typing…")
+                                if let typing = state.typingByConversation[conv.id], !typing.isEmpty {
+                                    Text(typing)
                                         .font(.system(size: 10.5))
                                         .foregroundStyle(Color.accentColor)
                                 } else if conv.isGroupChat {

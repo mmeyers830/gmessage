@@ -261,9 +261,14 @@ private struct ConversationTimelineView: View {
                         .padding(.top, sameSenderAsPrev ? 1 : 7)
                     }
 
-                    if let typing = state.typingByConversation[conversation.id] {
-                        TypingIndicatorBubble(label: typing)
-                            .id("typing-indicator")
+                    let activeTypers = state.typingParticipantsByConversation[conversation.id] ?? []
+                    if !activeTypers.isEmpty {
+                        TypingIndicatorBubble(
+                            typers: activeTypers,
+                            isGroupChat: conversation.isGroupChat,
+                            api: state.api
+                        )
+                        .id("typing-indicator")
                     }
 
                     Color.clear
@@ -324,8 +329,8 @@ private struct ConversationTimelineView: View {
                     }
                 }
             }
-            .onChange(of: state.typingByConversation[conversation.id]) { _, newVal in
-                if newVal != nil && hasSettledInitialScroll && state.pendingJumpTarget == nil {
+            .onChange(of: state.typingParticipantsByConversation[conversation.id]) { _, newVal in
+                if let newVal, !newVal.isEmpty, hasSettledInitialScroll, state.pendingJumpTarget == nil {
                     withAnimation(.easeOut(duration: 0.18)) {
                         proxy.scrollTo("bottom-anchor", anchor: .bottom)
                     }
@@ -376,29 +381,114 @@ private struct ConversationTimelineView: View {
 }
 
 private struct TypingIndicatorBubble: View {
-    let label: String
+    let typers: [TypingParticipant]
+    let isGroupChat: Bool
+    let api: APIClient?
     @Environment(\.colorScheme) private var colorScheme
     @State private var phase: Int = 0
 
+    private var tooltipText: String {
+        let formatted = AppState.formatTypingStatus(for: typers)
+        return formatted.isEmpty ? "Typing…" : formatted
+    }
+
+    private var groupHeaderNames: String {
+        let named = typers.map(\.displayName).filter { !$0.isEmpty }
+        if typers.count == 1 {
+            return named.first ?? "Someone"
+        }
+        if typers.count == 2 {
+            if named.count == 2 {
+                return "\(named[0]) and \(named[1])"
+            }
+            return "2 people"
+        }
+        if named.count >= 2 {
+            let others = typers.count - 2
+            return "\(named[0]), \(named[1]), and \(others) \(others == 1 ? "other" : "others")"
+        }
+        return "\(typers.count) people"
+    }
+
+    private var groupHeaderVerb: String {
+        typers.count == 1 ? " is typing" : " are typing"
+    }
+
+    private var singleTyperColor: Color {
+        guard typers.count == 1, let first = typers.first, !first.displayName.isEmpty else {
+            return .secondary
+        }
+        return AvatarView.resolvedColor(hex: first.avatarHexColor, seed: first.phoneNumber ?? first.displayName)
+    }
+
     var body: some View {
-        HStack {
-            HStack(spacing: 4.5) {
-                ForEach(0..<3, id: \.self) { idx in
-                    Circle()
-                        .fill(Color.secondary)
-                        .frame(width: 6.5, height: 6.5)
-                        .opacity(phase == idx ? 0.95 : 0.35)
-                        .scaleEffect(phase == idx ? 1.15 : 0.9)
+        HStack(alignment: .bottom, spacing: 8) {
+            if isGroupChat {
+                if typers.count == 1, let first = typers.first {
+                    AvatarView(
+                        name: first.displayName.isEmpty ? "?" : first.displayName,
+                        phoneNumber: first.phoneNumber,
+                        participantId: first.participantId,
+                        hexColor: first.avatarHexColor,
+                        size: 28,
+                        api: api
+                    )
+                } else {
+                    let clusterParticipants = typers.prefix(3).map { t in
+                        Participant(
+                            id: t.participantId ?? t.id,
+                            firstName: t.displayName.isEmpty ? nil : t.displayName,
+                            fullName: t.displayName.isEmpty ? nil : t.displayName,
+                            phoneNumber: t.phoneNumber,
+                            formattedNumber: t.phoneNumber,
+                            avatarHexColor: t.avatarHexColor,
+                            contactId: nil,
+                            isMe: false
+                        )
+                    }
+                    AvatarView(
+                        name: groupHeaderNames,
+                        isGroup: true,
+                        participants: clusterParticipants,
+                        size: 28,
+                        api: api
+                    )
                 }
             }
-            .padding(.horizontal, 13)
-            .padding(.vertical, 10)
-            .background(colorScheme == .dark ? Color(white: 0.22) : Color(red: 0.91, green: 0.91, blue: 0.93), in: Capsule())
-            .help(label.isEmpty ? "Typing…" : "\(label) is typing…")
+
+            VStack(alignment: .leading, spacing: 3) {
+                if isGroupChat {
+                    HStack(spacing: 0) {
+                        Text(groupHeaderNames)
+                            .font(.system(size: 11.5, weight: .semibold))
+                            .foregroundStyle(typers.count == 1 ? singleTyperColor : .primary)
+                        Text(groupHeaderVerb)
+                            .font(.system(size: 11.5))
+                            .foregroundStyle(.secondary)
+                    }
+                    .lineLimit(1)
+                    .padding(.leading, 10)
+                }
+
+                HStack(spacing: 4.5) {
+                    ForEach(0..<3, id: \.self) { idx in
+                        Circle()
+                            .fill(Color.secondary)
+                            .frame(width: 6.5, height: 6.5)
+                            .opacity(phase == idx ? 0.95 : 0.35)
+                            .scaleEffect(phase == idx ? 1.15 : 0.9)
+                    }
+                }
+                .padding(.horizontal, 13)
+                .padding(.vertical, 10)
+                .background(colorScheme == .dark ? Color(white: 0.22) : Color(red: 0.91, green: 0.91, blue: 0.93), in: Capsule())
+                .help(tooltipText)
+            }
+
             Spacer()
         }
         .padding(.horizontal, 16)
-        .padding(.top, 6)
+        .padding(.top, 7)
         .task {
             while !Task.isCancelled {
                 try? await Task.sleep(for: .milliseconds(360))

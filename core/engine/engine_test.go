@@ -1392,3 +1392,58 @@ func TestSMSFallbackUpdatesConversationPreviewTimestampAndIsRCS(t *testing.T) {
 		t.Fatalf("expected SSE conversation broadcast with updated SMS preview, timestamp, and IsRCS=false")
 	}
 }
+
+func TestTypingDataResolvesGroupParticipantAndIgnoresSelf(t *testing.T) {
+	st, err := store.Open(t.TempDir())
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer st.Close()
+	eng := New(st, zerolog.Nop())
+	defer eng.Close()
+
+	_ = st.UpsertConversation(protocol.Conversation{
+		ID:          "1749",
+		Name:        "Gotham City",
+		IsGroupChat: true,
+		IsRCS:       true,
+		Participants: []protocol.Participant{
+			{ID: "2974", FullName: "Matt Meyers", PhoneNumber: "+13852337597", IsMe: true},
+			{ID: "21", FirstName: "Sam", FullName: "Sam Staples", PhoneNumber: "+14253673670", IsMe: false},
+			{ID: "277", FirstName: "Wifey", FullName: "Wifey", PhoneNumber: "+18017072792", IsMe: false},
+		},
+	})
+
+	sub := eng.Subscribe()
+	defer eng.Unsubscribe(sub)
+
+	// 1. Group member typing with unformatted number resolves ParticipantID and canonical phone
+	eng.handleEvent(&gmproto.TypingData{
+		ConversationID: "1749",
+		User:           &gmproto.User{Number: "425-367-3670"},
+		Type:           gmproto.TypingTypes_STARTED_TYPING,
+	})
+	select {
+	case ev := <-sub:
+		if ev.Type != "typing" || ev.Typing == nil {
+			t.Fatalf("expected typing event, got %+v", ev)
+		}
+		if ev.Typing.ParticipantID != "21" || ev.Typing.Participant != "+14253673670" || !ev.Typing.IsTyping {
+			t.Fatalf("expected ParticipantID=21, Participant=+14253673670, IsTyping=true, got %+v", ev.Typing)
+		}
+	default:
+		t.Fatalf("expected typing SSE event for group participant")
+	}
+
+	// 2. Self-typing echo must be ignored
+	eng.handleEvent(&gmproto.TypingData{
+		ConversationID: "1749",
+		User:           &gmproto.User{Number: "+13852337597"},
+		Type:           gmproto.TypingTypes_STARTED_TYPING,
+	})
+	select {
+	case ev := <-sub:
+		t.Fatalf("expected self-typing echo to be ignored, got %+v", ev)
+	default:
+	}
+}

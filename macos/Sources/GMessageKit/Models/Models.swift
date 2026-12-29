@@ -480,6 +480,35 @@ public struct TypingEventPayload: Codable, Sendable {
     public let participantId: String?
     public let participant: String?
     public let isTyping: Bool
+
+    public init(conversationId: String, participantId: String?, participant: String?, isTyping: Bool) {
+        self.conversationId = conversationId
+        self.participantId = participantId
+        self.participant = participant
+        self.isTyping = isTyping
+    }
+}
+
+public struct TypingParticipant: Equatable, Sendable, Identifiable, Hashable {
+    public let id: String
+    public let participantId: String?
+    public let phoneNumber: String?
+    public let displayName: String
+    public let avatarHexColor: String?
+
+    public init(
+        id: String,
+        participantId: String? = nil,
+        phoneNumber: String? = nil,
+        displayName: String,
+        avatarHexColor: String? = nil
+    ) {
+        self.id = id
+        self.participantId = participantId
+        self.phoneNumber = phoneNumber
+        self.displayName = displayName
+        self.avatarHexColor = avatarHexColor
+    }
 }
 
 public struct SSEEvent: Codable, Sendable {

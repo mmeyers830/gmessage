@@ -2409,4 +2409,164 @@ struct GMessageTests {
             }
         }
     }
+
+    @Test("Live AppKit UI: group chat typing indicators show who is typing with avatar, name, and multi-typer support")
+    @MainActor
+    func liveAppKitGroupTypingIndicatorsShowWhoIsTyping() async throws {
+        _ = NSApplication.shared
+        NSApp.setActivationPolicy(.regular)
+
+        let gotham = Conversation(
+            id: "1749", name: "Gotham City", previewText: "See you Saturday!",
+            lastMessageId: "m1", lastMessageTimestamp: Int64(Date().timeIntervalSince1970 * 1000) - 60_000,
+            unread: false, unreadCount: 0, isGroupChat: true, isRcs: true,
+            isArchived: false, isSpam: false, isPinned: false, isMuted: false,
+            readOnly: false, avatarHexColor: "#5BB974", groupAvatarUrl: nil,
+            defaultOutgoingId: "2974", simNumber: 1,
+            participants: [
+                Participant(id: "2974", firstName: "Matt", fullName: "Matt Meyers", phoneNumber: "+13852337597", formattedNumber: "(385) 233-7597", avatarHexColor: "#5BB974", contactId: nil, isMe: true),
+                Participant(id: "21", firstName: "Sam", fullName: "Sam Staples", phoneNumber: "+14253673670", formattedNumber: "(425) 367-3670", avatarHexColor: "#5BB974", contactId: "c1", isMe: false),
+                Participant(id: "277", firstName: "Wifey", fullName: "Wifey", phoneNumber: "+18017072792", formattedNumber: "(801) 707-2792", avatarHexColor: "#FCC934", contactId: "c2", isMe: false),
+                Participant(id: "1134", firstName: "Sean", fullName: "Sean", phoneNumber: "+18016041054", formattedNumber: "(801) 604-1054", avatarHexColor: "#4ECDE6", contactId: "c3", isMe: false),
+                Participant(id: "2948", firstName: nil, fullName: nil, phoneNumber: "+12184648826", formattedNumber: "(218) 464-8826", avatarHexColor: "#FA903E", contactId: nil, isMe: false),
+            ],
+            draft: nil
+        )
+
+        let state = AppState()
+        state.conversations = [gotham]
+        state.selectedConversationId = gotham.id
+
+        // 1. Self-typing echo is ignored
+        state.handleTypingEvent(TypingEventPayload(conversationId: "1749", participantId: "2974", participant: "+13852337597", isTyping: true))
+        #expect(state.typingParticipantsByConversation["1749"] == nil)
+        #expect(state.typingByConversation["1749"] == nil)
+
+        // 2. Single group typer resolves full name + avatar metadata
+        state.handleTypingEvent(TypingEventPayload(conversationId: "1749", participantId: "21", participant: "+14253673670", isTyping: true))
+        #expect(state.typingParticipantsByConversation["1749"]?.count == 1)
+        #expect(state.typingParticipantsByConversation["1749"]?.first?.displayName == "Sam Staples")
+        #expect(state.typingByConversation["1749"] == "Sam Staples is typing…")
+
+        // 3. Second simultaneous typer joins without clobbering Sam
+        state.handleTypingEvent(TypingEventPayload(conversationId: "1749", participantId: "277", participant: "+18017072792", isTyping: true))
+        #expect(state.typingParticipantsByConversation["1749"]?.count == 2)
+        #expect(state.typingByConversation["1749"] == "Sam Staples and Wifey are typing…")
+
+        // 4. Third simultaneous typer formats as "Sam Staples, Wifey, and 1 other are typing…"
+        state.handleTypingEvent(TypingEventPayload(conversationId: "1749", participantId: "1134", participant: "+18016041054", isTyping: true))
+        #expect(state.typingByConversation["1749"] == "Sam Staples, Wifey, and 1 other are typing…")
+
+        // 5. Stopping Sam removes ONLY Sam, leaving Wifey and Sean active
+        state.handleTypingEvent(TypingEventPayload(conversationId: "1749", participantId: "21", participant: "+14253673670", isTyping: false))
+        #expect(state.typingParticipantsByConversation["1749"]?.map(\.displayName) == ["Wifey", "Sean"])
+        #expect(state.typingByConversation["1749"] == "Wifey and Sean are typing…")
+
+        // 6. Unsaved group member shows formatted phone number rather than empty generic indicator
+        let unsavedState = AppState()
+        unsavedState.conversations = [gotham]
+        unsavedState.handleTypingEvent(TypingEventPayload(conversationId: "1749", participantId: nil, participant: "+12184648826", isTyping: true))
+        #expect(unsavedState.typingByConversation["1749"] == "(218) 464-8826 is typing…")
+
+        // 7. Live AppKit render of single-typer & multi-typer group chat timelines + sidebar row
+        let singleState = AppState()
+        singleState.conversations = [gotham]
+        singleState.selectedConversationId = gotham.id
+        singleState.messagesByConversation[gotham.id] = [
+            Message(
+                id: "m-1", tmpId: nil, conversationId: gotham.id,
+                senderId: "277", senderName: "Wifey", senderNumber: "+18017072792",
+                isFromMe: false, timestamp: Int64(Date().timeIntervalSince1970 * 1000) - 90_000,
+                text: "Who's bringing snacks for Saturday?",
+                subject: nil, status: "incoming", statusText: nil, isRcs: true,
+                isSystem: false, attachments: nil, reactions: nil, replyTo: nil,
+                linkPreview: nil, otpCode: nil
+            )
+        ]
+        singleState.handleTypingEvent(TypingEventPayload(conversationId: "1749", participantId: "21", participant: "+14253673670", isTyping: true))
+
+        let multiState = AppState()
+        multiState.conversations = [gotham]
+        multiState.selectedConversationId = gotham.id
+        multiState.messagesByConversation[gotham.id] = singleState.messagesByConversation[gotham.id]
+        multiState.handleTypingEvent(TypingEventPayload(conversationId: "1749", participantId: "21", participant: "+14253673670", isTyping: true))
+        multiState.handleTypingEvent(TypingEventPayload(conversationId: "1749", participantId: "277", participant: "+18017072792", isTyping: true))
+
+        let preview = VStack(spacing: 14) {
+            HStack(spacing: 14) {
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("Single typer in group chat")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                    ChatDetailView(state: singleState, conversation: gotham)
+                        .frame(width: 340, height: 220)
+                        .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                        .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(Color.primary.opacity(0.1), lineWidth: 1))
+                }
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("Multiple typers in group chat")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                    ChatDetailView(state: multiState, conversation: gotham)
+                        .frame(width: 340, height: 220)
+                        .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                        .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(Color.primary.opacity(0.1), lineWidth: 1))
+                }
+            }
+            HStack(spacing: 14) {
+                ConversationRowView(
+                    conversation: gotham,
+                    isSelected: false,
+                    displayName: gotham.name,
+                    draft: nil,
+                    typingLabel: singleState.typingByConversation[gotham.id],
+                    api: nil
+                )
+                .frame(width: 340)
+                .background(Color.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 10))
+
+                ConversationRowView(
+                    conversation: gotham,
+                    isSelected: false,
+                    displayName: gotham.name,
+                    draft: nil,
+                    typingLabel: multiState.typingByConversation[gotham.id],
+                    api: nil
+                )
+                .frame(width: 340)
+                .background(Color.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 10))
+            }
+        }
+        .padding(16)
+        .background(Color(nsColor: .windowBackgroundColor))
+        .preferredColorScheme(.dark)
+
+        let hosting = NSHostingView(rootView: preview)
+        hosting.frame = NSRect(x: 0, y: 0, width: 726, height: 350)
+        let window = NSWindow(
+            contentRect: NSRect(x: 120, y: 120, width: 726, height: 350),
+            styleMask: [.titled, .closable],
+            backing: .buffered,
+            defer: false
+        )
+        window.appearance = NSAppearance(named: .darkAqua)
+        window.contentView = hosting
+        window.makeKeyAndOrderFront(nil)
+        defer { window.orderOut(nil) }
+
+        func drainRunLoopSync(_ seconds: TimeInterval = 0.05) {
+            RunLoop.main.run(until: Date().addingTimeInterval(seconds))
+        }
+        try? await Task.sleep(for: .milliseconds(250))
+        drainRunLoopSync()
+
+        if let shotDir = ProcessInfo.processInfo.environment["GMESSAGE_TEST_SCREENSHOT_DIR"], !shotDir.isEmpty {
+            if let rep = hosting.bitmapImageRepForCachingDisplay(in: hosting.bounds) {
+                hosting.cacheDisplay(in: hosting.bounds, to: rep)
+                if let png = rep.representation(using: .png, properties: [:]) {
+                    try? png.write(to: URL(fileURLWithPath: shotDir).appendingPathComponent("group-typing-indicator.png"))
+                }
+            }
+        }
+    }
 }

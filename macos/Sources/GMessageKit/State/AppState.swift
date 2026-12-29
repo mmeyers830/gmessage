@@ -78,7 +78,8 @@ public final class AppState {
     public var conversations: [Conversation] = []
     public var selectedConversationId: String?
     public var messagesByConversation: [String: [Message]] = [:]
-    public var typingByConversation: [String: String] = [:] // convID -> participant name
+    public var typingByConversation: [String: String] = [:] // convID -> formatted typing status (e.g. "Sam is typing…")
+    public var typingParticipantsByConversation: [String: [TypingParticipant]] = [:] // convID -> active typers in order
     public var drafts: [String: String] = [:]
     public var pendingAttachments: [String: [PendingAttachment]] = [:]
     public var replyingTo: Message?
@@ -258,9 +259,107 @@ public final class AppState {
         return ContactsService.shared.resolvedName(forPhone: conv.primaryPhoneNumber, fallback: conv.name.isEmpty ? (conv.primaryPhoneNumber ?? "Unknown") : conv.name)
     }
 
+    public func resolvedTypingParticipant(for payload: TypingEventPayload) -> TypingParticipant? {
+        let conv = conversations.first(where: { $0.id == payload.conversationId })
+        let raw = (payload.participant ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let pid = (payload.participantId ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let digits = PhoneNormalizer.digitsOnly(raw)
+
+        // Ignore self-typing echoes
+        if let conv {
+            if !pid.isEmpty && conv.selfParticipantIDs.contains(pid) {
+                return nil
+            }
+            if !raw.isEmpty && conv.selfParticipantIDs.contains(raw) {
+                return nil
+            }
+            if !digits.isEmpty,
+               conv.participants.contains(where: { p in
+                   guard conv.isSelfParticipant(p) else { return false }
+                   let pDigits = PhoneNormalizer.digitsOnly(p.phoneNumber ?? p.formattedNumber ?? "")
+                   return !pDigits.isEmpty && pDigits == digits
+               }) {
+                return nil
+            }
+        }
+
+        // 1. Match participant in the conversation by participantId, raw ID, or normalized phone digits
+        if let conv {
+            let candidates = conv.otherParticipants
+            let matched = candidates.first(where: { p in
+                if !pid.isEmpty && p.id == pid { return true }
+                if !raw.isEmpty && p.id == raw { return true }
+                if !digits.isEmpty {
+                    let pDigits = PhoneNormalizer.digitsOnly(p.phoneNumber ?? p.formattedNumber ?? "")
+                    return !pDigits.isEmpty && pDigits == digits
+                }
+                return false
+            }) ?? (!conv.isGroupChat ? conv.primaryOtherParticipant : nil)
+
+            if let match = matched {
+                let phone = match.phoneNumber ?? match.formattedNumber ?? (raw.isEmpty ? nil : raw)
+                let macName = ContactsService.shared.resolvedName(forPhone: phone, fallback: "")
+                let resolvedName: String = {
+                    if !conv.isGroupChat {
+                        let convName = resolvedConversationName(conv).trimmingCharacters(in: .whitespacesAndNewlines)
+                        if !convName.isEmpty && !AvatarView.looksLikePhoneNumber(convName) {
+                            return convName
+                        }
+                    }
+                    if !macName.isEmpty { return macName }
+                    if let full = match.fullName?.trimmingCharacters(in: .whitespacesAndNewlines),
+                       !full.isEmpty, !AvatarView.looksLikePhoneNumber(full) {
+                        return full
+                    }
+                    if let first = match.firstName?.trimmingCharacters(in: .whitespacesAndNewlines),
+                       !first.isEmpty, !AvatarView.looksLikePhoneNumber(first) {
+                        return first
+                    }
+                    if conv.isGroupChat {
+                        let fmt = (match.formattedNumber ?? match.phoneNumber ?? raw).trimmingCharacters(in: .whitespacesAndNewlines)
+                        if !fmt.isEmpty { return fmt }
+                    }
+                    return ""
+                }()
+                let key = !match.id.isEmpty ? "p:\(match.id)" : (!digits.isEmpty ? "n:\(digits)" : "raw:\(raw)")
+                return TypingParticipant(
+                    id: key,
+                    participantId: match.id.isEmpty ? nil : match.id,
+                    phoneNumber: phone,
+                    displayName: resolvedName,
+                    avatarHexColor: match.avatarHexColor
+                )
+            }
+        }
+
+        // 2. Fall back to macOS Contacts / Google Contacts lookup by phone number
+        let fallbackName = resolvedTypingName(for: payload)
+        let key: String = {
+            if !pid.isEmpty { return "p:\(pid)" }
+            if !digits.isEmpty { return "n:\(digits)" }
+            if !raw.isEmpty { return "raw:\(raw.lowercased())" }
+            return "unknown"
+        }()
+        let finalName: String = {
+            if !fallbackName.isEmpty { return fallbackName }
+            if conv?.isGroupChat == true && !raw.isEmpty {
+                return raw
+            }
+            return ""
+        }()
+        return TypingParticipant(
+            id: key,
+            participantId: pid.isEmpty ? nil : pid,
+            phoneNumber: raw.isEmpty ? nil : raw,
+            displayName: finalName,
+            avatarHexColor: nil
+        )
+    }
+
     public func resolvedTypingName(for payload: TypingEventPayload) -> String {
         let conv = conversations.first(where: { $0.id == payload.conversationId })
         let raw = (payload.participant ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let pid = (payload.participantId ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         let digits = PhoneNormalizer.digitsOnly(raw)
 
         // 1. For 1:1 conversations, always prefer the resolved conversation name (e.g. "Wifey")
@@ -273,11 +372,9 @@ public final class AppState {
 
         // 2. Match participant in the conversation by participantId or normalized phone digits
         if let conv {
-            if let match = conv.participants.first(where: { p in
-                guard !p.isMe else { return false }
-                if let pid = payload.participantId, !pid.isEmpty, p.id == pid {
-                    return true
-                }
+            if let match = conv.otherParticipants.first(where: { p in
+                if !pid.isEmpty && p.id == pid { return true }
+                if !raw.isEmpty && p.id == raw { return true }
                 if !digits.isEmpty {
                     let pDigits = PhoneNormalizer.digitsOnly(p.phoneNumber ?? p.formattedNumber ?? "")
                     return !pDigits.isEmpty && pDigits == digits
@@ -286,13 +383,17 @@ public final class AppState {
             }) {
                 let macName = ContactsService.shared.resolvedName(forPhone: match.phoneNumber ?? raw, fallback: "")
                 if !macName.isEmpty { return macName }
+                if let full = match.fullName?.trimmingCharacters(in: .whitespacesAndNewlines),
+                   !full.isEmpty, !AvatarView.looksLikePhoneNumber(full) {
+                    return full
+                }
                 if let first = match.firstName?.trimmingCharacters(in: .whitespacesAndNewlines),
                    !first.isEmpty, !AvatarView.looksLikePhoneNumber(first) {
                     return first
                 }
-                if let full = match.fullName?.trimmingCharacters(in: .whitespacesAndNewlines),
-                   !full.isEmpty, !AvatarView.looksLikePhoneNumber(full) {
-                    return full
+                if conv.isGroupChat {
+                    let fmt = (match.formattedNumber ?? match.phoneNumber ?? raw).trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !fmt.isEmpty { return fmt }
                 }
             }
         }
@@ -314,6 +415,115 @@ public final class AppState {
         }
 
         return ""
+    }
+
+    public static func formatTypingStatus(for typers: [TypingParticipant]) -> String {
+        guard !typers.isEmpty else { return "" }
+        let named = typers.map(\.displayName).filter { !$0.isEmpty }
+        if typers.count == 1 {
+            return named.first.map { "\($0) is typing…" } ?? "Typing…"
+        }
+        if typers.count == 2 {
+            if named.count == 2 {
+                return "\(named[0]) and \(named[1]) are typing…"
+            }
+            return "2 people are typing…"
+        }
+        if named.count >= 2 {
+            let others = typers.count - 2
+            return "\(named[0]), \(named[1]), and \(others) \(others == 1 ? "other" : "others") are typing…"
+        }
+        return "\(typers.count) people are typing…"
+    }
+
+    public func handleTypingEvent(_ payload: TypingEventPayload) {
+        let convId = payload.conversationId
+        guard !convId.isEmpty else { return }
+
+        guard let typer = resolvedTypingParticipant(for: payload) else {
+            // Self-typing echo — ignore
+            return
+        }
+
+        let timerKey = "\(convId)|\(typer.id)"
+        typingStopTasks[timerKey]?.cancel()
+        typingStopTasks.removeValue(forKey: timerKey)
+
+        var list = typingParticipantsByConversation[convId] ?? []
+        if payload.isTyping {
+            if let idx = list.firstIndex(where: { $0.id == typer.id }) {
+                list[idx] = typer
+            } else {
+                list.append(typer)
+            }
+            typingParticipantsByConversation[convId] = list
+            syncTypingSummary(for: convId)
+
+            typingStopTasks[timerKey] = Task { [weak self] in
+                try? await Task.sleep(for: .seconds(8))
+                guard let self, !Task.isCancelled else { return }
+                self.removeActiveTyper(id: typer.id, in: convId)
+            }
+        } else {
+            if typer.id == "unknown" {
+                // Generic stop event with no sender — clear conversation typing state
+                clearAllTypers(in: convId)
+            } else {
+                removeActiveTyper(id: typer.id, in: convId)
+            }
+        }
+    }
+
+    private func removeActiveTyper(id typerId: String, in convId: String) {
+        let timerKey = "\(convId)|\(typerId)"
+        typingStopTasks[timerKey]?.cancel()
+        typingStopTasks.removeValue(forKey: timerKey)
+        guard var list = typingParticipantsByConversation[convId] else { return }
+        list.removeAll(where: { $0.id == typerId })
+        if list.isEmpty {
+            typingParticipantsByConversation.removeValue(forKey: convId)
+        } else {
+            typingParticipantsByConversation[convId] = list
+        }
+        syncTypingSummary(for: convId)
+    }
+
+    private func clearAllTypers(in convId: String) {
+        let prefix = "\(convId)|"
+        for key in typingStopTasks.keys where key.hasPrefix(prefix) {
+            typingStopTasks[key]?.cancel()
+            typingStopTasks.removeValue(forKey: key)
+        }
+        typingParticipantsByConversation.removeValue(forKey: convId)
+        typingByConversation.removeValue(forKey: convId)
+    }
+
+    private func clearTypingIfMatching(message msg: Message) {
+        guard !msg.isSystem, !msg.isFromMe else { return }
+        guard let list = typingParticipantsByConversation[msg.conversationId], !list.isEmpty else { return }
+        let msgDigits = PhoneNormalizer.digitsOnly(msg.senderNumber ?? "")
+        let matchedIds = list.filter { t in
+            if let sid = msg.senderId, !sid.isEmpty, t.participantId == sid { return true }
+            if !msgDigits.isEmpty,
+               let tPhone = t.phoneNumber,
+               PhoneNormalizer.digitsOnly(tPhone) == msgDigits {
+                return true
+            }
+            if t.id == "unknown" && list.count == 1 { return true }
+            return false
+        }.map(\.id)
+        for id in matchedIds {
+            removeActiveTyper(id: id, in: msg.conversationId)
+        }
+    }
+
+    private func syncTypingSummary(for convId: String) {
+        let list = typingParticipantsByConversation[convId] ?? []
+        if list.isEmpty {
+            typingByConversation.removeValue(forKey: convId)
+        } else {
+            typingByConversation[convId] = Self.formatTypingStatus(for: list)
+        }
     }
 
     public func resolvedSenderName(for message: Message) -> String {
@@ -741,6 +951,7 @@ public final class AppState {
         pendingAttachments = [:]
         replyingTo = nil
         typingByConversation = [:]
+        typingParticipantsByConversation = [:]
         pendingConversationActions = [:]
         loadingConversationIds = []
         showInspector = false
@@ -880,6 +1091,7 @@ public final class AppState {
                 draftSeqByConversation.removeValue(forKey: id)
                 drafts.removeValue(forKey: id)
                 manuallyMarkedUnreadIds.remove(id)
+                clearAllTypers(in: id)
                 if selectedConversationId == id {
                     showInspector = false
                     selectedConversationId = nil
@@ -895,6 +1107,7 @@ public final class AppState {
             if let msg = event.message {
                 let prevStatus = messagesByConversation[msg.conversationId]?.first(where: { $0.id == msg.id })?.status
                 upsertLocalMessage(msg)
+                clearTypingIfMatching(message: msg)
                 if msg.isFromMe && msg.status == "failed" && prevStatus != "failed" {
                     showToast("Message failed to send: \(msg.statusText ?? "Not Delivered")")
                 }
@@ -934,19 +1147,7 @@ public final class AppState {
         case "typing":
             guard !isUnpairing, status.state != .unpaired, status.state != .pairing else { break }
             if let t = event.typing {
-                typingStopTasks[t.conversationId]?.cancel()
-                if t.isTyping {
-                    let label = resolvedTypingName(for: t)
-                    typingByConversation[t.conversationId] = label
-                    typingStopTasks[t.conversationId] = Task {
-                        try? await Task.sleep(for: .seconds(8))
-                        if !Task.isCancelled {
-                            typingByConversation.removeValue(forKey: t.conversationId)
-                        }
-                    }
-                } else {
-                    typingByConversation.removeValue(forKey: t.conversationId)
-                }
+                handleTypingEvent(t)
             }
 
         case "messages_synced":

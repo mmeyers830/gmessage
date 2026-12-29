@@ -104,8 +104,8 @@ public struct ConversationRowView: View {
 
                 HStack(alignment: .top, spacing: 6) {
                     Group {
-                        if let typingLabel {
-                            Text(typingLabel.isEmpty ? "Typing…" : "\(typingLabel) is typing…")
+                        if let typingLabel, !typingLabel.isEmpty {
+                            Text(typingLabel)
                                 .font(.system(size: 12, weight: .medium))
                                 .foregroundStyle(isEmphasizedSelection ? Color.white : Color.accentColor)
                                 .lineLimit(2, reservesSpace: true)

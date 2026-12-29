@@ -2212,13 +2212,43 @@ func (e *Engine) handleEventWithClient(src *libgm.Client, rawEvt any) {
 		if convID == "" {
 			convID = evt.GetSomeKindOfGroupID().GetConversationID()
 		}
-		senderNum := evt.GetUser().GetNumber()
+		senderNum := strings.TrimSpace(evt.GetUser().GetNumber())
+		participantID := ""
+		if convID != "" && senderNum != "" {
+			if conv, err := e.store.GetConversation(convID); err == nil && conv != nil {
+				senderDigits := normalizePhoneDigits(senderNum)
+				for _, p := range conv.Participants {
+					matched := (p.ID != "" && p.ID == senderNum)
+					if !matched && senderDigits != "" {
+						pPhone := p.PhoneNumber
+						if pPhone == "" {
+							pPhone = p.FormattedNumber
+						}
+						matched = normalizePhoneDigits(pPhone) == senderDigits
+					}
+					if matched {
+						if p.IsMe {
+							// Ignore self-typing echoes
+							return
+						}
+						participantID = p.ID
+						if p.PhoneNumber != "" {
+							senderNum = p.PhoneNumber
+						} else if p.FormattedNumber != "" {
+							senderNum = p.FormattedNumber
+						}
+						break
+					}
+				}
+			}
+		}
 		e.broadcast(protocol.Event{
 			Type:           "typing",
 			Timestamp:      protocol.NowMs(),
 			ConversationID: convID,
 			Typing: &protocol.TypingEventPayload{
 				ConversationID: convID,
+				ParticipantID:  participantID,
 				Participant:    senderNum,
 				IsTyping:       evt.GetType() == gmproto.TypingTypes_STARTED_TYPING,
 			},
