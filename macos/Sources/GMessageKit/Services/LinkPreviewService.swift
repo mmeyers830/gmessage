@@ -15,6 +15,14 @@ public struct CachedLinkPreview: Codable, Sendable, Equatable {
     public let failed: Bool
 }
 
+public struct ResolvedLinkPreview: Equatable, Sendable {
+    public let url: String
+    public let title: String?
+    public let description: String?
+    public let domain: String
+    public let imageLocalPath: String?
+}
+
 @MainActor
 @Observable
 public final class LinkPreviewService {
@@ -46,7 +54,16 @@ public final class LinkPreviewService {
     }
 
     public func preview(for urlString: String) -> CachedLinkPreview? {
-        guard let cached = previewsByURL[urlString], !cached.failed else { return nil }
+        guard let cached = previewsByURL[urlString],
+              !cached.failed,
+              !Self.isBareShellStub(
+                  title: cached.title,
+                  description: cached.description,
+                  imageLocalPath: cached.imageLocalPath,
+                  domain: cached.domain
+              ) else {
+            return nil
+        }
         return cached
     }
 
@@ -165,6 +182,14 @@ public final class LinkPreviewService {
         let file = cacheFileURL(for: urlString, ext: "json")
         guard let data = try? Data(contentsOf: file),
               let decoded = try? JSONDecoder().decode(CachedLinkPreview.self, from: data) else {
+            return nil
+        }
+        if !decoded.failed && Self.isBareShellStub(
+            title: decoded.title,
+            description: decoded.description,
+            imageLocalPath: decoded.imageLocalPath,
+            domain: decoded.domain
+        ) {
             return nil
         }
         return decoded
@@ -307,6 +332,15 @@ public final class LinkPreviewService {
             let domain = (finalURL.host ?? url.host ?? url.absoluteString)
                 .replacingOccurrences(of: "^www\\.", with: "", options: .regularExpression)
 
+            if isBareShellStub(
+                title: parsed.title,
+                description: parsed.description,
+                imageLocalPath: imageLocalPath,
+                domain: domain
+            ) {
+                return nil
+            }
+
             return CachedLinkPreview(
                 url: url.absoluteString,
                 title: parsed.title,
@@ -319,6 +353,135 @@ public final class LinkPreviewService {
         } catch {
             return nil
         }
+    }
+
+    /// Detects empty anti-bot / JavaScript shell responses (e.g. X.com returning only `<title>X</title>`
+    /// with no description or image, or Cloudflare "Just a moment...") so they never overwrite richer previews.
+    public nonisolated static func isBareShellStub(
+        title: String?,
+        description: String?,
+        imageLocalPath: String?,
+        domain: String
+    ) -> Bool {
+        let hasDesc = !(description?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+        let hasImage = !(imageLocalPath?.isEmpty ?? true)
+        if hasDesc || hasImage {
+            return false
+        }
+        let cleanTitle = (title ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if cleanTitle.isEmpty {
+            return true
+        }
+        let cleanDomain = domain
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+            .replacingOccurrences(of: "^www\\.", with: "", options: .regularExpression)
+        let domainBase = cleanDomain.split(separator: ".").first.map(String.init) ?? cleanDomain
+        if cleanTitle == cleanDomain || cleanTitle == domainBase {
+            return true
+        }
+        let genericShellTitles: Set<String> = [
+            "x", "twitter", "x (formerly twitter)",
+            "just a moment...", "just a moment",
+            "attention required! | cloudflare",
+            "access denied", "403 forbidden", "404 not found",
+            "page not found", "robot or human?",
+            "verify you are human", "javascript is not available",
+            "javascript is not available.",
+            "sign in", "log in", "login", "error", "redirecting...",
+        ]
+        return genericShellTitles.contains(cleanTitle)
+    }
+
+    /// Combines Google Messages' server-supplied `LinkPreview` with GMessage's locally fetched
+    /// `CachedLinkPreview`, always preferring richer metadata and never letting a bare stub
+    /// overwrite a complete server preview.
+    public nonisolated static func resolveDisplayPreview(
+        server: LinkPreview?,
+        cached: CachedLinkPreview?,
+        cachedServerImagePath: String?
+    ) -> ResolvedLinkPreview? {
+        let usableCached: CachedLinkPreview? = {
+            guard let cached, !cached.failed else { return nil }
+            if isBareShellStub(
+                title: cached.title,
+                description: cached.description,
+                imageLocalPath: cached.imageLocalPath,
+                domain: cached.domain
+            ) {
+                return nil
+            }
+            return cached
+        }()
+
+        let serverTitle = server?.title?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let serverDesc = server?.description?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let serverImage = (cachedServerImagePath?.isEmpty == false) ? cachedServerImagePath : nil
+        let serverHasAny = server != nil && (
+            !(serverTitle?.isEmpty ?? true)
+            || !(serverDesc?.isEmpty ?? true)
+            || serverImage != nil
+            || !(server?.imageUrl?.isEmpty ?? true)
+        )
+
+        func richness(title: String?, desc: String?, hasImage: Bool) -> Int {
+            var score = 0
+            if let t = title, !t.isEmpty { score += 1 }
+            if let d = desc, !d.isEmpty { score += 2 }
+            if hasImage { score += 3 }
+            return score
+        }
+
+        if let server, serverHasAny, let cached = usableCached {
+            let sScore = richness(
+                title: serverTitle,
+                desc: serverDesc,
+                hasImage: serverImage != nil || !(server.imageUrl?.isEmpty ?? true)
+            )
+            let cTitle = cached.title?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let cDesc = cached.description?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let cScore = richness(title: cTitle, desc: cDesc, hasImage: !(cached.imageLocalPath?.isEmpty ?? true))
+
+            if sScore >= cScore {
+                return ResolvedLinkPreview(
+                    url: server.url,
+                    title: (serverTitle?.isEmpty == false) ? serverTitle : cTitle,
+                    description: (serverDesc?.isEmpty == false) ? serverDesc : cDesc,
+                    domain: (server.domain?.isEmpty == false) ? server.domain! : (cached.siteName ?? cached.domain),
+                    imageLocalPath: serverImage ?? cached.imageLocalPath
+                )
+            } else {
+                return ResolvedLinkPreview(
+                    url: cached.url,
+                    title: (cTitle?.isEmpty == false) ? cTitle : serverTitle,
+                    description: (cDesc?.isEmpty == false) ? cDesc : serverDesc,
+                    domain: cached.siteName ?? cached.domain,
+                    imageLocalPath: cached.imageLocalPath ?? serverImage
+                )
+            }
+        }
+
+        if let server, serverHasAny {
+            return ResolvedLinkPreview(
+                url: server.url,
+                title: serverTitle,
+                description: serverDesc,
+                domain: (server.domain?.isEmpty == false) ? server.domain! : server.url,
+                imageLocalPath: serverImage
+            )
+        }
+
+        if let cached = usableCached {
+            return ResolvedLinkPreview(
+                url: cached.url,
+                title: cached.title,
+                description: cached.description,
+                domain: cached.siteName ?? cached.domain,
+                imageLocalPath: cached.imageLocalPath
+            )
+        }
+
+        return nil
     }
 
     // MARK: - Pure Static Helpers (Unit Tested)

@@ -2569,4 +2569,168 @@ struct GMessageTests {
             }
         }
     }
+
+    @Test("Live AppKit UI: link preview rejects bare JS-shell stubs and preserves Google Messages rich previews")
+    @MainActor
+    func liveAppKitLinkPreviewRejectsShellStubsAndPreservesRichServerPreview() async throws {
+        _ = NSApplication.shared
+        NSApp.setActivationPolicy(.regular)
+
+        // 1. Bare shell stub detection
+        #expect(LinkPreviewService.isBareShellStub(title: "X", description: nil, imageLocalPath: nil, domain: "x.com") == true)
+        #expect(LinkPreviewService.isBareShellStub(title: "Just a moment...", description: nil, imageLocalPath: nil, domain: "example.com") == true)
+        #expect(LinkPreviewService.isBareShellStub(title: "Instagram", description: nil, imageLocalPath: nil, domain: "www.instagram.com") == true)
+        #expect(LinkPreviewService.isBareShellStub(title: "How Swift 6 Concurrency Works", description: nil, imageLocalPath: nil, domain: "swift.org") == false)
+        #expect(LinkPreviewService.isBareShellStub(title: "X", description: "Stop chat gpt!!", imageLocalPath: nil, domain: "x.com") == false)
+
+        // 2. Resolution prefers rich server preview over bare "X" local stub
+        let urlStr = "https://x.com/Meytrullers17/status/254231749758943233?Ow=EBnmB8i3TTqwLewekWs&s=20"
+        let serverLP = LinkPreview(
+            url: urlStr,
+            title: "Marieanne (@Meytrullers17)\n441.4K likes · 6.7K replies",
+            description: "Stop chat gpt!!",
+            imageUrl: "https://pbs.twimg.com/profile_images/example_400x400.jpeg",
+            domain: "x.com"
+        )
+        let bareCached = CachedLinkPreview(
+            url: urlStr,
+            title: "X",
+            description: nil,
+            siteName: nil,
+            domain: "x.com",
+            imageLocalPath: nil,
+            failed: false
+        )
+
+        let tmpDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("gmessage-lp-test-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+        let thumbPath = tmpDir.appendingPathComponent("tweet_thumb.png")
+        let bmp = try #require(NSBitmapImageRep(
+            bitmapDataPlanes: nil, pixelsWide: 400, pixelsHigh: 220,
+            bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false,
+            colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0
+        ))
+        NSGraphicsContext.saveGraphicsState()
+        NSGraphicsContext.current = NSGraphicsContext(bitmapImageRep: bmp)
+        NSGradient(colors: [
+            NSColor(red: 0.11, green: 0.16, blue: 0.28, alpha: 1),
+            NSColor(red: 0.18, green: 0.36, blue: 0.62, alpha: 1),
+        ])?.draw(in: NSRect(x: 0, y: 0, width: 400, height: 220), angle: 30)
+        let badgeAttrs: [NSAttributedString.Key: Any] = [
+            .font: NSFont.systemFont(ofSize: 44, weight: .bold),
+            .foregroundColor: NSColor.white.withAlphaComponent(0.92),
+        ]
+        NSString(string: "𝕏  Post").draw(at: NSPoint(x: 112, y: 84), withAttributes: badgeAttrs)
+        NSGraphicsContext.restoreGraphicsState()
+        let pngData = try #require(bmp.representation(using: .png, properties: [:]))
+        try pngData.write(to: thumbPath)
+
+        let resolved = try #require(LinkPreviewService.resolveDisplayPreview(
+            server: serverLP,
+            cached: bareCached,
+            cachedServerImagePath: thumbPath.path
+        ))
+        #expect(resolved.title == serverLP.title)
+        #expect(resolved.description == "Stop chat gpt!!")
+        #expect(resolved.imageLocalPath == thumbPath.path)
+        #expect(resolved.domain == "x.com")
+
+        // When server is nil and local is only a bare "X" stub, return nil rather than a broken stub card
+        #expect(LinkPreviewService.resolveDisplayPreview(server: nil, cached: bareCached, cachedServerImagePath: nil) == nil)
+
+        // When local OG fetch is richer than a title-only server preview, local OG wins
+        let sparseServer = LinkPreview(url: "https://example.com/article", title: "Example Article", description: nil, imageUrl: nil, domain: "example.com")
+        let richLocal = CachedLinkPreview(url: "https://example.com/article", title: "Example Article — Full Title", description: "Deep dive summary", siteName: "Example", domain: "example.com", imageLocalPath: thumbPath.path, failed: false)
+        let merged = try #require(LinkPreviewService.resolveDisplayPreview(server: sparseServer, cached: richLocal, cachedServerImagePath: nil))
+        #expect(merged.title == "Example Article — Full Title")
+        #expect(merged.description == "Deep dive summary")
+        #expect(merged.imageLocalPath == thumbPath.path)
+
+        // 3. Live AppKit render comparing Before (bare "X" stub) vs After (full resolved X preview)
+        let preview = HStack(alignment: .top, spacing: 18) {
+            VStack(alignment: .leading, spacing: 6) {
+                Text("Before (bare local stub overwrote server)")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.secondary)
+                VStack(alignment: .leading, spacing: 6) {
+                    Text(urlStr)
+                        .font(.system(size: 13.5))
+                        .foregroundStyle(Color.accentColor)
+                        .underline()
+                        .lineLimit(2)
+                    RichLinkPreviewCard(
+                        urlString: urlStr,
+                        title: "X",
+                        description: nil,
+                        domain: "x.com",
+                        imageLocalPath: nil,
+                        isFromMe: false
+                    )
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 8)
+                .background(Color(white: 0.22), in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+                .frame(width: 294, alignment: .leading)
+            }
+
+            VStack(alignment: .leading, spacing: 6) {
+                Text("After (rich server preview preserved)")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.secondary)
+                VStack(alignment: .leading, spacing: 6) {
+                    Text(urlStr)
+                        .font(.system(size: 13.5))
+                        .foregroundStyle(Color.accentColor)
+                        .underline()
+                        .lineLimit(2)
+                    RichLinkPreviewCard(
+                        urlString: resolved.url,
+                        title: resolved.title,
+                        description: resolved.description,
+                        domain: resolved.domain,
+                        imageLocalPath: resolved.imageLocalPath,
+                        isFromMe: false
+                    )
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 8)
+                .background(Color(white: 0.22), in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+                .frame(width: 294, alignment: .leading)
+            }
+        }
+        .padding(18)
+        .background(Color(nsColor: .windowBackgroundColor))
+        .preferredColorScheme(.dark)
+
+        let hosting = NSHostingView(rootView: preview)
+        hosting.frame = NSRect(x: 0, y: 0, width: 642, height: 350)
+        let window = NSWindow(
+            contentRect: NSRect(x: 120, y: 120, width: 642, height: 350),
+            styleMask: [.titled, .closable],
+            backing: .buffered,
+            defer: false
+        )
+        window.appearance = NSAppearance(named: .darkAqua)
+        window.contentView = hosting
+        window.makeKeyAndOrderFront(nil)
+        defer { window.orderOut(nil) }
+
+        func drainRunLoopSync(_ seconds: TimeInterval = 0.05) {
+            RunLoop.main.run(until: Date().addingTimeInterval(seconds))
+        }
+        try? await Task.sleep(for: .milliseconds(200))
+        drainRunLoopSync()
+
+        if let shotDir = ProcessInfo.processInfo.environment["GMESSAGE_TEST_SCREENSHOT_DIR"], !shotDir.isEmpty {
+            if let rep = hosting.bitmapImageRepForCachingDisplay(in: hosting.bounds) {
+                hosting.cacheDisplay(in: hosting.bounds, to: rep)
+                if let png = rep.representation(using: .png, properties: [:]) {
+                    try? png.write(to: URL(fileURLWithPath: shotDir).appendingPathComponent("link-preview-fix.png"))
+                }
+            }
+        }
+    }
 }

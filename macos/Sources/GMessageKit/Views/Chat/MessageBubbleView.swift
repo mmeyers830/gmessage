@@ -269,7 +269,14 @@ public struct MessageBubbleView: View {
         }
         .task(id: "\(detectedURL?.absoluteString ?? "")-\(message.linkPreview?.imageUrl ?? "")-\(linkPreviewService.mode)") {
             let known = state.isKnownContact(for: message, in: conversation)
-            if let url = detectedURL {
+            let serverComplete: Bool = {
+                guard let lp = message.linkPreview else { return false }
+                let hasTitle = !(lp.title?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+                let hasDesc = !(lp.description?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+                let hasImg = !(lp.imageUrl?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+                return hasTitle && (hasDesc || hasImg)
+            }()
+            if let url = detectedURL, !serverComplete {
                 await linkPreviewService.fetchIfAllowed(url: url, isFromMe: message.isFromMe, isKnownContact: known)
             }
             if let lp = message.linkPreview,
@@ -375,23 +382,18 @@ public struct MessageBubbleView: View {
                 }
             }
 
-            if let cached = detectedURL.flatMap({ linkPreviewService.preview(for: $0.absoluteString) }) {
+            let resolvedPreview = LinkPreviewService.resolveDisplayPreview(
+                server: message.linkPreview,
+                cached: detectedURL.flatMap { linkPreviewService.preview(for: $0.absoluteString) },
+                cachedServerImagePath: message.linkPreview?.imageUrl.flatMap { linkPreviewService.cachedImagePath(for: $0) }
+            )
+            if let rp = resolvedPreview {
                 RichLinkPreviewCard(
-                    urlString: cached.url,
-                    title: cached.title,
-                    description: cached.description,
-                    domain: cached.siteName ?? cached.domain,
-                    imageLocalPath: cached.imageLocalPath,
-                    isFromMe: message.isFromMe
-                )
-            } else if let lp = message.linkPreview {
-                let safeImagePath = lp.imageUrl.flatMap { linkPreviewService.cachedImagePath(for: $0) }
-                RichLinkPreviewCard(
-                    urlString: lp.url,
-                    title: lp.title,
-                    description: lp.description,
-                    domain: lp.domain ?? lp.url,
-                    imageLocalPath: safeImagePath,
+                    urlString: rp.url,
+                    title: rp.title,
+                    description: rp.description,
+                    domain: rp.domain,
+                    imageLocalPath: rp.imageLocalPath,
                     isFromMe: message.isFromMe
                 )
             }
